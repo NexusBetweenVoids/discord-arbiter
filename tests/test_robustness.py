@@ -271,8 +271,9 @@ async def _seed_with_old_lan(db, *, old=True):
 
 
 def _skip(db, clock, sel, arb):
-    # the live window had 384 messages; force the skip path to exercise its routing
-    return make(db, clock, sel, arb, selector_skip_messages=10_000)
+    # the live window had 384 messages; force the skip path (both limits raised, since the
+    # selector runs when either is exceeded) to exercise its routing
+    return make(db, clock, sel, arb, selector_skip_messages=10_000, selector_skip_tokens=1_000_000)
 
 
 async def test_skip_path_first_question_with_older_match_goes_to_recall(db, clock):

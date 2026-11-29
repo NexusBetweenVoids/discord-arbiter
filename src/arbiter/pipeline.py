@@ -101,14 +101,12 @@ class NullProgress:
 # Pure helpers
 # ---------------------------------------------------------------------------
 def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) -> bool:
-    """SPEC §4.2: skip call 1 when the window is small by messages OR by tokens.
+    """SPEC §4.2: skip call 1 only when the window is small by messages AND by tokens.
 
-    Equivalently, the selector runs only when BOTH limits are exceeded: more than
-    ``selector_skip_messages`` (100) messages AND more than ``selector_skip_tokens`` (10k)
-    tokens. At ~15 tokens per chat message that takes roughly 650+ messages; a long window of
-    short messages is therefore sent whole to the arbiter. (Deliberately unchanged; open
-    question for the owner, see README "Configuration".)"""
-    return n_messages <= cfg.selector_skip_messages or n_tokens <= cfg.selector_skip_tokens
+    The selector runs as soon as EITHER limit is exceeded: more than ``selector_skip_messages``
+    (100) messages OR more than ``selector_skip_tokens`` (10k) tokens. A window within both
+    limits is sent whole to the arbiter."""
+    return n_messages <= cfg.selector_skip_messages and n_tokens <= cfg.selector_skip_tokens
 
 
 _TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")

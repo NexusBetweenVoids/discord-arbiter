@@ -1,6 +1,25 @@
-# Arbiter
+<div align="center">
 
-Self-hosted Discord bot that settles arguments. Short verdicts, always a winner.
+# ⚖️ Arbiter
+
+**The self-hosted Discord bot that settles arguments in two lines — and always picks a winner.**
+
+</div>
+
+Your group chat has been arguing about the GPU for forty minutes. Mention `@Arbiter` and it
+reads the thread, finds the part that matters, and rules: who's right, why, done. It runs on
+your own box with your own API key, keeps the chat history in a local SQLite file, and gives
+each side exactly one `/appeal` — after that, the ruling stands.
+
+<div align="center">
+
+[![CI](https://github.com/NexusBetweenVoids/discord-arbiter/actions/workflows/ci.yml/badge.svg)](https://github.com/NexusBetweenVoids/discord-arbiter/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-green)](LICENSE)
+
+</div>
+
+## How it works
 
 Arbiter quietly records messages in channels it is told to watch. When summoned
 (`@Arbiter …` or `/ask`) it picks the relevant part of the conversation and replies
@@ -14,8 +33,8 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 - **Full history import** on `/watch` (newest first, resumable, rate-limit aware, progress in
   `/arbiter status`, one-line notice when done) and **gap-fill** after restarts.
 - **Two-step AI pipeline**: a selector picks the relevant (possibly non-contiguous) messages
-  from the last 24 h, then the arbiter answers in 2–3 lines. The selector is skipped for small
-  windows (≤ 100 messages or ≤ 10k tokens). Temperature 0.
+  from the last 24 h, then the arbiter answers in 2–3 lines. The selector is skipped only for small
+  windows (≤ 100 messages and ≤ 10k tokens). Temperature 0.
 - **Verdict rules**: exactly one winner in a real dispute; single-person "rate X" summons are
   judged against the strongest counter-argument; factual questions get plain answers.
 - **No re-rolls**: the same message set within 10 minutes returns the cached verdict
@@ -74,12 +93,11 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `SUMMARY_GAP_MINUTES` | 45 — `/tldr`, `/summarize` (and @mention tldr/summary) cover the current/most recent conversation: from the newest message back to the first quiet gap longer than this, at least the last 30 messages, at most `MAX_CONTEXT_TOKENS`; all topics within it. With a `topic`, the selector searches the whole window |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
 
-**Selector skip rule.** The selector call is *skipped* when the candidate window has
-≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10 000) tokens
-(`should_skip_selector` in `src/arbiter/pipeline.py`). So it only runs when the window exceeds
-**both** limits; with typical ~15-token chat lines that needs roughly 650+ messages, and smaller
-windows go to the arbiter whole (up to `MAX_CONTEXT_TOKENS`). This follows SPEC §4.2 as written;
-lowering `SELECTOR_SKIP_TOKENS` makes the selector kick in earlier.
+**Selector skip rule.** The selector call *runs* when the candidate window has more than
+`SELECTOR_SKIP_MESSAGES` (100) messages **or** more than `SELECTOR_SKIP_TOKENS` (10 000) tokens
+(`should_skip_selector` in `src/arbiter/pipeline.py`). It is skipped only when the window is
+within **both** limits; such small windows go to the arbiter whole. Raise both limits to send
+larger windows straight to the arbiter; lower either to make the selector kick in earlier.
 
 Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
 `UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
