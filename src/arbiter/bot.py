@@ -48,14 +48,61 @@ def make_intents() -> discord.Intents:
     return intents
 
 
-class MessageProgress:
+class ProgressEditor:
+    """Per-summon progress output that never blocks the pipeline (SPEC §3.4).
+
+    ``status``/``partial`` only record the newest text and return at once; one background
+    task sends it (superseded texts are dropped, order is kept). ``final`` stops further
+    progress output, waits for an edit already in flight (so it can't land after the answer)
+    and then sends the answer itself — the final text always wins and nothing is edited
+    after it. A failed progress edit is logged, never fatal."""
+
+    def __init__(self) -> None:
+        self._pending: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def _send(self, text: str) -> Any:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def _submit(self, text: str) -> None:
+        if self._closed:
+            return
+        self._pending = text
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._drain(), name="progress-editor")
+
+    async def _drain(self) -> None:
+        while self._pending is not None and not self._closed:
+            text, self._pending = self._pending, None
+            try:
+                await self._send(text)
+            except Exception as exc:  # noqa: BLE001 - progress output is best effort
+                log.debug("progress edit failed: %s", getattr(exc, "status", exc))
+
+    async def status(self, text: str) -> None:
+        self._submit(filter_output(text, STATUS))
+
+    async def partial(self, text: str) -> None:
+        self._submit(text)
+
+    async def _close(self) -> None:
+        self._closed = True
+        self._pending = None
+        if self._task is not None:
+            with contextlib.suppress(Exception):
+                await self._task
+
+
+class MessageProgress(ProgressEditor):
     """Status reply to a mention summon, edited in place into the final answer."""
 
     def __init__(self, source: discord.Message) -> None:
+        super().__init__()
         self.source = source
         self.message: discord.Message | None = None
 
-    async def _show(self, text: str) -> None:
+    async def _send(self, text: str) -> None:
         if self.message is None:
             self.message = await self.source.reply(
                 text, mention_author=False, allowed_mentions=NO_MENTIONS
@@ -63,40 +110,40 @@ class MessageProgress:
         else:
             await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
 
-    async def status(self, text: str) -> None:
-        await self._show(filter_output(text, STATUS))
-
-    async def partial(self, text: str) -> None:
-        with contextlib.suppress(discord.HTTPException):
-            await self._show(text)
-
     async def final(self, text: str) -> int | None:
-        await self._show(text)
+        await self._close()
+        await self._send(text)
         return self.message.id if self.message else None
 
 
-class InteractionProgress:
+class InteractionProgress(ProgressEditor):
     """Deferred slash-command response, edited in place."""
 
     def __init__(self, interaction: discord.Interaction) -> None:
+        super().__init__()
         self.interaction = interaction
 
-    async def status(self, text: str) -> None:
-        await self.interaction.edit_original_response(
-            content=filter_output(text, STATUS), allowed_mentions=NO_MENTIONS
-        )
-
-    async def partial(self, text: str) -> None:
-        with contextlib.suppress(discord.HTTPException):
-            await self.interaction.edit_original_response(
-                content=text, allowed_mentions=NO_MENTIONS
-            )
-
-    async def final(self, text: str) -> int | None:
-        msg = await self.interaction.edit_original_response(
+    async def _send(self, text: str) -> Any:
+        return await self.interaction.edit_original_response(
             content=text, allowed_mentions=NO_MENTIONS
         )
+
+    async def final(self, text: str) -> int | None:
+        await self._close()
+        msg = await self._send(text)
         return msg.id
+
+
+async def keep_typing(channel: Any) -> None:
+    """Typing indicator as a background task: started without waiting for Discord, cancelled
+    when the summon is done. A failure only loses the indicator, never the summon."""
+    try:
+        async with channel.typing():
+            await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.debug("typing indicator failed: %s", getattr(exc, "status", exc))
 
 
 class ArbiterBot(discord.Client):
@@ -535,16 +582,24 @@ class ArbiterBot(discord.Client):
         *,
         typing_channel: Any = None,
     ) -> PipelineResult:
-        cm = typing_channel.typing() if typing_channel is not None else contextlib.nullcontext()
+        typing = (
+            asyncio.create_task(keep_typing(typing_channel), name="typing")
+            if typing_channel is not None
+            else None
+        )
         try:
-            async with cm:
-                result = await self.pipeline.run(req, progress)
+            result = await self.pipeline.run(req, progress)
         except discord.HTTPException as exc:
             log.warning("Discord error during summon: %s", exc.status)
             result = PipelineResult("⚠️ Discord error, try again", "error")
         except Exception:
             log.exception("summon failed")
             result = PipelineResult("⚠️ Something went wrong, try again", "error")
+        finally:
+            if typing is not None:
+                typing.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await typing
         await self._deliver(req.channel_id, req.user_id, req.text, result, progress, ticket)
         return result
 

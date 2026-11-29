@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import random
 
+import pytest
+
 from arbiter.db import _MSG_COLS, MIGRATIONS, _row_to_message
 
 from .conftest import CHAN_A, CHAN_B, GUILD, NOW, msg
@@ -244,3 +246,156 @@ class _Rec:
 
     async def partial(self, text):
         self.partials.append(text)
+
+
+# ---------------------------------------------------------------- progress editor (#3)
+class _SlowProgress:
+    """A ProgressEditor whose sends take ``delay`` s; records (text, start, end) order."""
+
+    @staticmethod
+    def make(delay=0.05, fail_on=()):
+        import asyncio
+
+        from arbiter.bot import ProgressEditor
+
+        class P(ProgressEditor):
+            def __init__(self):
+                super().__init__()
+                self.sent: list[str] = []
+                self.in_flight = 0
+                self.max_in_flight = 0
+
+            async def _send(self, text):
+                self.in_flight += 1
+                self.max_in_flight = max(self.max_in_flight, self.in_flight)
+                try:
+                    await asyncio.sleep(delay)
+                    if text in fail_on:
+                        raise RuntimeError("discord said no")
+                    self.sent.append(text)
+                finally:
+                    self.in_flight -= 1
+                return type("M", (), {"id": 1})()
+
+            async def final(self, text):
+                await self._close()
+                await self._send(text)
+                return 1
+
+        return P()
+
+
+async def test_progress_does_not_block_and_coalesces():
+    import asyncio
+    import time
+
+    p = _SlowProgress.make(delay=0.05)
+    t = time.perf_counter()
+    await p.status("🔍 Reading 3 messages…")
+    for i in range(10):
+        await p.partial(f"part {i}")
+    assert time.perf_counter() - t < 0.02  # nothing awaited Discord
+    await asyncio.sleep(0.12)
+    await p.final("answer")
+    assert p.sent == ["part 9", "answer"]  # superseded texts were never sent
+    assert p.max_in_flight == 1  # never two edits at once
+
+
+async def test_final_wins_and_nothing_is_edited_after_it():
+    import asyncio
+
+    p = _SlowProgress.make(delay=0.05)
+    await p.status("🔍 Reading…")
+    await asyncio.sleep(0)  # the status edit is now in flight
+    await p.partial("half an ans ▌")
+    await p.final("answer")  # waits for the in-flight edit, drops the pending partial
+    await p.partial("late partial ▌")
+    await p.status("late status")
+    await asyncio.sleep(0.15)
+    assert p.sent == ["🔍 Reading…", "answer"]
+    assert p.max_in_flight == 1
+
+
+async def test_failed_progress_edit_is_not_fatal():
+    import asyncio
+
+    p = _SlowProgress.make(delay=0.01, fail_on=("🔍 Reading…",))
+    await p.status("🔍 Reading…")
+    await asyncio.sleep(0.03)
+    await p.partial("more ▌")
+    assert await p.final("answer") == 1
+    assert p.sent[-1] == "answer" and "🔍 Reading…" not in p.sent
+
+
+class _BrokenTyping:
+    async def __aenter__(self):
+        import discord
+
+        raise discord.HTTPException(type("R", (), {"status": 500, "reason": "x"})(), "boom")
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class _HangingTyping:
+    async def __aenter__(self):
+        import asyncio
+
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *a):
+        return False
+
+
+async def test_typing_failure_or_hang_never_affects_the_summon(bot_factory):
+    import json
+
+    from .test_bot import FakeChannel, FakeMessage, seed
+
+    for typing_cls in (_BrokenTyping, _HangingTyping):
+        bot = await bot_factory()
+        await seed(bot.db)
+        bot.pipeline.arbiter.responses.append(
+            json.dumps({"kind": "verdict", "winner": "Kim"}) + "\n⚖️ Kim wins — better argument."
+        )
+        ch = FakeChannel()
+        ch.typing = typing_cls
+        m = FakeMessage("<@999999> who's right?", channel=ch)
+        await bot.on_message(m)
+        assert m.log[-1][1].startswith("⚖️ Kim wins"), typing_cls
+        assert not [t for t in __import__("asyncio").all_tasks() if t.get_name() == "typing"]
+
+
+@pytest.fixture
+async def bot_factory(db, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from arbiter.bot import ArbiterBot
+    from arbiter.config import Settings
+
+    from .conftest import BOT_ID
+    from .fakes.llm import FakeLLM
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "arbiter.sqlite3"))
+    monkeypatch.setattr(ArbiterBot, "user", property(lambda s: SimpleNamespace(id=BOT_ID)))
+    bots = []
+
+    async def make():
+        b = ArbiterBot(Settings(), db)  # type: ignore[call-arg]
+        b.ingestor.bot_user_id = BOT_ID
+        b.pipeline.arbiter = FakeLLM()
+        b.pipeline.selector = FakeLLM()
+        await db.watch_channel(CHAN_A, GUILD)
+        b.ingestor.synced.add(CHAN_A)
+        bots.append(b)
+        return b
+
+    yield make
+    for b in bots:
+        for t in list(b._tasks):
+            t.cancel()
+        await b.selector_llm.aclose()
+        await b.arbiter_llm.aclose()
