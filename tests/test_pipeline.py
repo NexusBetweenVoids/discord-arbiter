@@ -4,6 +4,7 @@ verdicts-off mode, follow-ups on verdicts, streaming throttle. LLM mocked."""
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -704,3 +705,13 @@ async def test_slash_commands_enforce_caps(db, clock, mode, lines, chars, header
     assert r.kind == "answer"
     assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
     assert await db.last_verdict(CHAN_A) is None
+
+
+async def test_reply_never_cites_internal_ids_or_starts_with_status_emoji(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(text="🔍 ⚖️ Kim wins — her link (#3) beat Bob's #2.")])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "verdict"
+    assert not re.search(r"#\d", r.text) and not r.text.startswith("🔍")
+    assert r.text.startswith("⚖️ Kim wins")
+    assert "cite the time" in arb.calls[0]["messages"][0]["content"]

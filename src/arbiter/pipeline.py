@@ -504,6 +504,7 @@ class Pipeline:
         on_header: HeaderHook | None = None,
         max_tokens: int = 400,
         honour_header_kind: bool = False,
+        internal_ids: Iterable[str] = (),
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
 
@@ -517,6 +518,7 @@ class Pipeline:
         header: dict[str, Any] | None = None
         header_done = False
         limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
+        internal_ids = set(internal_ids)
 
         def effective(h: dict[str, Any] | None) -> str:
             hk = (h or {}).get("kind")
@@ -543,7 +545,14 @@ class Pipeline:
                             return header, "", early
                 if throttle.ready(self.monotonic()):
                     _, body = parse_header(buf)
-                    partial = filter_output(body, limits, allowed_urls=allowed_urls, names=names)
+                    partial = filter_output(
+                        body,
+                        limits,
+                        allowed_urls=allowed_urls,
+                        names=names,
+                        internal_ids=internal_ids,
+                        final=True,
+                    )
                     if partial:
                         await progress.partial(partial + " ▌")
         finally:
@@ -563,6 +572,8 @@ class Pipeline:
                 LIMITS_BY_KIND.get(kind, limits),
                 allowed_urls=allowed_urls,
                 names=names,
+                internal_ids=internal_ids,
+                final=True,
             ),
             None,
         )
@@ -792,6 +803,7 @@ class Pipeline:
             on_header=on_header,
             max_tokens=500 if mode == "summary" else 350,
             honour_header_kind=mode == "auto",
+            internal_ids=rendered.short_to_id.keys(),
         )
         if early is not None:
             v = cache_hit["v"]
@@ -901,6 +913,7 @@ class Pipeline:
             LIMITS_BY_KIND["verdict"],
             allowed_urls=extract_urls(s["text"] for s in snap),
             names=names,
+            final=True,
         )
         rid = await self.db.insert_verdict(
             VerdictRecord(
@@ -1038,6 +1051,7 @@ class Pipeline:
             limits_kind="recall",
             allowed_urls=extract_urls(m.content for m in found),
             names=names,
+            internal_ids=rendered.short_to_id.keys(),
         )
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
