@@ -253,3 +253,20 @@ deletes, so the cleaned-up messages also leave its database (intended).
 ## License
 
 [AGPL-3.0-only](LICENSE).
+
+## Verifying images
+
+Images on GHCR are multi-arch (`linux/amd64`, `linux/arm64`), signed with cosign keyless signing by
+the `Publish image` workflow, and carry a BuildKit SBOM and SLSA provenance (`mode=max`).
+
+Verification needs **cosign v3 or newer**: v3 stores the signature as a Sigstore bundle attached as
+an OCI referrer, and cosign v2 doesn't find it (it reports "no signatures found").
+
+```sh
+IMG=ghcr.io/nexusbetweenvoids/discord-arbiter:sha-XXXXXXX
+cosign verify "$IMG" \
+  --certificate-identity-regexp 'https://github.com/NexusBetweenVoids/discord-arbiter/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+docker buildx imagetools inspect "$IMG" --format '{{ json .SBOM }}'        # SBOM (SPDX)
+docker buildx imagetools inspect "$IMG" --format '{{ json .Provenance }}'  # SLSA provenance
+```
