@@ -126,7 +126,11 @@ async def test_context_queries_seek_the_index(db):
     )
     async with db.conn.execute("EXPLAIN QUERY PLAN " + sql, (1, 1.0, 1, 3)) as cur:
         plan = " ".join(r[3] for r in await cur.fetchall())
-    assert "(created_at,rowid)<(?,?)" in plan.replace(" ", ""), plan
+    # The index is entered at the anchor (a created_at bound), not walked from one end.
+    # Newer SQLite prints the row value; older versions use the created_at part of it.
+    compact = plan.replace(" ", "")
+    assert "ix_messages_channel_created" in plan, plan
+    assert "(created_at,rowid)<(?,?)" in compact or "created_at<?" in compact, plan
 
 
 # ---------------------------------------------------------------- schema v5 (#14)
