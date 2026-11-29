@@ -38,6 +38,10 @@ def decide_summon(
       Discord's automatic reply-ping (``message.mentions``) is ignored on purpose.
     * Exception: the asked user's reply to Arbiter's own clarifying question within 5 minutes
       continues that summon without a mention.
+
+    The pending clarification is only *peeked* here; the caller consumes it
+    (``ClarifyRegistry.consume``) once the pause/limit gates have passed, so a refused reply
+    doesn't throw the clarification away.
     """
     if author_is_bot or author_id == bot_user_id:
         return NOT_A_SUMMON
@@ -51,12 +55,12 @@ def decide_summon(
         text = strip_bot_mentions(content, bot_user_id, roles)
         pending = None
         if reply_to_bot and clarify is not None:
-            pending = clarify.consume(channel_id, author_id, reply_to_id)
+            pending = clarify.peek(channel_id, author_id, reply_to_id)
             if pending is not None:
                 text = continue_clarified(pending.original_text, text)
         return SummonDecision(True, text, pending, reply_to_bot)
     if reply_to_bot and clarify is not None:
-        pending = clarify.consume(channel_id, author_id, reply_to_id)
+        pending = clarify.peek(channel_id, author_id, reply_to_id)
         if pending is not None:
             return SummonDecision(
                 True, continue_clarified(pending.original_text, content), pending, True

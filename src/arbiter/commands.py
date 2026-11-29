@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -13,6 +14,7 @@ from discord import app_commands
 
 from arbiter.aliases import format_alias_list
 from arbiter.db import ImportJob, WatchedChannel
+from arbiter.limits import Ticket
 from arbiter.output import NO_MENTIONS, one_line
 from arbiter.pipeline import SummonRequest, format_import_count
 
@@ -59,10 +61,13 @@ def import_progress(job: ImportJob | None, tz: ZoneInfo) -> str:
         return ""
     if job.status == "done":
         return ""
+    if job.status == "skipped":
+        return " · import skipped (no access to history)"
+    retry = " · retrying after errors" if job.failures else ""
     back = ""
     if job.oldest_at is not None:
         back = f", back to {datetime.fromtimestamp(job.oldest_at, tz).strftime('%b %Y')}"
-    return f" · importing ({format_import_count(job.imported)} so far{back})"
+    return f" · importing ({format_import_count(job.imported)} so far{back}){retry}"
 
 
 def status_text(
@@ -94,10 +99,14 @@ def status_text(
         lines.append(f"…and {len(tops) - max_channels} more channels")
     if threads:
         t_msgs = sum(c[2] for c in threads)
-        importing = sum(1 for c in threads if c[3] is not None and c[3].status != "done")
+        importing = sum(1 for c in threads if c[3] is not None and not c[3].finished)
         extra = f", {importing} importing" if importing else ""
         lines.append(f"• {len(threads)} threads/posts: {t_msgs:,} msgs{extra}")
     return "\n".join(lines)[:1900]
+
+
+def channel_label(ch: Any) -> str:
+    return f"#{getattr(ch, 'name', None) or getattr(ch, 'id', '?')}"
 
 
 def mention_names(guild: Any) -> Mapping[int, str]:
@@ -110,28 +119,39 @@ def mention_names(guild: Any) -> Mapping[int, str]:
 def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all commands
     tree = bot.tree
 
-    async def ensure_watched(interaction: discord.Interaction) -> bool:
+    async def refuse(interaction: discord.Interaction, text: str, *, ephemeral: bool) -> None:
+        """Turn a deferred response into a private one-line refusal."""
+        if ephemeral:
+            await interaction.edit_original_response(content=text, allowed_mentions=NO_MENTIONS)
+            return
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.delete_original_response()
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
+
+    async def admit(
+        interaction: discord.Interaction, *, ephemeral: bool, exempt: bool = False
+    ) -> Ticket | None:
+        """Defer first (Discord's 3 s deadline), then watched/paused/limit checks."""
+        await interaction.response.defer(ephemeral=ephemeral, thinking=True)
         ch = interaction.channel
-        if ch is not None and await bot.ingestor.channel_is_recorded(ch):
-            return True
-        await interaction.response.send_message(
-            NOT_WATCHED_HINT, ephemeral=True, allowed_mentions=NO_MENTIONS
+        if ch is None or not await bot.ingestor.channel_is_recorded(ch):
+            await refuse(interaction, NOT_WATCHED_HINT, ephemeral=ephemeral)
+            return None
+        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        ticket = await bot.gate(
+            interaction.guild_id, interaction.channel_id, interaction.user.id, exempt=exempt
         )
-        return False
+        if isinstance(ticket, str):
+            await refuse(interaction, ticket, ephemeral=ephemeral)
+            return None
+        return ticket
 
     async def run_ai_command(
         interaction: discord.Interaction, req: SummonRequest, *, ephemeral: bool
     ) -> None:
-        if not await ensure_watched(interaction):
-            return
-        block = await bot.gate(req.guild_id, req.channel_id, req.user_id)
-        if block:
-            await interaction.response.send_message(
-                block, ephemeral=True, allowed_mentions=NO_MENTIONS
-            )
-            return
-        await interaction.response.defer(ephemeral=ephemeral, thinking=True)
-        await bot.run_interaction_summon(interaction, req)
+        ticket = await admit(interaction, ephemeral=ephemeral)
+        if ticket is not None:
+            await bot.run_interaction_summon(interaction, req, ticket)
 
     def base_req(interaction: discord.Interaction, text: str, mode: Any, topic: str | None):
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
@@ -159,15 +179,10 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
     async def appeal(
         interaction: discord.Interaction, argument: app_commands.Range[str, 0, 500] | None = None
     ):
-        if not await ensure_watched(interaction):
-            return
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
-        block = await bot.gate(interaction.guild_id, interaction.channel_id, interaction.user.id)
-        if block:
-            await interaction.response.send_message(block, ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        await bot.run_interaction_appeal(interaction, argument or "")
+        # Appeals continue a verdict: exempt from cooldowns (still count toward the daily cap).
+        ticket = await admit(interaction, ephemeral=False, exempt=True)
+        if ticket is not None:
+            await bot.run_interaction_appeal(interaction, argument or "", ticket)
 
     for name, mode, eph, desc in (
         ("tldr", "tldr", False, "One-line gist of the current discussion"),
@@ -278,22 +293,33 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         interaction: discord.Interaction,
         channel: discord.TextChannel | discord.ForumChannel | discord.Thread | None = None,
     ):
-        if not can_manage_channels(interaction.permissions):
-            await interaction.response.send_message("Manage Channels is required.", ephemeral=True)
-            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         target = channel or interaction.channel
         if target is None or interaction.guild is None:
-            await interaction.response.send_message("Can't watch this channel.", ephemeral=True)
+            await interaction.edit_original_response(content="Can't watch this channel.")
             return
-        newly = await bot.watch(
-            target, interaction.user.id, notice_channel_id=interaction.channel_id
-        )
-        if not newly:
-            await interaction.response.send_message(
-                "Already watching that channel.", ephemeral=True
+        # Permission is checked in the *target* channel, not where the command was run.
+        if not can_manage_channels(target.permissions_for(interaction.user)):
+            await interaction.edit_original_response(
+                content=f"You need Manage Channels in {channel_label(target)}."
             )
             return
-        await interaction.response.send_message(WATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+        w = await bot.db.get_watched(target.id)
+        if w is not None and w.active:
+            await interaction.edit_original_response(content="Already watching that channel.")
+            return
+        # The consent notice must be visible in the watched channel itself — or no watch.
+        notice_id = await bot.post_watch_notice(target)
+        if notice_id is None:
+            await interaction.edit_original_response(
+                content=f"I can't post in {channel_label(target)}, so I won't log it "
+                "(I need View Channel and Send Messages there)."
+            )
+            return
+        await bot.watch(target, interaction.user.id, notice_channel_id=notice_id)
+        await interaction.edit_original_response(
+            content=f"👁️ Now logging {channel_label(target)}; history import started."
+        )
 
     @tree.command(name="unwatch", description="Stop logging this channel (data is kept)")
     @app_commands.guild_only()
@@ -302,17 +328,26 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         interaction: discord.Interaction,
         channel: discord.TextChannel | discord.ForumChannel | discord.Thread | None = None,
     ):
-        if not can_manage_channels(interaction.permissions):
-            await interaction.response.send_message("Manage Channels is required.", ephemeral=True)
-            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         target = channel or interaction.channel
         if target is None:
             return
+        if not can_manage_channels(target.permissions_for(interaction.user)):
+            await interaction.edit_original_response(
+                content=f"You need Manage Channels in {channel_label(target)}."
+            )
+            return
         ok = await bot.db.unwatch_channel(target.id)
         if not ok:
-            await interaction.response.send_message("That channel isn't watched.", ephemeral=True)
+            await interaction.edit_original_response(content="That channel isn't watched.")
             return
-        await interaction.response.send_message(UNWATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+        bot.unwatch_local(target.id)
+        if hasattr(target, "send"):
+            with contextlib.suppress(discord.HTTPException):
+                await target.send(UNWATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+        await interaction.edit_original_response(
+            content=f"Stopped logging {channel_label(target)} (stored history is kept)."
+        )
 
     # ---------------------------------------------------------------- admin
     admin = app_commands.Group(
@@ -333,8 +368,9 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if not await require_admin(interaction):
             return
         assert interaction.guild is not None  # noqa: S101
-        await interaction.response.send_message(
-            await bot.status_text(interaction.guild), ephemeral=True, allowed_mentions=NO_MENTIONS
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.edit_original_response(
+            content=await bot.status_text(interaction.guild), allowed_mentions=NO_MENTIONS
         )
 
     @admin.command(name="pause", description="Stop answering in this server (still records)")

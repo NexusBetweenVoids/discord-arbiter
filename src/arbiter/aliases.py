@@ -1,8 +1,9 @@
 """Nickname / alias learning, scoped per guild (SPEC §3.7).
 
 Lifecycle:
-  heuristic or AI observation -> ``candidate`` -> AI confirm (+ >=2 distinct observers)
-  -> ``confirmed``. AI reject -> ``rejected``; AI abuse flag -> ``abuse`` (never used again).
+  heuristic or AI observation -> ``candidate`` -> AI confirm -> ``confirmed``.
+  AI reject -> ``rejected``; AI abuse flag (slurs, poisoning, mocking) -> ``abuse`` (never used
+  again). There is deliberately no hard-coded blocklist: the AI judges abuse (owner decision).
   Manual ``/alias set`` -> ``manual`` (always wins, AI never touches it).
 Only ``confirmed`` and ``manual`` aliases are ever injected into prompts.
 """
@@ -14,45 +15,18 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from arbiter.db import Database
 
 MAX_ALIAS_LEN = 32
-MIN_OBSERVERS_FOR_CONFIRM = 2
 
 INJECTABLE = ("confirmed", "manual")
 
 _ALLOWED = re.compile(r"^[\w][\w .'\-]*$", re.UNICODE)
 _SPACES = re.compile(r"\s+")
-
-# Small built-in blocklist: insults that must never become someone's "name". The AI abuse flag
-# catches the rest (slurs in any language, mocking nicknames).
-BLOCKLIST = frozenset(
-    {
-        "idiot",
-        "moron",
-        "loser",
-        "stupid",
-        "dumbass",
-        "retard",
-        "retarded",
-        "fag",
-        "faggot",
-        "nigger",
-        "nigga",
-        "tranny",
-        "whore",
-        "slut",
-        "cunt",
-        "bitch",
-        "twat",
-        "spastic",
-        "spaz",
-        "simp",
-    }
-)
 
 # Capitalised words that start sentences or are interjections, never nicknames.
 STOPWORDS = frozenset(
@@ -92,8 +66,6 @@ def validate_alias(alias: str, ignored: Iterable[str] = ()) -> str | None:
     if not _ALLOWED.match(a) or "@" in a or "://" in a or a.startswith("<"):
         return "Alias may only contain letters, digits, spaces and . ' - _"
     n = normalize(a)
-    if n in BLOCKLIST or any(tok in BLOCKLIST for tok in n.split()):
-        return "That alias is not allowed."
     if n in set(ignored):
         return "That word is on this server's alias ignore list."
     return None
@@ -244,9 +216,8 @@ class AliasStore:
             norm, uid, row = got
             if row["status"] != "candidate":  # type: ignore[index]
                 continue
-            if await self.db.distinct_observers(guild_id, norm, uid) >= MIN_OBSERVERS_FOR_CONFIRM:
-                await self.db.upsert_alias(guild_id, norm, row["alias"], uid, "confirmed", "ai")  # type: ignore[index]
-                stats["confirmed"] += 1
+            await self.db.upsert_alias(guild_id, norm, row["alias"], uid, "confirmed", "ai")  # type: ignore[index]
+            stats["confirmed"] += 1
 
         for item in result.new:
             uid = allowed_users.get(item.user)
@@ -299,23 +270,64 @@ class AliasStore:
 
 
 class AliasRef(BaseModel):
-    alias: str = Field(max_length=64)
-    user: str = Field(max_length=16)
+    alias: str
+    user: str
 
 
 class AliasNew(AliasRef):
-    message_id: str = Field(max_length=16)
+    message_id: str
 
 
 class AliasAbuse(AliasRef):
-    reason: str = Field(default="other", max_length=40)
+    reason: str = "other"
 
 
 class AliasFeedback(BaseModel):
-    confirm: list[AliasRef] = Field(default_factory=list, max_length=50)
-    reject: list[AliasRef] = Field(default_factory=list, max_length=50)
-    new: list[AliasNew] = Field(default_factory=list, max_length=50)
-    abuse: list[AliasAbuse] = Field(default_factory=list, max_length=50)
+    confirm: list[AliasRef] = Field(default_factory=list)
+    reject: list[AliasRef] = Field(default_factory=list)
+    new: list[AliasNew] = Field(default_factory=list)
+    abuse: list[AliasAbuse] = Field(default_factory=list)
+
+
+MAX_FEEDBACK_ITEMS = 50
+
+
+def _s(v: Any, n: int) -> str | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int | float | str):
+        out = str(v).strip().lstrip("#")
+        return out[:n] if out else None
+    return None
+
+
+def parse_alias_feedback(raw: Any) -> AliasFeedback:
+    """Lenient parse of the selector's ``aliases`` object. Never raises: ints are coerced to
+    strings, long values truncated, malformed items dropped, null/garbage -> empty."""
+    if not isinstance(raw, dict):
+        return AliasFeedback()
+    out: dict[str, list[Any]] = {"confirm": [], "reject": [], "new": [], "abuse": []}
+    for key in out:
+        items = raw.get(key)
+        if not isinstance(items, list):
+            continue
+        for it in items[:MAX_FEEDBACK_ITEMS]:
+            if not isinstance(it, dict):
+                continue
+            alias, user = _s(it.get("alias"), 64), _s(it.get("user"), 16)
+            if not alias or not user:
+                continue
+            if key == "new":
+                mid = _s(it.get("message_id"), 16)
+                if not mid:
+                    continue
+                out[key].append(AliasNew(alias=alias, user=user, message_id=mid))
+            elif key == "abuse":
+                reason = _s(it.get("reason"), 40) or "other"
+                out[key].append(AliasAbuse(alias=alias, user=user, reason=reason))
+            else:
+                out[key].append(AliasRef(alias=alias, user=user))
+    return AliasFeedback(**out)
 
 
 def format_alias_list(rows: Iterable, names: Mapping[int, str], *, max_lines: int = 15) -> str:

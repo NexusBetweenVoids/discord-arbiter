@@ -18,8 +18,8 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from arbiter import prompts
-from arbiter.aliases import AliasFeedback, AliasStore, normalize
-from arbiter.db import Database, StoredMessage, VerdictRecord
+from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
+from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
 from arbiter.llm import ChatModel, LLMError
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 
@@ -29,7 +29,6 @@ CLARIFY_TTL_SECONDS = 300
 LOW_CONFIDENCE = 0.5
 CLARIFY_DEFAULT = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
-CACHE_SIMILARITY = 0.8
 
 
 # ---------------------------------------------------------------------------
@@ -142,6 +141,12 @@ class SelectorOutput(BaseModel):
     message_ids: list[str] = Field(default_factory=list, max_length=5000)
     aliases: AliasFeedback = Field(default_factory=AliasFeedback)
 
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _aliases(cls, v: Any) -> AliasFeedback:
+        # Alias slips must never cost us the intent or message ids.
+        return v if isinstance(v, AliasFeedback) else parse_alias_feedback(v)
+
     @field_validator("topic", mode="before")
     @classmethod
     def _topic(cls, v: Any) -> str:
@@ -204,46 +209,57 @@ def validate_ids(ids: Iterable[str], short_to_id: Mapping[str, int]) -> list[int
     return out
 
 
+_FENCE_OPEN = re.compile(r"^```(?:json)?[ \t]*\n?")
+_DECODER = json.JSONDecoder()
+
+
+def _strip_fence(s: str) -> str:
+    return _FENCE_OPEN.sub("", s, count=1) if s.startswith("```") else s
+
+
+def _drop_jsonish_prefix(text: str) -> str:
+    """Last resort for a broken header: drop leading lines that look like JSON/fences."""
+    lines = text.strip().split("\n")
+    while lines and (not lines[0].strip() or lines[0].strip()[0] in '{}"[]`'):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
 def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
-    """Split the arbiter's first-line JSON header from the reply body."""
-    s = text.lstrip()
-    s = re.sub(r"^```(?:json)?\s*", "", s)
+    """Split the arbiter's leading JSON header (one line or pretty-printed over several,
+    optionally fenced) from the reply body. A header is never returned as body text."""
+    s = _strip_fence(text.lstrip())
     if not s.startswith("{"):
         return None, text.strip()
-    nl = s.find("\n")
-    first, rest = (s, "") if nl < 0 else (s[:nl], s[nl + 1 :])
     try:
-        header = json.loads(first.strip().rstrip("`"))
+        header, end = _DECODER.raw_decode(s)
     except json.JSONDecodeError:
-        return None, text.strip()
+        return None, _drop_jsonish_prefix(s)
+    rest = re.sub(r"^\s*```[ \t]*", "", s[end:])
     if not isinstance(header, dict):
-        return None, text.strip()
-    rest = re.sub(r"^\s*```\s*", "", rest)
+        return None, rest.strip()
     return header, rest.strip()
 
 
 def header_state(buf: str) -> str:
-    """'pending' until we know whether the stream starts with a complete header line,
-    then 'complete' (header line finished) or 'none' (plain text, no header)."""
+    """'pending' while the stream may still be inside a leading JSON header, 'complete' once
+    the header object has fully arrived, 'none' if the reply has no header."""
     s = buf.lstrip()
     if not s:
         return "pending"
     if s.startswith("`"):
         if len(s) < 8 and "\n" not in s:
             return "pending"
-        s = re.sub(r"^```(?:json)?[ \t]*\n?", "", s)
+        s = _strip_fence(s)
         if not s:
             return "pending"
     if not s.startswith("{"):
         return "none"
-    return "complete" if "\n" in s else "pending"
-
-
-def jaccard(a: Iterable[int], b: Iterable[int]) -> float:
-    sa, sb = set(a), set(b)
-    if not sa and not sb:
-        return 1.0
-    return len(sa & sb) / len(sa | sb)
+    try:
+        _DECODER.raw_decode(s)
+    except json.JSONDecodeError:
+        return "pending"
+    return "complete"
 
 
 def mark_already_ruled(text: str) -> str:
@@ -524,14 +540,12 @@ class Pipeline:
     async def find_cached_verdict(
         self, channel_id: int, ids: Iterable[int]
     ) -> VerdictRecord | None:
+        """Verdict for exactly this message set in this channel within the cache window."""
         ids = list(ids)
         if not ids:
             return None
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
-        for v in await self.db.recent_verdicts(channel_id, since):
-            if jaccard(v.message_ids, ids) >= CACHE_SIMILARITY:
-                return v
-        return None
+        return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
     # ----------------------------------------------------------------- selector
     async def run_selector(
@@ -716,11 +730,14 @@ class Pipeline:
 
         cache_hit: dict[str, VerdictRecord] = {}
 
+        # Cache key: the exact message set — the selected messages, or the whole window when
+        # the selector was skipped (never the model-controlled header ids).
+        cache_ids = [m.id for m in selected]
+
         async def on_header(header: dict[str, Any]) -> str | None:
-            if header.get("kind") != "verdict" or not skip:
+            if header.get("kind") != "verdict" or not skip or not verdicts_enabled:
                 return None
-            ids = validate_ids([str(i) for i in header.get("ids") or []], sel_rendered.short_to_id)
-            cached = await self.find_cached_verdict(req.channel_id, ids or [m.id for m in selected])
+            cached = await self.find_cached_verdict(req.channel_id, cache_ids)
             if cached is None:
                 return None
             cache_hit["v"] = cached
@@ -776,6 +793,7 @@ class Pipeline:
                 parties=sorted({m.author_id for m in based}),
                 snapshot=[_snapshot(m, names) for m in based],
                 created_at=self.clock(),
+                cache_key=message_set_key(cache_ids),
             )
         )
         return PipelineResult(
@@ -834,7 +852,14 @@ class Pipeline:
             await self.db.release_appeal(last.id, user_id)
             return PipelineResult("⚠️ I couldn't reach a ruling, try again.", "error")
         if "final" not in body.split("\n")[0].lower():
-            body = "⚖️ Final ruling: " + body.lstrip("⚖️ ").lstrip()
+            body = "⚖️ Final ruling: " + body.removeprefix("⚖️").lstrip()
+        # Re-apply the filter so the prefix can't push the reply past the caps.
+        body = filter_output(
+            body,
+            LIMITS_BY_KIND["verdict"],
+            allowed_urls=extract_urls(s["text"] for s in snap),
+            names=names,
+        )
         rid = await self.db.insert_verdict(
             VerdictRecord(
                 id=0,
@@ -850,6 +875,7 @@ class Pipeline:
                 created_at=self.clock(),
                 appeal_of=last.id,
                 final=True,
+                cache_key=last.cache_key,
             )
         )
         await self.db.complete_appeal(last.id, user_id, rid)
@@ -870,7 +896,7 @@ class Pipeline:
         payload = {
             "today": datetime.fromtimestamp(self.clock(), self.cfg.tz).strftime("%Y-%m-%d"),
             "question": prompts.escape_untrusted(query, 500),
-            "members": sorted({prompts.escape_name(d or u) for u, d in members.values()})[:200],
+            "members": sorted({prompts.escape_name(d or u) for u, d in members.values()}),
             "aliases": alias_map,
         }
         messages = [
@@ -886,6 +912,15 @@ class Pipeline:
             )
             return RecallPlan(keywords=fallback_keywords(query))
 
+    async def channel_people(
+        self, guild_id: int, channel_id: int
+    ) -> tuple[dict[int, tuple[str, str]], dict[int, list[str]]]:
+        """Names and aliases of people who posted in this channel only (not the whole guild)."""
+        author_ids = await self.db.channel_author_ids(channel_id)
+        members = await self.db.get_members(guild_id, author_ids)
+        aliases = await self.aliases.injectable(guild_id, author_ids)
+        return members, aliases
+
     def _date_ts(self, d: str | None) -> float | None:
         if not d:
             return None
@@ -896,8 +931,7 @@ class Pipeline:
         self, channel_id: int, guild_id: int, plan: RecallPlan
     ) -> list[StoredMessage]:
         """Local search (no AI): FTS5 hits with context, or busiest bursts. One channel only."""
-        members = await self.db.get_members(guild_id)
-        aliases = await self.aliases.all_injectable(guild_id)
+        members, aliases = await self.channel_people(guild_id, channel_id)
         author_ids = sorted(resolve_people(plan.authors, members, aliases)) or None
         start, end = self._date_ts(plan.date_from), self._date_ts(plan.date_to)
         if start is not None and end is not None and end <= start:
@@ -940,8 +974,7 @@ class Pipeline:
 
     async def recall(self, req: SummonRequest, progress: Progress, *, query: str) -> PipelineResult:
         await progress.status("🔎 Searching this channel's history…")
-        members = await self.db.get_members(req.guild_id)
-        aliases = await self.aliases.all_injectable(req.guild_id)
+        members, aliases = await self.channel_people(req.guild_id, req.channel_id)
         plan = await self.plan_recall(query, members, aliases)
         found = await self.recall_search(req.channel_id, req.guild_id, plan)
         if not found:

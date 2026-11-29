@@ -8,8 +8,10 @@ method that returns content across channels.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -52,12 +54,18 @@ class ImportJob:
     channel_id: int
     guild_id: int
     root_id: int
-    status: str  # pending | running | done
+    status: str  # pending | running | done | skipped
     before_id: int | None
     imported: int
     oldest_at: float | None
     stop_before: float | None
     notice_channel_id: int | None
+    failures: int = 0
+    next_attempt_at: float | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.status in FINISHED_STATUSES
 
 
 @dataclass(slots=True)
@@ -76,7 +84,16 @@ class VerdictRecord:
     appeal_of: int | None = None
     bot_message_id: int | None = None
     final: bool = False
+    cache_key: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+FINISHED_STATUSES = ("done", "skipped")
+
+
+def message_set_key(ids: Iterable[int]) -> str:
+    """Stable key for an exact message set (verdict cache)."""
+    return hashlib.sha256(",".join(str(i) for i in sorted(set(ids))).encode()).hexdigest()[:32]
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +236,22 @@ MIGRATIONS: list[str] = [
         finished_at       REAL
     );
     """,
+    # v2: gap-fill watermarks, import retry/backoff state, exact verdict cache key, indexes
+    """
+    CREATE TABLE channel_state (
+        channel_id        INTEGER PRIMARY KEY,
+        high_water        INTEGER,   -- newest id known to be synced (gap-fill/import only)
+        threads_synced_at REAL       -- last enumeration of threads under this parent
+    );
+    INSERT INTO channel_state(channel_id, high_water)
+        SELECT channel_id, MAX(id) FROM messages GROUP BY channel_id;
+    ALTER TABLE import_jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE import_jobs ADD COLUMN next_attempt_at REAL;
+    ALTER TABLE verdicts ADD COLUMN cache_key TEXT;
+    CREATE INDEX ix_verdicts_cache ON verdicts(channel_id, cache_key, created_at);
+    CREATE INDEX ix_messages_channel_id ON messages(channel_id, id);
+    CREATE INDEX ix_messages_channel_author ON messages(channel_id, author_id);
+    """,
 ]
 
 
@@ -241,6 +274,17 @@ _MSG_COLS = (
     "m.id, m.channel_id, m.guild_id, m.author_id, m.author_name, m.content, m.created_at, "
     "m.edited_at, m.reply_to_id, m.is_summon"
 )
+
+
+def _backup_file(src: str, dest: str, pages: int = 1000, pause: float = 0.01) -> None:
+    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+    source = sqlite3.connect(src)
+    target = sqlite3.connect(dest)
+    try:
+        source.backup(target, pages=pages, sleep=pause)
+    finally:
+        target.close()
+        source.close()
 
 
 def utc_day(ts: float) -> str:
@@ -287,13 +331,11 @@ class Database:
         await self.conn.commit()
 
     async def backup_to(self, dest: str) -> None:
-        """Online backup (`.backup` equivalent) to ``dest``."""
-        Path(dest).parent.mkdir(parents=True, exist_ok=True)
-        target = await aiosqlite.connect(dest)
-        try:
-            await self.conn.backup(target)
-        finally:
-            await target.close()
+        """Online backup (`.backup` equivalent) to ``dest`` on a separate connection in a worker
+        thread, copied in steps, so the bot's shared connection is never blocked."""
+        if self.path == ":memory:":
+            raise ValueError("cannot back up an in-memory database")
+        await asyncio.to_thread(_backup_file, self.path, dest)
 
     # ------------------------------------------------------------------ helpers
     async def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[aiosqlite.Row]:
@@ -520,24 +562,34 @@ class Database:
         limit: int = 20,
     ) -> list[StoredMessage]:
         """FTS5 search restricted to one channel. ``match`` must be a safe FTS expression."""
-        sql = (
-            f"SELECT {_MSG_COLS} FROM messages_fts f JOIN messages m ON m.id = f.rowid "  # noqa: S608
-            "WHERE messages_fts MATCH ? AND m.channel_id=? AND m.is_summon=0"
-        )
-        params: list[Any] = [match, channel_id]
+        # The channel's rowids are selected first (index on channel_id), so FTS ranking only
+        # ever touches this channel's rows.
+        inner = "SELECT id FROM messages WHERE channel_id=? AND is_summon=0"
+        params: list[Any] = [channel_id]
         if start is not None:
-            sql += " AND m.created_at>=?"
+            inner += " AND created_at>=?"
             params.append(start)
         if end is not None:
-            sql += " AND m.created_at<?"
+            inner += " AND created_at<?"
             params.append(end)
         if author_ids:
-            sql += f" AND m.author_id IN ({','.join('?' * len(author_ids))})"
+            inner += f" AND author_id IN ({','.join('?' * len(author_ids))})"
             params.extend(author_ids)
-        sql += " ORDER BY bm25(messages_fts), m.created_at DESC LIMIT ?"
-        params.append(limit)
-        rows = await self._fetchall(sql, params)
+        sql = (
+            f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
+            "SELECT rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
+            f"WHERE messages_fts MATCH ? AND rowid IN ({inner}) ORDER BY score LIMIT ?"
+            ") hits JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
+            "ORDER BY hits.score, m.created_at DESC"
+        )
+        rows = await self._fetchall(sql, [match, *params, limit, channel_id])
         return [_row_to_message(r) for r in rows]
+
+    async def channel_author_ids(self, channel_id: int) -> list[int]:
+        rows = await self._fetchall(
+            "SELECT author_id FROM messages WHERE channel_id=? GROUP BY author_id", (channel_id,)
+        )
+        return [r[0] for r in rows]
 
     async def busiest_buckets(
         self,
@@ -579,6 +631,40 @@ class Database:
         )
         return [_row_to_message(r) for r in rows]
 
+    async def get_high_water(self, channel_id: int) -> int | None:
+        row = await self._fetchone(
+            "SELECT high_water FROM channel_state WHERE channel_id=?", (channel_id,)
+        )
+        return row[0] if row and row[0] is not None else None
+
+    async def advance_high_water(self, channel_id: int, message_id: int) -> None:
+        """Only gap-fill/import (and live messages once a channel is in sync) call this."""
+        await self._write(
+            "INSERT INTO channel_state(channel_id, high_water) VALUES (?, ?) "
+            "ON CONFLICT(channel_id) DO UPDATE SET high_water=MAX(COALESCE(high_water, 0), "
+            "excluded.high_water)",
+            (channel_id, message_id),
+        )
+
+    async def get_threads_synced_at(self, channel_id: int) -> float | None:
+        row = await self._fetchone(
+            "SELECT threads_synced_at FROM channel_state WHERE channel_id=?", (channel_id,)
+        )
+        return row[0] if row else None
+
+    async def set_threads_synced_at(self, channel_id: int, ts: float) -> None:
+        await self._write(
+            "INSERT INTO channel_state(channel_id, threads_synced_at) VALUES (?, ?) "
+            "ON CONFLICT(channel_id) DO UPDATE SET threads_synced_at=excluded.threads_synced_at",
+            (channel_id, ts),
+        )
+
+    async def list_threads(self, parent_id: int) -> list[WatchedChannel]:
+        rows = await self._fetchall(
+            "SELECT * FROM watched_channels WHERE parent_id=?", (parent_id,)
+        )
+        return [_row_to_watched(r) for r in rows]
+
     async def newest_message_id(self, channel_id: int) -> int | None:
         row = await self._fetchone("SELECT MAX(id) FROM messages WHERE channel_id=?", (channel_id,))
         return row[0] if row and row[0] is not None else None
@@ -602,6 +688,7 @@ class Database:
             total += await self._write("DELETE FROM messages WHERE channel_id=?", (cid,))
             await self._write("DELETE FROM verdicts WHERE channel_id=?", (cid,))
             await self._write("DELETE FROM import_jobs WHERE channel_id=?", (cid,))
+            await self._write("DELETE FROM channel_state WHERE channel_id=?", (cid,))
             await self._write("DELETE FROM watched_channels WHERE channel_id=?", (cid,))
         return total
 
@@ -702,14 +789,6 @@ class Database:
             (guild_id, alias_norm, user_id, message_id, observer_id, source, time.time()),
         )
 
-    async def distinct_observers(self, guild_id: int, alias_norm: str, user_id: int) -> int:
-        row = await self._fetchone(
-            "SELECT COUNT(DISTINCT observer_id) FROM alias_observations "
-            "WHERE guild_id=? AND alias_norm=? AND user_id=?",
-            (guild_id, alias_norm, user_id),
-        )
-        return int(row[0]) if row else 0
-
     async def add_ignore(self, guild_id: int, word_norm: str) -> None:
         await self._write(
             "INSERT OR IGNORE INTO alias_ignore(guild_id, word_norm) VALUES (?,?)",
@@ -730,8 +809,8 @@ class Database:
         async with self._write_lock:
             cur = await self.conn.execute(
                 "INSERT INTO verdicts(guild_id, channel_id, kind, message_ids, question, answer, "
-                "winner, parties, snapshot, created_at, appeal_of, bot_message_id, final) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "winner, parties, snapshot, created_at, appeal_of, bot_message_id, final, "
+                "cache_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     v.guild_id,
                     v.channel_id,
@@ -746,6 +825,7 @@ class Database:
                     v.appeal_of,
                     v.bot_message_id,
                     int(v.final),
+                    v.cache_key or message_set_key(v.message_ids),
                 ),
             )
             await self.conn.commit()
@@ -763,6 +843,16 @@ class Database:
             (channel_id, since),
         )
         return [_row_to_verdict(r) for r in rows]
+
+    async def cached_verdict(
+        self, channel_id: int, cache_key: str, since: float
+    ) -> VerdictRecord | None:
+        row = await self._fetchone(
+            "SELECT * FROM verdicts WHERE channel_id=? AND cache_key=? AND created_at>=? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (channel_id, cache_key, since),
+        )
+        return _row_to_verdict(row) if row else None
 
     async def last_verdict(self, channel_id: int) -> VerdictRecord | None:
         row = await self._fetchone(
@@ -842,6 +932,13 @@ class Database:
                     time.time(),
                 ),
             )
+        elif existing.status == "skipped":
+            # Retry a job previously skipped for missing access (e.g. after a re-/watch).
+            await self._write(
+                "UPDATE import_jobs SET status='pending', failures=0, next_attempt_at=NULL, "
+                "finished_at=NULL WHERE channel_id=?",
+                (channel_id,),
+            )
         elif existing.status == "done" and stop_before is None and existing.stop_before is not None:
             # A previously partial import is upgraded to a full one: continue older.
             await self._write(
@@ -858,15 +955,22 @@ class Database:
         return _row_to_job(row) if row else None
 
     async def list_import_jobs(
-        self, *, guild_id: int | None = None, unfinished: bool = False
+        self,
+        *,
+        guild_id: int | None = None,
+        unfinished: bool = False,
+        root_id: int | None = None,
     ) -> list[ImportJob]:
         sql = "SELECT * FROM import_jobs WHERE 1=1"
         params: list[Any] = []
         if guild_id is not None:
             sql += " AND guild_id=?"
             params.append(guild_id)
+        if root_id is not None:
+            sql += " AND root_id=?"
+            params.append(root_id)
         if unfinished:
-            sql += " AND status<>'done'"
+            sql += " AND status NOT IN ('done', 'skipped')"
         sql += " ORDER BY started_at, channel_id"
         return [_row_to_job(r) for r in await self._fetchall(sql, params)]
 
@@ -881,10 +985,32 @@ class Database:
             (before_id, added, oldest_at, oldest_at, oldest_at, channel_id),
         )
 
-    async def finish_import(self, channel_id: int) -> None:
+    async def finish_import(self, channel_id: int, status: str = "done") -> None:
         await self._write(
-            "UPDATE import_jobs SET status='done', finished_at=? WHERE channel_id=?",
-            (time.time(), channel_id),
+            "UPDATE import_jobs SET status=?, finished_at=?, next_attempt_at=NULL "
+            "WHERE channel_id=?",
+            (status, time.time(), channel_id),
+        )
+
+    async def import_failed(self, channel_id: int, next_attempt_at: float) -> int:
+        """Record a failed import attempt; returns the new failure count."""
+        await self._write(
+            "UPDATE import_jobs SET failures=failures+1, next_attempt_at=? WHERE channel_id=?",
+            (next_attempt_at, channel_id),
+        )
+        job = await self.get_import_job(channel_id)
+        return job.failures if job else 0
+
+    async def import_succeeded(self, channel_id: int) -> None:
+        await self._write(
+            "UPDATE import_jobs SET failures=0, next_attempt_at=NULL WHERE channel_id=? "
+            "AND (failures<>0 OR next_attempt_at IS NOT NULL)",
+            (channel_id,),
+        )
+
+    async def clear_import_notice(self, root_id: int) -> None:
+        await self._write(
+            "UPDATE import_jobs SET notice_channel_id=NULL WHERE root_id=?", (root_id,)
         )
 
 
@@ -912,6 +1038,8 @@ def _row_to_job(r: aiosqlite.Row) -> ImportJob:
         oldest_at=r["oldest_at"],
         stop_before=r["stop_before"],
         notice_channel_id=r["notice_channel_id"],
+        failures=r["failures"],
+        next_attempt_at=r["next_attempt_at"],
     )
 
 
@@ -931,4 +1059,5 @@ def _row_to_verdict(r: aiosqlite.Row) -> VerdictRecord:
         appeal_of=r["appeal_of"],
         bot_message_id=r["bot_message_id"],
         final=bool(r["final"]),
+        cache_key=r["cache_key"],
     )

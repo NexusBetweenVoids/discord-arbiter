@@ -173,9 +173,10 @@ Always answer in English. Refer to people by the display names shown in the data
 Never ping anyone. No preamble, no hedging, no emojis except the leading one specified.
 
 OUTPUT FORMAT (strict):
-Line 1: a JSON header: {{"kind":"verdict|answer|clarify","winner":"<display name or null>",
-"ids":[<short ids of the messages you based this on>]}}
-Then the reply text for the channel ({{limit}}).
+Line 1: a compact single-line JSON header, exactly like:
+{{"kind":"verdict","winner":"<display name or null>","ids":[<short ids you based this on>]}}
+("kind" is one of verdict, answer, clarify.) Do not pretty-print or fence it.
+Then, on the following lines, the reply text for the channel ({{limit}}).
 
 {_SAFETY}"""
 

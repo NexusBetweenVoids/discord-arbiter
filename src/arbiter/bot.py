@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,12 +22,11 @@ from arbiter.db import Database, ImportJob
 from arbiter.ingest import (
     HistoryImporter,
     Ingestor,
-    RateLimitedError,
     gap_fill,
     is_thread,
     root_import_finished,
 )
-from arbiter.limits import LimitConfig, Limiter
+from arbiter.limits import LimitConfig, Limiter, Ticket
 from arbiter.llm import LLMClient
 from arbiter.output import NO_MENTIONS, STATUS, filter_output
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL = 30
 BACKUP_HOUR_UTC = 3
+COUNT_CACHE_TTL = 300.0
 
 
 def make_intents() -> discord.Intents:
@@ -161,17 +162,42 @@ class ArbiterBot(discord.Client):
             ),
         )
         self.ingestor = Ingestor(
-            db, bot_user_id=0, trusted_bot_ids=settings.trusted_bot_id_set, aliases=self.aliases
+            db,
+            bot_user_id=0,
+            trusted_bot_ids=settings.trusted_bot_id_set,
+            aliases=self.aliases,
+            role_ids_for=self.bot_role_ids_for,
+            on_thread_watched=self._on_thread_watched,
         )
         self.importer = HistoryImporter(
             db, self.ingestor, self._fetch_page, on_finished=self._import_finished
         )
-        self._tasks: list[asyncio.Task[Any]] = []
-        self._announced_roots: set[int] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._count_cache: dict[int, tuple[float, int]] = {}
         commands.register(self)
+
+    # ------------------------------------------------------------------ tasks
+    def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        """Start a background task, keep a reference and log (never swallow) its failure."""
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("background task %s failed", task.get_name(), exc_info=exc)
 
     # ------------------------------------------------------------------ lifecycle
     async def setup_hook(self) -> None:
+        # Runs after login: our user id is known before any history is imported, so past
+        # summons in imported history are recognised and kept out of context windows.
+        if self.user is not None:
+            self.ingestor.bot_user_id = self.user.id
         if self.settings.dev_guild_id:
             guild = discord.Object(self.settings.dev_guild_id)
             self.tree.copy_global_to(guild=guild)
@@ -180,14 +206,14 @@ class ArbiterBot(discord.Client):
         else:
             synced = await self.tree.sync()
             log.info("Synced %d global commands", len(synced))
-        self._tasks.append(asyncio.create_task(self._heartbeat_loop(), name="heartbeat"))
-        self._tasks.append(asyncio.create_task(self._backup_loop(), name="backup"))
-        self._tasks.append(asyncio.create_task(self.importer.run_forever(), name="importer"))
+        self.spawn(self._heartbeat_loop(), "heartbeat")
+        self.spawn(self._backup_loop(), "backup")
+        self.spawn(self.importer.run_forever(), "importer")
 
     async def close(self) -> None:
-        for t in self._tasks:
+        for t in list(self._tasks):
             t.cancel()
-        for t in self._tasks:
+        for t in list(self._tasks):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         await super().close()
@@ -199,17 +225,32 @@ class ArbiterBot(discord.Client):
         assert self.user is not None  # noqa: S101
         self.ingestor.bot_user_id = self.user.id
         log.info("Logged in as %s (%s) in %d guilds", self.user, self.user.id, len(self.guilds))
+        # New gateway session: nothing is known to be continuous until gap-filled again.
+        self.ingestor.synced.clear()
         self.write_heartbeat()
         self.importer.wake()
-        asyncio.create_task(self._gap_fill_all(), name="gap-fill")  # noqa: RUF006
+        self.spawn(self.startup_sync(), "startup-sync")
 
-    def bot_role_ids(self, guild: discord.Guild | None) -> list[int]:
+    def bot_role_ids_for(self, guild_id: int) -> list[int]:
+        guild = self.get_guild(guild_id)
         if guild is None:
             return []
         role = guild.self_role
         return [role.id] if role is not None else []
 
     # ------------------------------------------------------------------ heartbeat / backup
+    def gateway_healthy(self) -> bool:
+        """Connected right now: is_ready() stays true while reconnecting, so also require an
+        open websocket and a finite heartbeat latency."""
+        ws = getattr(self, "ws", None)
+        return (
+            self.is_ready()
+            and not self.is_closed()
+            and ws is not None
+            and bool(getattr(ws, "open", False))
+            and math.isfinite(self.latency)
+        )
+
     def write_heartbeat(self) -> None:
         path = self.settings.effective_heartbeat_path
         try:
@@ -220,7 +261,7 @@ class ArbiterBot(discord.Client):
 
     async def _heartbeat_loop(self) -> None:
         while True:
-            if self.is_ready() and not self.is_closed():
+            if self.gateway_healthy():
                 self.write_heartbeat()
             await asyncio.sleep(HEARTBEAT_INTERVAL)
 
@@ -238,6 +279,82 @@ class ArbiterBot(discord.Client):
                 log.info("Nightly backup written to %s", path)
             except Exception:
                 log.exception("Nightly backup failed")
+
+    # ------------------------------------------------------------------ startup sync
+    async def startup_sync(self) -> None:
+        """After (re)connecting: discover threads created while offline, then gap-fill every
+        watched channel from its high-water mark and mark it in sync."""
+        watched = await self.db.list_watched()
+        for w in watched:
+            if w.parent_id is None:
+                parent = self.get_channel(w.channel_id)
+                if parent is not None:
+                    try:
+                        await self.discover_threads(parent)
+                    except Exception:
+                        log.exception("thread discovery failed for %s", w.channel_id)
+        for w in await self.db.list_watched():
+            await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+
+    async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
+        n = 0
+        if not archived and kind != "forum":
+            try:
+                n = await gap_fill(self.db, self.ingestor, channel_id, self._fetch_after)
+                if n:
+                    log.info("Gap-filled %d messages in channel %s", n, channel_id)
+            except PermissionError:
+                log.warning("No access to channel %s for gap-fill", channel_id)
+            except Exception:
+                log.exception("gap-fill failed for channel %s", channel_id)
+                return 0
+        self.ingestor.synced.add(channel_id)
+        return n
+
+    async def discover_threads(self, parent: Any) -> int:
+        """Watch threads/forum posts under ``parent`` that we haven't seen (e.g. created while
+        offline) and refresh archived flags. Returns the number of newly watched threads."""
+        since = await self.db.get_threads_synced_at(parent.id)
+        started = time.time()
+        known = {t.channel_id: t for t in await self.db.list_threads(parent.id)}
+        found: dict[int, Any] = {t.id: t for t in getattr(parent, "threads", [])}
+        cutoff = since - 86400 if since else None
+        for private in (False, True):
+            try:
+                async for t in parent.archived_threads(limit=None, private=private):
+                    found[t.id] = t
+                    ts = getattr(t, "archive_timestamp", None)
+                    if cutoff is not None and ts is not None and ts.timestamp() < cutoff:
+                        break
+            except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError):
+                continue
+        new = 0
+        for t in found.values():
+            k = known.get(t.id)
+            if k is None:
+                if await self.ingestor.watch_thread(t):
+                    new += 1
+            elif k.archived != bool(t.archived):
+                await self.db.set_archived(t.id, bool(t.archived))
+        await self.db.set_threads_synced_at(parent.id, started)
+        return new
+
+    async def _on_thread_watched(self, thread: Any) -> None:
+        """Every newly watched thread gets an import job (cheap for brand-new threads)."""
+        stop_before = self._stop_before()
+        await self.db.upsert_import_job(
+            thread.id,
+            thread.guild.id,
+            thread.parent_id,
+            stop_before=stop_before,
+            notice_channel_id=None,
+        )
+        self.importer.wake()
+
+    def _stop_before(self) -> float | None:
+        if self.settings.import_full_history:
+            return None
+        return time.time() - self.settings.context_window_hours * 3600
 
     # ------------------------------------------------------------------ ingestion events
     async def on_message(self, message: discord.Message) -> None:
@@ -257,7 +374,7 @@ class ArbiterBot(discord.Client):
             author_is_bot=message.author.bot and not trusted,
             channel_id=message.channel.id,
             bot_user_id=self.user.id,
-            bot_role_ids=self.bot_role_ids(message.guild),
+            bot_role_ids=self.bot_role_ids_for(message.guild.id),
             reply_to_id=reply_to_id,
             reply_to_author_id=reply_author,
             clarify=self.pipeline.clarify,
@@ -269,19 +386,29 @@ class ArbiterBot(discord.Client):
         if not recorded:
             with contextlib.suppress(discord.HTTPException):
                 await message.reply(
-                    NOT_WATCHED_HINT_ONE_LINE, mention_author=False, allowed_mentions=NO_MENTIONS
+                    commands.NOT_WATCHED_HINT, mention_author=False, allowed_mentions=NO_MENTIONS
                 )
             return
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
             return  # paused: record, but stay silent
-        block = await self.limiter.check_and_record(
-            message.guild.id, message.channel.id, message.author.id
+        follow_up = reply_to_id is not None and (
+            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id) is not None
         )
-        if block:
+        # Clarify replies and follow-ups on a verdict continue an earlier summon: no cooldown
+        # (they still count toward the daily cap).
+        ticket = await self.limiter.acquire(
+            message.guild.id,
+            message.channel.id,
+            message.author.id,
+            exempt=decision.clarify is not None or follow_up,
+        )
+        if isinstance(ticket, str):
             with contextlib.suppress(discord.HTTPException):
-                await message.reply(block, mention_author=False, allowed_mentions=NO_MENTIONS)
+                await message.reply(ticket, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
+        if decision.clarify is not None:
+            self.pipeline.clarify.consume(message.channel.id, message.author.id, reply_to_id)
         req = SummonRequest(
             guild_id=message.guild.id,
             channel_id=message.channel.id,
@@ -293,8 +420,7 @@ class ArbiterBot(discord.Client):
             reply_to_bot_message_id=reply_to_id,
             clarified=decision.clarify is not None,
         )
-        progress = MessageProgress(message)
-        await self._run_summon(req, progress, typing_channel=message.channel)
+        await self.run_summon(req, MessageProgress(message), ticket, typing_channel=message.channel)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))
@@ -309,27 +435,48 @@ class ArbiterBot(discord.Client):
         if thread.parent_id and await self.db.is_watched(thread.parent_id):
             await self.ingestor.watch_thread(thread)
 
-    async def on_thread_update(self, before: discord.Thread, after: discord.Thread) -> None:
-        if before.archived != after.archived and await self.db.get_watched(after.id):
-            await self.db.set_archived(after.id, after.archived)
-            if not after.archived:
-                await gap_fill(self.db, self.ingestor, after.id, self._fetch_after)
+    async def on_thread_join(self, thread: discord.Thread) -> None:
+        # Bot added to a (private) thread: same as discovering it.
+        await self.on_thread_create(thread)
+
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
+        archived = (payload.data.get("thread_metadata") or {}).get("archived")
+        if archived is None:
+            return
+        await self.apply_thread_archive_state(payload.thread_id, bool(archived), payload.thread)
+
+    async def apply_thread_archive_state(
+        self, thread_id: int, archived: bool, thread: Any = None
+    ) -> None:
+        w = await self.db.get_watched(thread_id)
+        if w is None:
+            if thread is not None and not archived:
+                await self.on_thread_create(thread)
+            return
+        if w.archived == archived:
+            return
+        await self.db.set_archived(thread_id, archived)
+        if not archived and w.active:
+            self.spawn(self.sync_channel(thread_id), f"unarchive-{thread_id}")
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         if before.display_name != after.display_name or before.name != after.name:
             await self.db.upsert_member(after.guild.id, after.id, after.name, after.display_name)
 
     # ------------------------------------------------------------------ summons
-    async def gate(self, guild_id: int, channel_id: int, user_id: int) -> str | None:
+    async def gate(
+        self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
+    ) -> str | Ticket:
         paused, _ = await self.db.get_guild_settings(guild_id)
         if paused:
             return "⏸️ Arbiter is paused in this server."
-        return await self.limiter.check_and_record(guild_id, channel_id, user_id)
+        return await self.limiter.acquire(guild_id, channel_id, user_id, exempt=exempt)
 
-    async def _run_summon(
+    async def run_summon(
         self,
         req: SummonRequest,
         progress: MessageProgress | InteractionProgress,
+        ticket: Ticket | None,
         *,
         typing_channel: Any = None,
     ) -> PipelineResult:
@@ -343,7 +490,7 @@ class ArbiterBot(discord.Client):
         except Exception:
             log.exception("summon failed")
             result = PipelineResult("⚠️ Something went wrong, try again", "error")
-        await self._deliver(req.channel_id, req.user_id, req.text, result, progress)
+        await self._deliver(req.channel_id, req.user_id, req.text, result, progress, ticket)
         return result
 
     async def _deliver(
@@ -353,12 +500,18 @@ class ArbiterBot(discord.Client):
         text: str,
         result: PipelineResult,
         progress: MessageProgress | InteractionProgress,
+        ticket: Ticket | None,
     ) -> None:
+        delivered = True
+        msg_id = None
         try:
             msg_id = await progress.final(result.text)
         except discord.HTTPException as exc:
             log.warning("could not deliver answer: %s", exc.status)
-            return
+            delivered = False
+        if ticket is not None:
+            # Only completed requests use quota; failures also hand the cooldown back.
+            await self.limiter.finish(ticket, ok=delivered and result.kind not in ("error", "info"))
         if msg_id is None:
             return
         if result.kind == "verdict" and result.verdict_id is not None:
@@ -367,11 +520,13 @@ class ArbiterBot(discord.Client):
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
 
     async def run_interaction_summon(
-        self, interaction: discord.Interaction, req: SummonRequest
+        self, interaction: discord.Interaction, req: SummonRequest, ticket: Ticket | None
     ) -> None:
-        await self._run_summon(req, InteractionProgress(interaction))
+        await self.run_summon(req, InteractionProgress(interaction), ticket)
 
-    async def run_interaction_appeal(self, interaction: discord.Interaction, argument: str) -> None:
+    async def run_interaction_appeal(
+        self, interaction: discord.Interaction, argument: str, ticket: Ticket | None
+    ) -> None:
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
         progress = InteractionProgress(interaction)
         try:
@@ -386,13 +541,37 @@ class ArbiterBot(discord.Client):
         except Exception:
             log.exception("appeal failed")
             result = PipelineResult("⚠️ Something went wrong, try again", "error")
-        await self._deliver(interaction.channel_id, interaction.user.id, argument, result, progress)
+        await self._deliver(
+            interaction.channel_id, interaction.user.id, argument, result, progress, ticket
+        )
 
     # ------------------------------------------------------------------ watch / import
+    async def post_watch_notice(self, target: Any) -> int | None:
+        """Post the consent notice *in the watched channel*. Returns the id of the channel it
+        was posted in (a new post for forums), or None if that isn't possible."""
+        try:
+            if isinstance(target, discord.ForumChannel):
+                created = await target.create_thread(
+                    name="Arbiter is logging this forum",
+                    content=commands.WATCH_NOTICE,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return created.thread.id
+            if hasattr(target, "send"):
+                await target.send(commands.WATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+                return target.id
+        except discord.HTTPException as exc:
+            log.warning("cannot post watch notice in %s: %s", target.id, exc.status)
+        return None
+
     async def watch(self, target: Any, by: int, *, notice_channel_id: int | None) -> bool:
+        """Start watching. Returns True if newly watched (False: already active)."""
         guild = target.guild
+        previous = await self.db.get_watched(target.id)
+        if previous is not None and previous.active:
+            return False
         if is_thread(target):
-            newly = await self.db.watch_channel(
+            await self.db.watch_channel(
                 target.id,
                 guild.id,
                 kind="thread",
@@ -403,19 +582,38 @@ class ArbiterBot(discord.Client):
             )
         else:
             kind = "forum" if isinstance(target, discord.ForumChannel) else "channel"
-            newly = await self.db.watch_channel(
-                target.id, guild.id, kind=kind, name=target.name, by=by
-            )
-        if newly:
-            asyncio.create_task(  # noqa: RUF006
-                self._enqueue_imports(target, notice_channel_id), name=f"enqueue-{target.id}"
-            )
-        return newly
+            await self.db.watch_channel(target.id, guild.id, kind=kind, name=target.name, by=by)
+        self.ingestor.synced.add(target.id)
+        if previous is None:
+            self.spawn(self._enqueue_imports(target, notice_channel_id), f"enqueue-{target.id}")
+        else:
+            # Re-watch after an /unwatch period: catch up from the newest stored message.
+            self.spawn(self.catch_up(target), f"rewatch-{target.id}")
+        return True
+
+    async def catch_up(self, target: Any) -> None:
+        if not is_thread(target):
+            await self.discover_threads(target)
+        ids = [target.id] + [t.channel_id for t in await self.db.list_threads(target.id)]
+        for cid in ids:
+            w = await self.db.get_watched(cid)
+            if w is None or not w.active:
+                continue
+            await self.db.upsert_import_job(
+                cid,
+                target.guild.id,
+                target.id,
+                stop_before=self._stop_before(),
+                notice_channel_id=None,
+            )  # no-op unless missing / previously skipped
+            await self.sync_channel(cid, archived=w.archived, kind=w.kind)
+        self.importer.wake()
+
+    def unwatch_local(self, channel_id: int) -> None:
+        self.ingestor.synced.discard(channel_id)
 
     async def _enqueue_imports(self, target: Any, notice_channel_id: int | None) -> None:
-        stop_before = None
-        if not self.settings.import_full_history:
-            stop_before = time.time() - self.settings.context_window_hours * 3600
+        stop_before = self._stop_before()
         root = target.id
         guild_id = target.guild.id
         if not isinstance(target, discord.ForumChannel):
@@ -430,14 +628,7 @@ class ArbiterBot(discord.Client):
         if is_thread(target):
             return
         for thread in await self._all_threads(target):
-            await self.db.watch_channel(
-                thread.id,
-                guild_id,
-                kind="thread",
-                name=thread.name,
-                parent_id=target.id,
-                archived=bool(thread.archived),
-            )
+            # Job first (carries the notice channel), then watch (its hook is then a no-op).
             await self.db.upsert_import_job(
                 thread.id,
                 guild_id,
@@ -445,10 +636,12 @@ class ArbiterBot(discord.Client):
                 stop_before=stop_before,
                 notice_channel_id=notice_channel_id,
             )
+            await self.ingestor.watch_thread(thread)
+        await self.db.set_threads_synced_at(target.id, time.time())
         self.importer.wake()
 
-    async def _all_threads(self, channel: Any) -> list[discord.Thread]:
-        threads: dict[int, discord.Thread] = {t.id: t for t in getattr(channel, "threads", [])}
+    async def _all_threads(self, channel: Any) -> list[Any]:
+        threads: dict[int, Any] = {t.id: t for t in getattr(channel, "threads", [])}
         for private in (False, True):
             try:
                 async for t in channel.archived_threads(limit=None, private=private):
@@ -475,42 +668,33 @@ class ArbiterBot(discord.Client):
         before = discord.Object(before_id) if before_id else None
         try:
             return [m async for m in ch.history(limit=limit, before=before)]
-        except discord.Forbidden as exc:
+        except (discord.Forbidden, discord.NotFound) as exc:
             raise PermissionError(str(channel_id)) from exc
-        except discord.HTTPException as exc:
-            if exc.status >= 500 or exc.status == 429:
-                raise RateLimitedError(5.0) from exc
-            raise
 
     async def _fetch_after(self, channel_id: int, after_id: int) -> AsyncIterator[Any]:
         ch = await self._resolve_channel(channel_id)
         if not hasattr(ch, "history"):
             return
-        async for m in ch.history(limit=None, after=discord.Object(after_id), oldest_first=True):
-            yield m
-
-    async def _gap_fill_all(self) -> None:
-        for w in await self.db.list_watched():
-            if w.archived or w.kind == "forum":
-                continue
-            try:
-                n = await gap_fill(self.db, self.ingestor, w.channel_id, self._fetch_after)
-                if n:
-                    log.info("Gap-filled %d messages in channel %s", n, w.channel_id)
-            except PermissionError:
-                log.warning("No access to channel %s for gap-fill", w.channel_id)
-            except Exception:
-                log.exception("gap-fill failed for channel %s", w.channel_id)
+        try:
+            async for m in ch.history(
+                limit=None, after=discord.Object(after_id), oldest_first=True
+            ):
+                yield m
+        except discord.Forbidden as exc:
+            raise PermissionError(str(channel_id)) from exc
 
     async def _import_finished(self, job: ImportJob) -> None:
         done, total, oldest = await root_import_finished(self.db, job.root_id)
-        if not done or job.root_id in self._announced_roots:
+        if not done:
             return
-        self._announced_roots.add(job.root_id)
-        target_id = job.notice_channel_id or job.root_id
-        ch = self.get_channel(target_id)
+        jobs = await self.db.list_import_jobs(root_id=job.root_id)
+        notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
+        if not notice_ids:
+            return  # already announced, or a background (startup/thread) import
+        await self.db.clear_import_notice(job.root_id)  # persist: announce once
         text = import_notice(total, oldest, self.settings.tz)
         log.info("Import finished for root %s: %d messages", job.root_id, total)
+        ch = self.get_channel(min(notice_ids))
         if ch is not None and hasattr(ch, "send"):
             with contextlib.suppress(discord.HTTPException):
                 await ch.send(text, allowed_mentions=NO_MENTIONS)
@@ -522,6 +706,15 @@ class ArbiterBot(discord.Client):
             version, commit, self.settings.llm_model, self.settings.effective_selector_model
         )
 
+    async def cached_count(self, channel_id: int, ttl: float = COUNT_CACHE_TTL) -> int:
+        now = time.monotonic()
+        hit = self._count_cache.get(channel_id)
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+        n = await self.db.count_messages(channel_id)
+        self._count_cache[channel_id] = (now, n)
+        return n
+
     async def status_text(self, guild: discord.Guild) -> str:
         paused, _ = await self.db.get_guild_settings(guild.id)
         rows = []
@@ -532,7 +725,7 @@ class ArbiterBot(discord.Client):
                 (
                     w,
                     name,
-                    await self.db.count_messages(w.channel_id),
+                    await self.cached_count(w.channel_id),
                     await self.db.get_import_job(w.channel_id),
                 )
             )
@@ -548,9 +741,6 @@ class ArbiterBot(discord.Client):
         )
 
 
-NOT_WATCHED_HINT_ONE_LINE = commands.NOT_WATCHED_HINT
-
-
 def prune_backups(backup_dir: Path, keep: int) -> list[Path]:
     """Delete all but the newest ``keep`` backups; returns removed paths."""
     backups = sorted(backup_dir.glob("arbiter-*.sqlite3"))
@@ -562,7 +752,7 @@ def prune_backups(backup_dir: Path, keep: int) -> list[Path]:
 
 
 async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> Path:
-    """`.backup` to the data volume (``Database.backup_to`` creates the dir), keep ``keep``."""
+    """`.backup` to the data volume (stepwise, separate connection), keep ``keep`` files."""
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     dest = backup_dir / f"arbiter-{stamp}.sqlite3"
     await db.backup_to(str(dest))

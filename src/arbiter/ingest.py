@@ -6,12 +6,13 @@ Discord objects are accessed duck-typed (attributes only) so tests can use simpl
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from arbiter.aliases import AliasStore, extract_candidates
 from arbiter.db import Database, ImportJob, StoredMessage
@@ -137,7 +138,13 @@ def is_thread(channel: Any) -> bool:
 
 
 class Ingestor:
-    """Stores messages for watched channels; auto-watches threads under watched parents."""
+    """Stores messages for watched channels; auto-watches threads under watched parents.
+
+    ``synced`` holds channel ids whose history is known to be continuous since the current
+    gateway session started (gap-filled or newly watched). Only for those do live messages
+    advance the gap-fill high-water mark — otherwise a live message arriving before a
+    channel's startup gap-fill would hide the messages missed while offline.
+    """
 
     def __init__(
         self,
@@ -146,12 +153,26 @@ class Ingestor:
         bot_user_id: int,
         trusted_bot_ids: Iterable[int] = (),
         aliases: AliasStore | None = None,
+        role_ids_for: Callable[[int], Iterable[int]] | None = None,
+        on_thread_watched: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         self.db = db
         self.bot_user_id = bot_user_id
         self.trusted_bot_ids = frozenset(trusted_bot_ids)
-        self.bot_role_ids: frozenset[int] = frozenset()
+        self.role_ids_for = role_ids_for or (lambda _gid: ())
+        self.on_thread_watched = on_thread_watched
         self.aliases = aliases or AliasStore(db)
+        self.synced: set[int] = set()
+
+    def _record(self, msg: Any) -> StoredMessage | None:
+        guild = getattr(msg, "guild", None) or getattr(msg.channel, "guild", None)
+        roles = self.role_ids_for(guild.id) if guild is not None else ()
+        return to_record(
+            msg,
+            bot_user_id=self.bot_user_id,
+            trusted_bot_ids=self.trusted_bot_ids,
+            bot_role_ids=roles,
+        )
 
     async def channel_is_recorded(self, channel: Any) -> bool:
         """Watched directly, or a thread whose parent is watched (auto-watched on first sight)."""
@@ -164,12 +185,13 @@ class Ingestor:
             return True
         return False
 
-    async def watch_thread(self, thread: Any) -> None:
+    async def watch_thread(self, thread: Any) -> bool:
+        """Watch a thread under a watched parent. Returns True if it was newly watched."""
         parent_id = parent_id_of(thread)
         guild = getattr(thread, "guild", None)
         if parent_id is None or guild is None:
-            return
-        await self.db.watch_channel(
+            return False
+        newly = await self.db.watch_channel(
             thread.id,
             guild.id,
             kind="thread",
@@ -177,19 +199,21 @@ class Ingestor:
             parent_id=parent_id,
             archived=bool(getattr(thread, "archived", False)),
         )
+        if newly:
+            self.synced.add(thread.id)
+            if self.on_thread_watched is not None:
+                await self.on_thread_watched(thread)
+        return newly
 
     async def on_message(self, msg: Any) -> StoredMessage | None:
         if not await self.channel_is_recorded(msg.channel):
             return None
-        rec = to_record(
-            msg,
-            bot_user_id=self.bot_user_id,
-            trusted_bot_ids=self.trusted_bot_ids,
-            bot_role_ids=self.bot_role_ids,
-        )
+        rec = self._record(msg)
         if rec is None:
             return None
         await self.db.insert_message(rec)
+        if rec.channel_id in self.synced:
+            await self.db.advance_high_water(rec.channel_id, rec.id)
         await self._learn(msg, rec)
         return rec
 
@@ -229,21 +253,19 @@ class Ingestor:
     async def on_raw_delete(self, message_ids: Iterable[int]) -> int:
         return await self.db.delete_messages(message_ids)
 
-    async def store_many(self, msgs: Iterable[Any]) -> tuple[int, float | None, int | None]:
-        """Store fetched history. Returns (inserted, oldest created_at, oldest id)."""
+    async def store_many(self, msgs: Iterable[Any]) -> StoreResult:
+        """Store fetched history (skipping bots/system messages)."""
         recs = []
         oldest_at: float | None = None
         oldest_id: int | None = None
+        newest_id: int | None = None
         for m in msgs:
             if oldest_id is None or m.id < oldest_id:
                 oldest_id = m.id
                 oldest_at = m.created_at.timestamp()
-            r = to_record(
-                m,
-                bot_user_id=self.bot_user_id,
-                trusted_bot_ids=self.trusted_bot_ids,
-                bot_role_ids=self.bot_role_ids,
-            )
+            if newest_id is None or m.id > newest_id:
+                newest_id = m.id
+            r = self._record(m)
             if r is not None:
                 recs.append(r)
         n = await self.db.insert_messages(recs)
@@ -253,17 +275,23 @@ class Ingestor:
             if key not in seen:
                 seen.add(key)
                 await self.db.upsert_member(r.guild_id, r.author_id, "", r.author_name)
-        return n, oldest_at, oldest_id
+        return StoreResult(n, oldest_at, oldest_id, newest_id)
+
+
+@dataclass(frozen=True, slots=True)
+class StoreResult:
+    inserted: int
+    oldest_at: float | None
+    oldest_id: int | None
+    newest_id: int | None
 
 
 # ---------------------------------------------------------------------------
 # History import (newest-first, resumable) and gap-fill
+#
+# discord.py already waits out 429s internally, so we only pace requests and back off per job
+# on errors; one failing channel never blocks the others.
 # ---------------------------------------------------------------------------
-class RateLimitedError(Exception):
-    def __init__(self, retry_after: float) -> None:
-        super().__init__(f"rate limited for {retry_after}s")
-        self.retry_after = retry_after
-
 
 # fetch_page(channel_id, before_id, limit) -> messages newest-first
 FetchPage = Callable[[int, int | None, int], Awaitable[Sequence[Any]]]
@@ -271,21 +299,24 @@ FetchPage = Callable[[int, int | None, int], Awaitable[Sequence[Any]]]
 FetchAfter = Callable[[int, int], AsyncIterator[Any]]
 
 
-class ImportListener(Protocol):
-    async def job_finished(self, job: ImportJob) -> None: ...
-
-
 @dataclass(slots=True)
 class ImportConfig:
     page_size: int = 100
     page_delay: float = 0.3
     pages_per_turn: int = 5
-    max_retries: int = 5
+    base_backoff: float = 30.0
+    max_backoff: float = 3600.0
+    idle_wait: float = 300.0
+
+
+def import_backoff(failures: int, cfg: ImportConfig) -> float:
+    return min(cfg.max_backoff, cfg.base_backoff * 2 ** max(0, failures - 1))
 
 
 class HistoryImporter:
     """Round-robins over unfinished import jobs a few pages at a time, so every channel and
-    thread gets its recent history first. Checkpoints after every page."""
+    thread gets its recent history first. Checkpoints after every page. A job that raises is
+    retried with exponential backoff (persisted); a job without access is marked skipped."""
 
     def __init__(
         self,
@@ -296,6 +327,7 @@ class HistoryImporter:
         cfg: ImportConfig | None = None,
         on_finished: Callable[[ImportJob], Awaitable[None]] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.db = db
         self.ingestor = ingestor
@@ -303,116 +335,155 @@ class HistoryImporter:
         self.cfg = cfg or ImportConfig()
         self.on_finished = on_finished
         self.sleep = sleep
+        self.clock = clock
         self._wake = asyncio.Event()
-        self._skip: set[int] = set()
+        self.next_attempt_at: float | None = None
 
     def wake(self) -> None:
         self._wake.set()
 
     async def import_page(self, job: ImportJob) -> bool:
         """Import one page for a job. Returns True when the job is finished."""
-        attempts = 0
-        while True:
-            try:
-                page = await self.fetch_page(job.channel_id, job.before_id, self.cfg.page_size)
-                break
-            except RateLimitedError as exc:
-                attempts += 1
-                if attempts > self.cfg.max_retries:
-                    raise
-                log.info("import rate limited; sleeping %.1fs", exc.retry_after)
-                await self.sleep(exc.retry_after)
+        page = await self.fetch_page(job.channel_id, job.before_id, self.cfg.page_size)
         if not page:
             await self.db.finish_import(job.channel_id)
             return True
-        _, oldest_at, oldest_id = await self.ingestor.store_many(page)
-        added = len(page)
-        assert oldest_id is not None  # noqa: S101
-        await self.db.checkpoint_import(job.channel_id, oldest_id, added, oldest_at)
-        job.before_id = oldest_id
-        job.imported += added
-        if oldest_at is not None and (job.oldest_at is None or oldest_at < job.oldest_at):
-            job.oldest_at = oldest_at
+        res = await self.ingestor.store_many(page)
+        if job.before_id is None and res.newest_id is not None:
+            # First page: everything up to here is known; gap-fill continues from it.
+            await self.db.advance_high_water(job.channel_id, res.newest_id)
+        assert res.oldest_id is not None  # noqa: S101
+        await self.db.checkpoint_import(job.channel_id, res.oldest_id, res.inserted, res.oldest_at)
+        job.before_id = res.oldest_id
+        job.imported += res.inserted
+        if res.oldest_at is not None and (job.oldest_at is None or res.oldest_at < job.oldest_at):
+            job.oldest_at = res.oldest_at
         reached_stop = (
-            job.stop_before is not None and oldest_at is not None and oldest_at < job.stop_before
+            job.stop_before is not None
+            and res.oldest_at is not None
+            and res.oldest_at < job.stop_before
         )
         if len(page) < self.cfg.page_size or reached_stop:
             await self.db.finish_import(job.channel_id)
             return True
         return False
 
+    async def _run_job(self, job: ImportJob) -> bool | None:
+        """Run a few pages. True = finished, False = more to do, None = failed (backing off)."""
+        try:
+            for _ in range(self.cfg.pages_per_turn):
+                if await self.import_page(job):
+                    return True
+                await self.sleep(self.cfg.page_delay)
+        except PermissionError:
+            log.warning("no access to history of channel %s; skipping it", job.channel_id)
+            await self.db.finish_import(job.channel_id, status="skipped")
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # isolate: one broken channel must not stop the others
+            nxt = self.clock() + import_backoff(job.failures + 1, self.cfg)
+            failures = await self.db.import_failed(job.channel_id, nxt)
+            log.warning(
+                "import of channel %s failed (%s, attempt %d); retrying later",
+                job.channel_id,
+                type(exc).__name__,
+                failures,
+            )
+            return None
+        if job.failures or job.next_attempt_at:
+            await self.db.import_succeeded(job.channel_id)
+        return False
+
     async def run_once(self) -> int:
-        """One round-robin pass over unfinished jobs. Returns number of jobs still pending."""
-        jobs = await self.db.list_import_jobs(unfinished=True)
-        pending = 0
-        for job in jobs:
-            if job.channel_id in self._skip:
-                continue
+        """One round-robin pass. Returns the number of jobs runnable right away; jobs waiting
+        on backoff are reflected in ``next_attempt_at``."""
+        now = self.clock()
+        runnable = 0
+        self.next_attempt_at = None
+        for job in await self.db.list_import_jobs(unfinished=True):
             if not await self.db.is_watched(job.channel_id):
                 continue
-            done = False
-            for _ in range(self.cfg.pages_per_turn):
-                try:
-                    done = await self.import_page(job)
-                except PermissionError:
-                    log.warning("no access to history of channel %s; skipping", job.channel_id)
-                    self._skip.add(job.channel_id)
-                    done = False
-                    break
-                if done:
-                    break
-                await self.sleep(self.cfg.page_delay)
-            if done:
+            if job.next_attempt_at is not None and job.next_attempt_at > now:
+                self._note_next(job.next_attempt_at)
+                continue
+            result = await self._run_job(job)
+            if result is True:
                 finished = await self.db.get_import_job(job.channel_id)
                 if finished is not None and self.on_finished is not None:
                     try:
                         await self.on_finished(finished)
                     except Exception:
                         log.exception("import completion hook failed")
-            elif job.channel_id not in self._skip:
-                pending += 1
-        return pending
+            elif result is False:
+                runnable += 1
+            else:
+                updated = await self.db.get_import_job(job.channel_id)
+                if updated is not None and updated.next_attempt_at is not None:
+                    self._note_next(updated.next_attempt_at)
+        return runnable
+
+    def _note_next(self, ts: float) -> None:
+        if self.next_attempt_at is None or ts < self.next_attempt_at:
+            self.next_attempt_at = ts
 
     async def run_forever(self) -> None:
         while True:
+            # Clear *before* the pass: a wake() during the pass is kept and triggers another.
+            self._wake.clear()
             try:
-                pending = await self.run_once()
+                runnable = await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("history import pass failed")
-                pending = 0
-                await self.sleep(30)
-            if pending == 0:
-                self._wake.clear()
-                await self._wake.wait()
+                runnable = 0
+            if runnable:
+                continue
+            timeout = self.cfg.idle_wait
+            if self.next_attempt_at is not None:
+                timeout = max(0.0, min(timeout, self.next_attempt_at - self.clock()))
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout)
 
 
 async def gap_fill(
     db: Database, ingestor: Ingestor, channel_id: int, fetch_after: FetchAfter, batch: int = 100
 ) -> int:
-    """Fetch messages newer than the newest stored one (oldest-first) after a restart."""
-    newest = await db.newest_message_id(channel_id)
-    if newest is None:
+    """Fetch messages newer than the channel's high-water mark (oldest-first) and advance it.
+
+    The high-water mark only moves via import/gap-fill (or live messages once the channel is
+    in sync), so live traffic received before this runs can't hide missed messages."""
+    high_water = await db.get_high_water(channel_id)
+    if high_water is None:
         return 0
     total = 0
     buf: list[Any] = []
-    async for m in fetch_after(channel_id, newest):
+
+    async def flush() -> None:
+        nonlocal total, buf
+        res = await ingestor.store_many(buf)
+        total += res.inserted
+        if res.newest_id is not None:
+            await db.advance_high_water(channel_id, res.newest_id)
+        buf = []
+
+    async for m in fetch_after(channel_id, high_water):
         buf.append(m)
         if len(buf) >= batch:
-            total += (await ingestor.store_many(buf))[0]
-            buf = []
+            await flush()
     if buf:
-        total += (await ingestor.store_many(buf))[0]
+        await flush()
     return total
 
 
 async def root_import_finished(db: Database, root_id: int) -> tuple[bool, int, float | None]:
-    """Whether all jobs of a /watch (channel + its threads) are done; total count & oldest."""
-    jobs = [j for j in await db.list_import_jobs() if j.root_id == root_id]
+    """Whether all jobs of a /watch (channel + its threads) are finished (done or skipped for
+    lack of access); total stored count & oldest timestamp."""
+    jobs = await db.list_import_jobs(root_id=root_id)
     if not jobs:
         return False, 0, None
-    done = all(j.status == "done" for j in jobs)
+    done = all(j.finished for j in jobs)
     total = sum(j.imported for j in jobs)
     oldest = min((j.oldest_at for j in jobs if j.oldest_at is not None), default=None)
     return done, total, oldest
