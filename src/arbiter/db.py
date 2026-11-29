@@ -273,6 +273,13 @@ MIGRATIONS: list[str] = [
         updated_at REAL NOT NULL
     );
     """,
+    # v5: drop ix_messages_channel_id (channel_id, id): no query needs it — lookups by id use
+    # the primary key and per-channel scans use ix_messages_channel_created/_author. Saves
+    # ~25 bytes per message plus its write cost. (ix_messages_guild_author stays: it serves
+    # the per-guild COUNT in /arbiter status.)
+    """
+    DROP INDEX IF EXISTS ix_messages_channel_id;
+    """,
 ]
 
 
@@ -655,17 +662,19 @@ class Database:
         anchor = await self.get_message(channel_id, message_id)
         if anchor is None:
             return []
+        # Row values let SQLite seek ix_messages_channel_created to the anchor directly; the
+        # equivalent OR form only used channel_id and walked the channel to the anchor.
         older = await self._fetchall(
             f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
-            "(m.created_at < ? OR (m.created_at = ? AND m.id < ?)) "
+            "(m.created_at, m.id) < (?, ?) "
             "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
-            (channel_id, anchor.created_at, anchor.created_at, anchor.id, before),
+            (channel_id, anchor.created_at, anchor.id, before),
         )
         newer = await self._fetchall(
             f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
-            "(m.created_at > ? OR (m.created_at = ? AND m.id > ?)) "
+            "(m.created_at, m.id) > (?, ?) "
             "ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
-            (channel_id, anchor.created_at, anchor.created_at, anchor.id, after),
+            (channel_id, anchor.created_at, anchor.id, after),
         )
         msgs = [_row_to_message(r) for r in reversed(older)]
         msgs.append(anchor)
@@ -682,28 +691,32 @@ class Database:
         author_ids: Sequence[int] | None = None,
         limit: int = 20,
     ) -> list[StoredMessage]:
-        """FTS5 search restricted to one channel. ``match`` must be a safe FTS expression."""
-        # The channel's rowids are selected first (index on channel_id), so FTS ranking only
-        # ever touches this channel's rows.
-        inner = "SELECT id FROM messages WHERE channel_id=? AND is_summon=0"
-        params: list[Any] = [channel_id]
+        """FTS5 search restricted to one channel. ``match`` must be a safe FTS expression.
+
+        The FTS index drives the query (CROSS JOIN fixes the join order): its matches are
+        joined to ``messages`` by rowid and filtered to this channel there. Letting the planner
+        push a ``rowid IN (<this channel's ids>)`` list into FTS5 instead ran one MATCH lookup
+        per channel row — seconds to minutes on a large channel."""
+        where = "messages_fts MATCH ? AND x.channel_id=? AND x.is_summon=0"
+        params: list[Any] = [match, channel_id]
         if start is not None:
-            inner += " AND created_at>=?"
+            where += " AND x.created_at>=?"
             params.append(start)
         if end is not None:
-            inner += " AND created_at<?"
+            where += " AND x.created_at<?"
             params.append(end)
         if author_ids:
-            inner += f" AND author_id IN ({','.join('?' * len(author_ids))})"
+            where += f" AND x.author_id IN ({','.join('?' * len(author_ids))})"
             params.extend(author_ids)
         sql = (
             f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
-            "SELECT rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
-            f"WHERE messages_fts MATCH ? AND rowid IN ({inner}) ORDER BY score LIMIT ?"
-            ") hits JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
+            "SELECT messages_fts.rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
+            f"CROSS JOIN messages x ON x.id = messages_fts.rowid WHERE {where} "
+            "ORDER BY score LIMIT ?"
+            ") hits CROSS JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
             "ORDER BY hits.score, m.created_at DESC"
         )
-        rows = await self._fetchall(sql, [match, *params, limit, channel_id])
+        rows = await self._fetchall(sql, [*params, limit, channel_id])
         return [_row_to_message(r) for r in rows]
 
     async def channel_author_ids(self, channel_id: int) -> list[int]:

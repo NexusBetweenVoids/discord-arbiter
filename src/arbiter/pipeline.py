@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -53,7 +54,9 @@ class PipelineConfig:
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     summary_gap_minutes: float = 45
     summary_min_messages: int = 30
-    stream_after_seconds: float = 2.0
+    # Partial edits start this long after the first visible reply token, then at most every
+    # interval (SPEC §3.4); the progress editor additionally spaces Discord edits.
+    stream_after_seconds: float = 1.0
     stream_interval_seconds: float = 1.5
 
 
@@ -160,6 +163,45 @@ def trim_to_budget(newest_first: Sequence[StoredMessage], budget: int) -> list[S
         used += t
     out.reverse()
     return out
+
+
+# Cache-friendly windows (prompt prefix reuse between summons): the window start only moves in
+# coarse steps, so the oldest messages — and with them every short id, which counts from the
+# window start — stay the same between summons a few minutes apart.
+WINDOW_STEP_SECONDS = 1800  # the time cutoff is snapped up to a 30-minute boundary
+BUDGET_STEP_SECONDS = 300  # a token-budget cut is snapped up to a 5-minute boundary …
+BUDGET_STEP_MIN_KEEP = 0.75  # … unless that would drop more than a quarter of the budget
+
+
+def window_since(now: float, hours: float, step: float = WINDOW_STEP_SECONDS) -> float:
+    """Start of the candidate window: ``hours`` back, snapped UP to a ``step`` boundary (the
+    window is never longer than ``hours``)."""
+    return math.ceil((now - hours * 3600) / step) * step
+
+
+def trim_to_budget_stable(
+    newest_first: Sequence[StoredMessage],
+    budget: int,
+    *,
+    step: float = BUDGET_STEP_SECONDS,
+    min_keep: float = BUDGET_STEP_MIN_KEEP,
+) -> list[StoredMessage]:
+    """:func:`trim_to_budget`, but when the budget cuts the window its start is moved up to the
+    next ``step`` boundary, so it doesn't creep forward with every new message. Always a
+    suffix of the exact trim (never over budget); falls back to the exact trim when the
+    snapped window would keep less than ``min_keep`` of its tokens."""
+    kept = trim_to_budget(newest_first, budget)
+    if not kept or len(kept) == len(newest_first):
+        return kept
+    cut = math.ceil(kept[0].created_at / step) * step
+    start = next((i for i, m in enumerate(kept) if m.created_at >= cut), None)
+    if not start:  # None: nothing after the boundary; 0: already on it
+        return kept
+    stable = kept[start:]
+    total = sum(message_tokens(m) for m in kept)
+    if sum(message_tokens(m) for m in stable) < min_keep * total:
+        return kept
+    return stable
 
 
 class EditThrottle:
@@ -287,13 +329,40 @@ def failure_reason(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def validate_ids(ids: Iterable[str], short_to_id: Mapping[str, int]) -> list[int]:
-    """Map short ids back to message ids; ids not in the candidate set are dropped."""
+MAX_SELECTED_IDS = 5000
+_ID_RANGE = re.compile(r"^#?\s*(\d{1,7})\s*(?:-|–|—|\.\.)\s*#?\s*(\d{1,7})$")
+
+
+def validate_ids(ids: Iterable[Any], short_to_id: Mapping[str, int]) -> list[int]:
+    """Map short ids back to message ids; ids not in the candidate set are dropped.
+
+    An inclusive range "a-b" (selector output) expands to every candidate id in it. Ranges
+    are clamped to the candidate set's numeric ids, and the whole expansion is capped at
+    ``MAX_SELECTED_IDS``."""
     out: list[int] = []
-    for sid in ids:
-        real = short_to_id.get(str(sid).strip().lstrip("#"))
-        if real is not None and real not in out:
+    seen: set[int] = set()
+    numeric = [int(k) for k in short_to_id if k.isdigit()]
+    lo, hi = min(numeric, default=0), max(numeric, default=-1)
+
+    def add(sid: str) -> None:
+        real = short_to_id.get(sid)
+        if real is not None and real not in seen:
+            seen.add(real)
             out.append(real)
+
+    for raw in ids:
+        if len(out) >= MAX_SELECTED_IDS:
+            break
+        sid = str(raw).strip().lstrip("#").strip()
+        m = _ID_RANGE.match(sid)
+        if m is None:
+            add(sid)
+            continue
+        a, b = sorted((int(m.group(1)), int(m.group(2))))
+        for n in range(max(a, lo), min(b, hi) + 1):
+            if len(out) >= MAX_SELECTED_IDS:
+                break
+            add(str(n))
     return out
 
 
@@ -327,6 +396,123 @@ def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(header, dict):
         return None, rest.strip()
     return header, rest.strip()
+
+
+TRAILER_KEYS = frozenset({"ids", "aliases"})
+# Start of a trailer object anywhere in the text (also pretty-printed: "{\n  \"ids\"").
+_TRAILER_OPEN = re.compile(r'\{\s*"(?:ids|aliases)"')
+_FENCE_LINE = re.compile(r"^[ \t]*```(?:json|JSON)?[ \t]*$")
+_PARTIAL_OPENERS = ('{"ids"', '{"aliases"')
+
+
+def _line_bounds(text: str, start: int, end: int) -> tuple[int, int, bool]:
+    """Widen [start, end) to whole lines when the object stands on lines of its own
+    (third value: whether it does)."""
+    ls = text.rfind("\n", 0, start) + 1
+    le = text.find("\n", end)
+    le = len(text) if le < 0 else le
+    if text[ls:start].strip() or text[end:le].strip():
+        return start, end, False  # shares a line with reply text: cut only the object
+    return ls, min(le + 1, len(text)), True
+
+
+def _is_opening_fence(text: str, line_start: int) -> bool:
+    """The line ending just before ``line_start`` is a fence that OPENS a block (an odd
+    number of fence lines up to and including it)."""
+    prev_end = line_start - 1
+    if prev_end < 0:
+        return False
+    prev_start = text.rfind("\n", 0, prev_end) + 1
+    if not _FENCE_LINE.match(text[prev_start:prev_end]):
+        return False
+    fences = sum(1 for ln in text[:prev_end].split("\n") if _FENCE_LINE.match(ln))
+    return fences % 2 == 1
+
+
+def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
+    """(trailer, body without it, a dangling/cut-off trailer was dropped).
+
+    Every ``{"ids"…`` / ``{"aliases"…`` object is removed wherever it sits (own line, end of
+    a line, mid-body) and its ids/aliases are collected; an undecodable one (cut off by
+    max_tokens) is dropped with everything after it. A fence is removed only when it opened
+    the trailer (and its closing fence right after it)."""
+    trailer: dict[str, Any] = {}
+    out: list[str] = []
+    pos = 0
+    dangling = False
+    while True:
+        m = _TRAILER_OPEN.search(body, pos)
+        if m is None:
+            out.append(body[pos:])
+            break
+        start = m.start()
+        try:
+            obj, end = _DECODER.raw_decode(body, start)
+        except json.JSONDecodeError:
+            obj, end = None, -1
+        if not isinstance(obj, dict):
+            cut = start
+            ls = body.rfind("\n", 0, start) + 1
+            if not body[ls:start].strip() and _is_opening_fence(body, ls):
+                cut = body.rfind("\n", 0, ls - 1) + 1
+            out.append(body[pos:cut])
+            dangling = True
+            break
+        trailer.update({k: v for k, v in obj.items() if k in TRAILER_KEYS})
+        cut_start, cut_end, own_line = _line_bounds(body, start, end)
+        if own_line and _is_opening_fence(body, cut_start):
+            fence_start = body.rfind("\n", 0, cut_start - 1) + 1
+            nl = body.find("\n", cut_end)
+            closing = body[cut_end : len(body) if nl < 0 else nl]
+            cut_start = fence_start  # the fence opened the trailer
+            if _FENCE_LINE.match(closing):
+                cut_end = len(body) if nl < 0 else nl + 1
+        out.append(body[pos:cut_start])
+        pos = cut_end
+    text = "".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return (trailer or None), text, dangling
+
+
+def split_trailer(body: str) -> tuple[dict[str, Any] | None, str]:
+    """Split the arbiter's trailing JSON (``{"ids":[…],"aliases":{…}}``; own line, end of a
+    line, fenced or pretty-printed) from the reply body. Trailer objects anywhere in the body
+    are cut out and a cut-off one is dropped, so none ever reaches the channel."""
+    trailer, text, _ = _split_trailer(body)
+    return trailer, text
+
+
+def visible_partial(body: str) -> str:
+    """Body text safe to show while streaming: no trailer (complete or still arriving)."""
+    text = split_trailer(body)[1]
+    # An object that may become a trailer: the text after the last "{" is (a prefix of)
+    # '{"ids"' / '{"aliases"'.
+    last = text.rfind("{")
+    if last >= 0:
+        tail = re.sub(r"\s+", "", text[last:])
+        if any(o.startswith(tail) or tail.startswith(o) for o in _PARTIAL_OPENERS):
+            text = text[:last]
+    # A pretty-printed or fenced block whose closing "}" hasn't arrived yet.
+    lines = text.split("\n")
+    for idx in range(len(lines) - 1, -1, -1):
+        stripped = lines[idx].strip()
+        if stripped == "{" or stripped.startswith("`"):  # "`" may be a fence still arriving
+            if not any(ln.strip().startswith("}") for ln in lines[idx + 1 :]):
+                text = "\n".join(lines[:idx])
+            break
+    return text.rstrip()
+
+
+def merge_trailer(
+    header: dict[str, Any] | None, trailer: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Header fields first; ids/aliases from the trailer (new format) win over the same
+    fields in the header (old single-header format, still accepted)."""
+    if not trailer:
+        return header
+    merged = dict(header or {})
+    merged.update({k: v for k, v in trailer.items() if k in TRAILER_KEYS})
+    return merged
 
 
 def header_state(buf: str) -> str:
@@ -617,9 +803,9 @@ class Pipeline:
 
     # ----------------------------------------------------------------- shared helpers
     async def load_window(self, channel_id: int) -> list[StoredMessage]:
-        since = self.clock() - self.cfg.window_hours * 3600
+        since = window_since(self.clock(), self.cfg.window_hours)
         newest_first = await self.db.get_window(channel_id, since)
-        return trim_to_budget(newest_first, self.cfg.max_context_tokens)
+        return trim_to_budget_stable(newest_first, self.cfg.max_context_tokens)
 
     async def display_names(self, guild_id: int, msgs: Iterable[StoredMessage]) -> dict[int, str]:
         msgs = list(msgs)
@@ -673,11 +859,9 @@ class Pipeline:
 
         async def attempt(
             budget: int, reasoning_off: bool
-        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo]:
+        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo, bool]:
             info = CallInfo()
-            throttle = EditThrottle(
-                self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
-            )
+            throttle: EditThrottle | None = None  # starts with the first visible body token
             buf = ""
             header: dict[str, Any] | None = None
             header_done = False
@@ -698,9 +882,16 @@ class Pipeline:
                         if header is not None and on_header is not None:
                             early = await on_header(header)
                             if early is not None:
-                                return header, "", early, info
-                    if throttle.ready(self.monotonic()):
-                        _, body = parse_header(buf)
+                                return header, "", early, info, False
+                    now = self.monotonic()
+                    if throttle is None:
+                        if not visible_partial(parse_header(buf)[1]):
+                            continue
+                        throttle = EditThrottle(
+                            now, self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
+                        )
+                    if throttle.ready(now):
+                        body = visible_partial(parse_header(buf)[1])
                         partial = filter_output(
                             body,
                             limits,
@@ -716,25 +907,34 @@ class Pipeline:
                 if aclose is not None:
                     await aclose()
             header, body = parse_header(buf)
+            trailer, body, dangling = _split_trailer(body)
+            header = merge_trailer(header, trailer)
             if header is not None and not header_done and on_header is not None:
-                early = await on_header(header)
+                early = await on_header(header)  # header incl. trailer aliases, if any
                 if early is not None:
-                    return header, "", early, info
-            return header, body, None, info
+                    return header, "", early, info, dangling
+            return header, body, None, info, dangling
 
-        header, body, early, info = await attempt(max_tokens, False)
+        header, body, early, info, dangling = await attempt(max_tokens, False)
         if early is not None:
             return header, "", early
+        if info.truncated and dangling and finish(body, header):
+            # Cut off inside the trailer: the reply itself is complete; only ids/aliases
+            # were lost. No retry, no sentence trimming.
+            log.info("arbiter reply cut off in its trailer; keeping the complete body")
+            return header, finish(body, header), None
         if info.truncated or not finish(body, header):
             log.warning(
                 "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
                 "truncated" if info.truncated else "empty",
                 info.reasoning_tokens,
             )
-            header, body, early, info = await attempt(max_tokens * RETRY_BUDGET_FACTOR, True)
+            header, body, early, info, dangling = await attempt(
+                max_tokens * RETRY_BUDGET_FACTOR, True
+            )
             if early is not None:
                 return header, "", early
-        if info.truncated:
+        if info.truncated and not dangling:
             body = trim_to_sentence(body)
         return header, finish(body, header), None
 
@@ -842,18 +1042,20 @@ class Pipeline:
         confirmed = await self.aliases.injectable(req.guild_id, user_keys.keys())
         all_names = dict(names)
         all_names.setdefault(req.user_id, req.user_name)
+        # Stable content first (the window changes least between summons), per-summon fields
+        # last: lets providers with prompt caching reuse the long prefix.
         payload = {
+            "candidates": rendered.lines,
+            "nearby": [ln for ln in rendered.lines if ln.startswith("#")][-5:],
+            "people": prompts.people_block(user_keys, all_names, confirmed),
+            "candidate_aliases": cand_aliases,
+            "replied_to": _replied_line(replied, rendered),
             "summon": {
                 "by": prompts.escape_name(req.user_name),
                 "text": prompts.escape_untrusted(req.text, 600),
                 "command": req.mode,
                 "topic": prompts.escape_untrusted(req.topic or "", 200) or None,
             },
-            "replied_to": _replied_line(replied, rendered),
-            "people": prompts.people_block(user_keys, all_names, confirmed),
-            "candidate_aliases": cand_aliases,
-            "nearby": [ln for ln in rendered.lines if ln.startswith("#")][-5:],
-            "candidates": rendered.lines,
         }
         messages = [
             {"role": "system", "content": prompts.SELECTOR_SYSTEM},
@@ -1026,19 +1228,21 @@ class Pipeline:
         )
         user_keys_names = {m.author_id: names.get(m.author_id, m.author_name) for m in selected}
         confirmed = await self.aliases.injectable(req.guild_id, user_keys_names.keys())
+        # Stable content first (messages, people), per-summon fields last (prompt caching).
         payload: dict[str, Any] = {
-            "summoner": prompts.escape_name(req.user_name),
-            "request": prompts.escape_untrusted(req.text, 600) or "(no text: infer what is wanted)",
-            "topic": prompts.escape_untrusted(topic or "", 200) or None,
+            "messages": sel_rendered.lines,
             "span": sel_rendered.span or None,
             "people": prompts.people_block(
                 {uid: prompts.escape_name(n) for uid, n in user_keys_names.items()},
                 names,
                 confirmed,
             ),
-            "replied_to": _replied_line(replied, rendered),
+            "alias_review": None,  # skip path only (filled below); ahead of per-summon fields
             "previous_verdict": prev_payload,
-            "messages": sel_rendered.lines,
+            "replied_to": _replied_line(replied, rendered),
+            "topic": prompts.escape_untrusted(topic or "", 200) or None,
+            "summoner": prompts.escape_name(req.user_name),
+            "request": prompts.escape_untrusted(req.text, 600) or "(no text: infer what is wanted)",
         }
         if not selected and prev_payload is None:
             payload["messages"] = []
@@ -1047,7 +1251,9 @@ class Pipeline:
         # Selector skipped: the arbiter carries the selector's alias duties in its header
         # (SPEC §3.7, no extra AI call).
         alias_keys: dict[int, str] = {}
-        if skip:
+        if not skip:
+            del payload["alias_review"]
+        else:
             alias_keys, cand_aliases = await self.alias_context(req, window)
             payload["alias_review"] = {
                 "members": [
@@ -1057,7 +1263,9 @@ class Pipeline:
                 "candidate_aliases": cand_aliases,
             }
 
-        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled)
+        # Trailer ids are only used on the skip path (verdict basis); with the selector the
+        # selection is the basis, so the model needn't spend output tokens on them.
+        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled, want_ids=skip)
         if skip:
             system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
@@ -1068,7 +1276,10 @@ class Pipeline:
             mode, "verdict"
         )
 
-        await progress.status("⚖️ Deliberating…")
+        if not skip:
+            # Skip path: "Reading N messages" was just posted and the reply streams within
+            # moments, so a second status edit would only use up the edit rate limit.
+            await progress.status("⚖️ Deliberating…")
 
         cache_hit: dict[str, VerdictRecord] = {}
 
@@ -1194,7 +1405,7 @@ class Pipeline:
             await progress.status("⚖️ Reconsidering…")
             names = {s["author_id"]: s["author"] for s in snap}
             header, body, _ = await self._generate(
-                prompts.arbiter_system("appeal"),
+                prompts.arbiter_system("appeal", want_ids=False),
                 prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
                 progress,
                 limits_kind="verdict",
@@ -1265,10 +1476,10 @@ class Pipeline:
                 messages, json_mode=True, max_tokens=RECALL_PLANNER_MAX_TOKENS
             )
             return RecallPlan.model_validate(extract_json_object(raw))
-        except (SelectorError, ValidationError) as exc:
-            log.warning(
-                "recall planner output invalid (%s); using keyword fallback", type(exc).__name__
-            )
+        except (SelectorError, ValidationError, LLMError) as exc:
+            # The planner fails fast (short timeout, no HTTP retries): a local keyword search
+            # still answers most recall questions.
+            log.warning("recall planner failed (%s); using keyword fallback", failure_reason(exc))
             return RecallPlan(keywords=fallback_keywords(query))
 
     async def channel_people(
@@ -1287,10 +1498,15 @@ class Pipeline:
         return dt.timestamp()
 
     async def recall_search(
-        self, channel_id: int, guild_id: int, plan: RecallPlan
+        self,
+        channel_id: int,
+        guild_id: int,
+        plan: RecallPlan,
+        people: tuple[dict[int, tuple[str, str]], dict[int, list[str]]] | None = None,
     ) -> list[StoredMessage]:
-        """Local search (no AI): FTS5 hits with context, or busiest bursts. One channel only."""
-        members, aliases = await self.channel_people(guild_id, channel_id)
+        """Local search (no AI): FTS5 hits with context, or busiest bursts. One channel only.
+        ``people`` is :meth:`channel_people` when the caller already has it."""
+        members, aliases = people or await self.channel_people(guild_id, channel_id)
         author_ids = sorted(resolve_people(plan.authors, members, aliases)) or None
         start, end = self._date_ts(plan.date_from), self._date_ts(plan.date_to)
         if start is not None and end is not None and end <= start:
@@ -1335,7 +1551,9 @@ class Pipeline:
         await progress.status("🔎 Searching this channel's history…")
         members, aliases = await self.channel_people(req.guild_id, req.channel_id)
         plan = await self.plan_recall(query, members, aliases)
-        found = await self.recall_search(req.channel_id, req.guild_id, plan)
+        found = await self.recall_search(
+            req.channel_id, req.guild_id, plan, people=(members, aliases)
+        )
         if not found:
             return PipelineResult(
                 "🔎 I couldn't find anything about that in this channel's history.", "answer"
@@ -1354,7 +1572,7 @@ class Pipeline:
             "excerpts": rendered.lines,
         }
         _, body, _ = await self._generate(
-            prompts.arbiter_system("recall"),
+            prompts.arbiter_system("recall", want_ids=False),
             prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
             progress,
             limits_kind="recall",

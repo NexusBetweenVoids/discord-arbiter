@@ -35,8 +35,12 @@ from arbiter.summon import decide_summon
 log = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL = 30
+SYNC_CONCURRENCY = 4  # channels gap-filled in parallel after (re)connecting
 BACKUP_HOUR_UTC = 3
 COUNT_CACHE_TTL = 300.0
+# Progress edits are spaced at least this far apart: with the final edit that keeps a summon
+# within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
+EDIT_MIN_INTERVAL = 1.25
 
 
 def make_intents() -> discord.Intents:
@@ -48,14 +52,78 @@ def make_intents() -> discord.Intents:
     return intents
 
 
-class MessageProgress:
+class ProgressEditor:
+    """Per-summon progress output that never blocks the pipeline (SPEC §3.4).
+
+    ``status``/``partial`` only record the newest text and return at once; one background
+    task sends it (superseded texts are dropped, order is kept). ``final`` stops further
+    progress output, waits for an edit already in flight (so it can't land after the answer)
+    and then sends the answer itself — the final text always wins and nothing is edited
+    after it. A failed progress edit is logged, never fatal."""
+
+    min_interval = EDIT_MIN_INTERVAL
+
+    def __init__(self) -> None:
+        self._pending: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._sending = False
+        self._last_sent: float | None = None
+
+    async def _send(self, text: str) -> Any:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def _submit(self, text: str) -> None:
+        if self._closed:
+            return
+        self._pending = text
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._drain(), name="progress-editor")
+
+    async def _drain(self) -> None:
+        while self._pending is not None and not self._closed:
+            if self._last_sent is not None:
+                wait = self._last_sent + self.min_interval - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)  # newer texts keep replacing _pending meanwhile
+                    continue
+            text, self._pending = self._pending, None
+            self._sending = True
+            try:
+                await self._send(text)
+            except Exception as exc:  # noqa: BLE001 - progress output is best effort
+                log.debug("progress edit failed: %s", getattr(exc, "status", exc))
+            finally:
+                self._sending = False
+                self._last_sent = time.monotonic()
+
+    async def status(self, text: str) -> None:
+        self._submit(filter_output(text, STATUS))
+
+    async def partial(self, text: str) -> None:
+        self._submit(text)
+
+    async def _close(self) -> None:
+        self._closed = True
+        self._pending = None
+        task = self._task
+        if task is not None and not task.done():
+            if not self._sending:
+                task.cancel()  # only waiting for its edit slot: the final goes now
+            # asyncio.wait never raises the task's own cancellation/exception, but a
+            # cancellation of *this* coroutine (e.g. bot shutdown) still propagates.
+            await asyncio.wait({task})
+
+
+class MessageProgress(ProgressEditor):
     """Status reply to a mention summon, edited in place into the final answer."""
 
     def __init__(self, source: discord.Message) -> None:
+        super().__init__()
         self.source = source
         self.message: discord.Message | None = None
 
-    async def _show(self, text: str) -> None:
+    async def _send(self, text: str) -> None:
         if self.message is None:
             self.message = await self.source.reply(
                 text, mention_author=False, allowed_mentions=NO_MENTIONS
@@ -63,40 +131,40 @@ class MessageProgress:
         else:
             await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
 
-    async def status(self, text: str) -> None:
-        await self._show(filter_output(text, STATUS))
-
-    async def partial(self, text: str) -> None:
-        with contextlib.suppress(discord.HTTPException):
-            await self._show(text)
-
     async def final(self, text: str) -> int | None:
-        await self._show(text)
+        await self._close()
+        await self._send(text)
         return self.message.id if self.message else None
 
 
-class InteractionProgress:
+class InteractionProgress(ProgressEditor):
     """Deferred slash-command response, edited in place."""
 
     def __init__(self, interaction: discord.Interaction) -> None:
+        super().__init__()
         self.interaction = interaction
 
-    async def status(self, text: str) -> None:
-        await self.interaction.edit_original_response(
-            content=filter_output(text, STATUS), allowed_mentions=NO_MENTIONS
-        )
-
-    async def partial(self, text: str) -> None:
-        with contextlib.suppress(discord.HTTPException):
-            await self.interaction.edit_original_response(
-                content=text, allowed_mentions=NO_MENTIONS
-            )
-
-    async def final(self, text: str) -> int | None:
-        msg = await self.interaction.edit_original_response(
+    async def _send(self, text: str) -> Any:
+        return await self.interaction.edit_original_response(
             content=text, allowed_mentions=NO_MENTIONS
         )
+
+    async def final(self, text: str) -> int | None:
+        await self._close()
+        msg = await self._send(text)
         return msg.id
+
+
+async def keep_typing(channel: Any) -> None:
+    """Typing indicator as a background task: started without waiting for Discord, cancelled
+    when the summon is done. A failure only loses the indicator, never the summon."""
+    try:
+        async with channel.typing():
+            await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.debug("typing indicator failed: %s", getattr(exc, "status", exc))
 
 
 class ArbiterBot(discord.Client):
@@ -113,31 +181,31 @@ class ArbiterBot(discord.Client):
         self.db = db
         self.tree = app_commands.CommandTree(self)
         self.aliases = AliasStore(db)
-        self.selector_llm = LLMClient(
-            base_url=settings.effective_selector_base_url,
-            api_key=settings.effective_selector_api_key.get_secret_value(),
-            model=settings.effective_selector_model,
+        self.arbiter_llm = LLMClient(
+            base_url=settings.llm_base_url,
+            api_key=settings.llm_api_key.get_secret_value(),
+            model=settings.llm_model,
             timeout=settings.llm_timeout_seconds,
             provider_prefs=settings.provider_prefs,
             reasoning=settings.reasoning,
         )
-        same = (
+        same_endpoint = (
             settings.effective_selector_base_url == settings.llm_base_url
             and settings.effective_selector_api_key.get_secret_value()
             == settings.llm_api_key.get_secret_value()
-            and settings.effective_selector_model == settings.llm_model
         )
-        self.arbiter_llm = (
-            self.selector_llm
-            if same
-            else LLMClient(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key.get_secret_value(),
-                model=settings.llm_model,
-                timeout=settings.llm_timeout_seconds,
-                provider_prefs=settings.provider_prefs,
-                reasoning=settings.reasoning,
-            )
+        # Selector + recall planner fail fast (own timeout, no HTTP retries: the pipeline
+        # retries once and falls back). On the same endpoint it shares the arbiter's
+        # connection pool, so the selector call leaves a warm connection for the arbiter.
+        self.selector_llm = LLMClient(
+            base_url=settings.effective_selector_base_url,
+            api_key=settings.effective_selector_api_key.get_secret_value(),
+            model=settings.effective_selector_model,
+            timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
+            provider_prefs=settings.provider_prefs,
+            reasoning=settings.reasoning,
+            client=self.arbiter_llm.client if same_endpoint else None,
+            max_retries=0,
         )
         self.pipeline = Pipeline(
             db,
@@ -212,6 +280,13 @@ class ArbiterBot(discord.Client):
         self.spawn(self._heartbeat_loop(), "heartbeat")
         self.spawn(self._backup_loop(), "backup")
         self.spawn(self.importer.run_forever(), "importer")
+        self.spawn(self.warm_up_llm(), "llm-warm-up")
+
+    async def warm_up_llm(self) -> None:
+        """Open the LLM endpoint connection(s) in the background (no tokens spent), so the
+        first summon doesn't pay DNS + TCP + TLS."""
+        # A selector sharing the arbiter's pool has nothing of its own to warm (returns False).
+        await asyncio.gather(self.arbiter_llm.warm_up(), self.selector_llm.warm_up())
 
     async def close(self) -> None:
         for t in list(self._tasks):
@@ -221,9 +296,8 @@ class ArbiterBot(discord.Client):
                 await t
         maintenance.request_stop()  # end a running FTS merge step loop promptly
         await super().close()
-        await self.selector_llm.aclose()
-        if self.arbiter_llm is not self.selector_llm:
-            await self.arbiter_llm.aclose()
+        await self.selector_llm.aclose()  # no-op when it shares the arbiter's pool
+        await self.arbiter_llm.aclose()
 
     async def on_ready(self) -> None:
         assert self.user is not None  # noqa: S101
@@ -325,16 +399,29 @@ class ArbiterBot(discord.Client):
                         await self.discover_threads(parent)
                     except Exception:
                         log.exception("thread discovery failed for %s", w.channel_id)
-        for w in await self.db.list_watched():
-            if w.gone is not None:
-                continue  # lost access earlier: retried on the next /watch, not every restart
-            await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+        sem = asyncio.Semaphore(SYNC_CONCURRENCY)
+
+        async def one(w: Any) -> None:
+            async with sem:
+                await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+
+        # Lost access earlier: retried on the next /watch, not every restart.
+        await asyncio.gather(*(one(w) for w in await self.db.list_watched() if w.gone is None))
 
     async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
         n = 0
         if not archived and kind != "forum":
             try:
-                n = await gap_fill(self.db, self.ingestor, channel_id, self._fetch_after)
+                # The gateway cache knows each channel's newest message id: channels with
+                # nothing new since the high-water mark need no REST call at all.
+                cached = self.get_channel(channel_id)
+                n = await gap_fill(
+                    self.db,
+                    self.ingestor,
+                    channel_id,
+                    self._fetch_after,
+                    last_message_id=getattr(cached, "last_message_id", None),
+                )
                 if n:
                     log.info("Gap-filled %d messages in channel %s", n, channel_id)
             except ChannelGoneError:
@@ -404,7 +491,7 @@ class ArbiterBot(discord.Client):
         if message.guild is None or self.user is None:
             return
         recorded = await self.ingestor.channel_is_recorded(message.channel)
-        stored = await self.ingestor.on_message(message) if recorded else None
+        stored = await self.ingestor.on_message(message, recorded=True) if recorded else None
         trusted = message.author.id in self.settings.trusted_bot_id_set
         ref = message.reference
         reply_to_id = ref.message_id if ref is not None else None
@@ -529,16 +616,24 @@ class ArbiterBot(discord.Client):
         *,
         typing_channel: Any = None,
     ) -> PipelineResult:
-        cm = typing_channel.typing() if typing_channel is not None else contextlib.nullcontext()
+        typing = (
+            asyncio.create_task(keep_typing(typing_channel), name="typing")
+            if typing_channel is not None
+            else None
+        )
         try:
-            async with cm:
-                result = await self.pipeline.run(req, progress)
+            result = await self.pipeline.run(req, progress)
         except discord.HTTPException as exc:
             log.warning("Discord error during summon: %s", exc.status)
             result = PipelineResult("⚠️ Discord error, try again", "error")
         except Exception:
             log.exception("summon failed")
             result = PipelineResult("⚠️ Something went wrong, try again", "error")
+        finally:
+            if typing is not None:
+                typing.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await typing
         await self._deliver(req.channel_id, req.user_id, req.text, result, progress, ticket)
         return result
 

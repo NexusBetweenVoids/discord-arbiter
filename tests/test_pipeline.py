@@ -188,7 +188,7 @@ async def test_small_window_skips_selector_and_returns_verdict(db, clock):
     assert sel.calls == []  # call 1 skipped
     assert r.kind == "verdict" and r.selector_skipped and r.text.startswith("⚖️ Kim wins")
     assert set(r.selected_ids) == {101, 102}
-    assert rec.statuses == ["🔍 Reading 3 messages…", "⚖️ Deliberating…"]
+    assert rec.statuses == ["🔍 Reading 3 messages…"]  # no "Deliberating…" on the skip path
     system = arb.calls[0]["messages"][0]["content"]
     assert "Infer what the summoner wants" in system
     v = await db.last_verdict(CHAN_A)
@@ -548,7 +548,9 @@ def test_prompt_header_format_is_one_line():
 
     s = prompts.arbiter_system("verdict")
     line = next(ln for ln in s.splitlines() if ln.startswith('{"kind"'))
-    assert line.endswith("]}")
+    assert line.endswith('"}') and '"ids"' not in line  # header: kind + winner only
+    trailer = next(ln for ln in s.splitlines() if ln.startswith('{"ids"'))
+    assert trailer.endswith("]}")  # ids go on the trailing line
 
 
 async def test_cache_requires_exact_message_set(db, clock):
