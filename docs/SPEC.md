@@ -1,4 +1,4 @@
-# Discord Arbiter Bot — Specification (v0.2)
+# Discord Arbiter Bot — Specification (v0.3)
 
 > Status: **v0.3 — approved by owner 2026-11-29.**
 > Bot name: **Arbiter**. Repo: `NexusBetweenVoids/discord-arbiter` (public, AGPL-3.0).

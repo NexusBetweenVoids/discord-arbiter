@@ -8,8 +8,8 @@
 
 Your group chat has been arguing about the GPU for forty minutes. Mention `@Arbiter` and it
 reads the thread, finds the part that matters, and rules: who's right, why, done. It runs on
-your own box with your own API key, keeps the chat history in a local SQLite file, and never
-re-rolls a verdict just because the loser asked again.
+your own box with your own API key, keeps the chat history in a local SQLite file, and gives
+each side exactly one `/appeal` — after that, the ruling stands.
 
 <div align="center">
 
