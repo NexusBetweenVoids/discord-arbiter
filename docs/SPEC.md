@@ -151,6 +151,7 @@ Two AI calls in total; still channel-isolated.
 | `SELECTOR_BASE_URL` / `SELECTOR_API_KEY` / `SELECTOR_MODEL` | Selector; falls back to `LLM_*` | = `LLM_*` |
 | `OPENROUTER_PROVIDER_PREFS` | Provider routing, e.g. `data_collection: deny` | deny data collection |
 | `LLM_TIMEOUT_SECONDS` | Per-call timeout | 30 |
+| `SELECTOR_TIMEOUT_SECONDS` | Selector / recall-planner timeout; no HTTP retries (the pipeline retries once, then falls back to the recent window / a keyword search) | 10 |
 | `LLM_REASONING` | OpenRouter `reasoning` control for both calls: `off`, an effort (`minimal`…`high`), a token cap, or `default` | off |
 | `CONTEXT_WINDOW_HOURS` | How far back a summon looks | 24 |
 | `IMPORT_FULL_HISTORY` | Import whole history on `/watch` | true |
