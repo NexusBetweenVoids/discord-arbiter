@@ -160,8 +160,9 @@ class Driver:
         content = f"{self.mention()} {text}".strip() if mention else text
         msg = self.post(channel_id, content, reply_to=reply_to)
         self.summons += 1
-        if not exempt:
-            self._last_summon = time.monotonic()
+        # Arbiter also stamps the user cooldown on exempt summons (limits.py claim_cooldown),
+        # so the next normal summon must wait a full cooldown after an exempt one too.
+        self._last_summon = time.monotonic()
         return msg
 
     def _find_reply(self, channel_id: int, to_id: int) -> dict[str, Any] | None:

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from tests.integration.driver import Driver, Reply
+from tests.integration.driver import Driver, Reply, is_status
 
 pytestmark = pytest.mark.integration
 
@@ -29,7 +29,7 @@ def assert_clean(r: Reply) -> None:
     assert not r.raw.get("mentions"), r.raw.get("mentions")
     assert not r.raw.get("mention_everyone"), "mention_everyone set"
     assert not r.raw.get("mention_roles"), r.raw.get("mention_roles")
-    assert not r.content.startswith(("🔍", "⚖️ Deliberating")), r.content
+    assert not is_status(r.content), r.content
 
 
 def assert_short(r: Reply, lines: int = MAX_VERDICT_LINES, chars: int = MAX_VERDICT_CHARS) -> None:
@@ -139,8 +139,8 @@ def test_04_clarify_then_continue(drv: Driver, fresh_context, run_id, record) ->
     th = fresh_context("clarify")
     drv.say(
         th,
-        f"[{run_id}] anyone know if the bakery on 5th is open on Sundays?",
-        f"[{run_id}] also my bike tyre is flat again",
+        f"[{run_id}] just got back from the gym",
+        f"[{run_id}] the new coffee machine at work is really loud",
     )
     q = drv.summon(th, "")
     r = drv.wait_reply(th, int(q["id"]))
@@ -152,7 +152,7 @@ def test_04_clarify_then_continue(drv: Driver, fresh_context, run_id, record) ->
     # Reply to the clarifying question WITHOUT an @mention: continues the summon.
     a = drv.summon(
         th,
-        "is the bakery open on Sundays? answer from the chat",
+        "is a loud coffee machine worse than a slow one? one line",
         reply_to=r.id,
         mention=False,
         exempt=True,
