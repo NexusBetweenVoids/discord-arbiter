@@ -82,6 +82,11 @@ class Settings(BaseSettings):
     # tldr/summary cover the most recent conversation: back from the newest message to the
     # first quiet gap longer than this (at least the last 30 messages, at most the window).
     summary_gap_minutes: int = 45
+    # Reacting with this emoji on a message in a watched channel summons a judgement anchored
+    # at that message (needs the non-privileged Guild Message Reactions intent, added only
+    # when enabled).
+    reaction_summon: bool = False
+    reaction_summon_emoji: str = "⚖️"
 
     limits_enabled: bool = True
     user_cooldown_seconds: int = 20
@@ -180,6 +185,13 @@ class Settings(BaseSettings):
         if v not in ("text", "json"):
             raise ValueError("LOG_FORMAT must be text or json")
         return v
+
+    @field_validator("reaction_summon_emoji", mode="before")
+    @classmethod
+    def _empty_emoji_is_default(cls, v: Any) -> Any:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return "⚖️"
+        return v.strip() if isinstance(v, str) else v
 
     @field_validator("backup_keep", mode="before")
     @classmethod
