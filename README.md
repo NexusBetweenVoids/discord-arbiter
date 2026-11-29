@@ -165,6 +165,7 @@ name of the offending setting (never its value).
 | `CHANNEL_COOLDOWN_SECONDS` | `5` | Per-channel cooldown |
 | `GUILD_DAILY_REQUEST_CAP` | `200` | Summons per server per UTC day (override per server with `/arbiter cap`) |
 | `GUILD_DAILY_CAP_MAX` | `1000` | Upper bound for `/arbiter cap <value>` |
+| `LEDGER_DEFAULT_ENABLED` | `false` | `/record` and `/leaderboard` in servers that never ran `/arbiter ledger on\|off` (opt-in: off until an admin turns it on; see [Commands](#commands)) |
 
 ### Storage, backups and logging
 
@@ -213,6 +214,9 @@ settings:
 | `/arbiter pause` | — | Manage Server (public) | Stop answering in this server (still records) |
 | `/arbiter resume` | — | Manage Server (public) | Resume answering |
 | `/arbiter verdicts` | `mode` | Manage Server (public) | `off`: no winners in this channel (answers and summaries still work); `on` |
+| `/arbiter ledger` | `mode` | Manage Server (ephemeral) | Turn `/record` + `/leaderboard` `on`/`off` in this server (default `LEDGER_DEFAULT_ENABLED`, off) |
+| `/record` | `user`, `private` | anyone (when the ledger is on) | Wins / losses / appeals won / current streak from stored verdicts |
+| `/leaderboard` | `period` | anyone (when the ledger is on) | Top 10 by verdicts won: `week`, `month` or `all` (plain names, no pings) |
 | `/help` | — | anyone (ephemeral) | What Arbiter does, with examples |
 | `/version` | — | anyone (ephemeral) | Version, git commit and model ids |
 
@@ -224,6 +228,13 @@ infers the question from recent messages or the message it replies to. Replying 
 message only summons it if the reply text contains an explicit `@Arbiter` (Discord's automatic
 reply-ping doesn't count) — except when answering its clarifying question within 5 minutes.
 `@Arbiter why?` in reply to a verdict follows up on that verdict.
+
+**Ledger.** `/record` and `/leaderboard` are computed from stored verdicts only (no AI call,
+nothing posted unprompted). A verdict counts when its named winner matches one of its parties;
+the winner gets a win and every other party a loss. A verdict and its appeal are one dispute:
+when the appeal names a winner, that result replaces the original (an appeal is *won* when the
+appellant wins after having lost). `week`/`month` mean the last 7/30 days. The per-server switch
+is stored in the `meta` table (no schema change).
 
 **Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
 try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
