@@ -20,6 +20,7 @@ from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info
 from arbiter.db import Database, ImportJob
 from arbiter.ingest import (
+    ChannelGoneError,
     HistoryImporter,
     Ingestor,
     gap_fill,
@@ -147,6 +148,7 @@ class ArbiterBot(discord.Client):
                 selector_skip_messages=settings.selector_skip_messages,
                 selector_skip_tokens=settings.selector_skip_tokens,
                 verdict_cache_minutes=settings.verdict_cache_minutes,
+                summary_gap_minutes=settings.summary_gap_minutes,
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
             ),
@@ -296,6 +298,8 @@ class ArbiterBot(discord.Client):
                     except Exception:
                         log.exception("thread discovery failed for %s", w.channel_id)
         for w in await self.db.list_watched():
+            if w.gone is not None:
+                continue  # lost access earlier: retried on the next /watch, not every restart
             await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
 
     async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
@@ -305,8 +309,17 @@ class ArbiterBot(discord.Client):
                 n = await gap_fill(self.db, self.ingestor, channel_id, self._fetch_after)
                 if n:
                     log.info("Gap-filled %d messages in channel %s", n, channel_id)
+            except ChannelGoneError:
+                if await self.db.mark_gone(channel_id, "deleted"):
+                    log.info("Channel %s no longer exists; stopped watching it", channel_id)
+                return 0
             except PermissionError:
-                log.warning("No access to channel %s for gap-fill", channel_id)
+                if await self.db.mark_gone(channel_id, "inaccessible"):
+                    log.warning(
+                        "No access to channel %s for gap-fill; skipping it until the next /watch",
+                        channel_id,
+                    )
+                return 0
             except Exception:
                 log.exception("gap-fill failed for channel %s", channel_id)
                 return 0
@@ -441,6 +454,12 @@ class ArbiterBot(discord.Client):
         # Bot added to a (private) thread: same as discovering it.
         await self.on_thread_create(thread)
 
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        """A thread was deleted on Discord: stop watching it, keep its stored messages."""
+        if await self.db.mark_gone(payload.thread_id, "deleted"):
+            self.ingestor.synced.discard(payload.thread_id)
+            log.info("Thread %s was deleted; stopped watching it", payload.thread_id)
+
     async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
         archived = (payload.data.get("thread_metadata") or {}).get("archived")
         if archived is None:
@@ -570,6 +589,11 @@ class ArbiterBot(discord.Client):
         """Start watching. Returns True if newly watched (False: already active)."""
         guild = target.guild
         previous = await self.db.get_watched(target.id)
+        # /watch retries channels/threads we lost access to earlier.
+        for cid in await self.db.clear_inaccessible(target.id):
+            w = await self.db.get_watched(cid)
+            if w is not None and w.active:
+                self.spawn(self.sync_channel(cid, archived=w.archived, kind=w.kind), f"retry-{cid}")
         if previous is not None and previous.active:
             return False
         if is_thread(target):
@@ -657,7 +681,9 @@ class ArbiterBot(discord.Client):
         if ch is None:
             try:
                 ch = await self.fetch_channel(channel_id)
-            except (discord.Forbidden, discord.NotFound) as exc:
+            except discord.NotFound as exc:  # 404 / Unknown Channel (10003)
+                raise ChannelGoneError(str(channel_id)) from exc
+            except discord.Forbidden as exc:  # 403 / Missing Access (50001)
                 raise PermissionError(str(channel_id)) from exc
         return ch
 
@@ -682,6 +708,8 @@ class ArbiterBot(discord.Client):
                 limit=None, after=discord.Object(after_id), oldest_first=True
             ):
                 yield m
+        except discord.NotFound as exc:
+            raise ChannelGoneError(str(channel_id)) from exc
         except discord.Forbidden as exc:
             raise PermissionError(str(channel_id)) from exc
 

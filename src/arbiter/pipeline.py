@@ -51,6 +51,8 @@ class PipelineConfig:
     verdict_cache_minutes: float = 10
     recall_max_tokens: int = 15000
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
+    summary_gap_minutes: float = 45
+    summary_min_messages: int = 30
     stream_after_seconds: float = 2.0
     stream_interval_seconds: float = 1.5
 
@@ -125,6 +127,23 @@ def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
 
 # Arbiter header kinds that pick tighter/other output caps in auto mode.
 HEADER_LIMIT_KINDS = ("tldr", "summary")
+
+
+def latest_bursts(
+    window: Sequence[StoredMessage], *, gap_seconds: float, min_messages: int
+) -> list[StoredMessage]:
+    """Chronological ``window`` -> its most recent conversation burst(s): newest messages back
+    to the first gap > ``gap_seconds`` once at least ``min_messages`` are collected."""
+    msgs = list(window)
+    if not msgs:
+        return []
+    start = len(msgs) - 1
+    while start > 0:
+        gap = msgs[start].created_at - msgs[start - 1].created_at
+        if gap > gap_seconds and len(msgs) - start >= min_messages:
+            break
+        start -= 1
+    return msgs[start:]
 
 
 def message_tokens(m: StoredMessage) -> int:
@@ -473,6 +492,18 @@ _RECALL_LAST = re.compile(
 )
 
 
+_REJUDGE = re.compile(
+    r"(?i)\b(?:re-?judge|re-?rule|rule\s+again|judge\s+(?:it|this|that)?\s*again|reconsider"
+    r"|re-?evaluate|who\s+(?:won|wins|is\s+right|was\s+right)|are\s+you\s+sure"
+    r"|(?:that's|thats|that\s+is)\s+wrong|change\s+(?:your|the)\s+(?:verdict|ruling|mind))"
+)
+
+
+def rejudge_hint(text: str) -> bool:
+    """Does a follow-up on a verdict ask for a new ruling (vs. a question about it)?"""
+    return bool(_REJUDGE.search(text))
+
+
 def recall_hint(text: str) -> Literal["first", "last"] | None:
     """Cheap local hint (no AI) that a question is about the channel's past: "first" for
     when-did-someone-first / who-first questions, "last" for last-time / did-anyone-ever."""
@@ -719,6 +750,16 @@ class Pipeline:
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    def latest_conversation(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
+        """The current / most recent discussion for tldr & summary (SPEC §3.3): walk back from
+        the newest message and stop at a quiet gap longer than ``summary_gap_minutes``, but
+        always keep at least ``summary_min_messages`` (the window is already token-capped)."""
+        return latest_bursts(
+            window,
+            gap_seconds=self.cfg.summary_gap_minutes * 60,
+            min_messages=self.cfg.summary_min_messages,
+        )
+
     # ----------------------------------------------------------------- recall routing
     async def should_recall(self, req: SummonRequest, window: Sequence[StoredMessage]) -> bool:
         """Skip path (no selector): route a question about the past to recall (SPEC §4.6)
@@ -872,6 +913,15 @@ class Pipeline:
         if req.reply_to_id is not None:
             replied = await self.db.get_message(req.channel_id, req.reply_to_id)
 
+        # Follow-ups on a verdict and clarify continuations are new questions about a ruling:
+        # they never get the "(already ruled)" cache (SPEC §4.4 cache is for re-asks only).
+        no_cache = prev_verdict is not None or req.clarified
+        # A follow-up that isn't asking for a re-judgement ("why?", "strongest point?") is
+        # answered as a question: answer limits, no new verdict row.
+        follow_up_question = (
+            prev_verdict is not None and req.mode == "ask" and not rejudge_hint(req.text)
+        )
+
         if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
             hours = int(self.cfg.window_hours)
             return PipelineResult(f"📭 Nothing to summarise from the last {hours} h here.", "info")
@@ -886,15 +936,18 @@ class Pipeline:
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
         # in the skip path this is the only intent signal before the arbiter call.
         kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
-        # A tldr/summary without a topic covers ALL active topics: it gets the whole window
-        # (already capped at MAX_CONTEXT_TOKENS), so the selector, which picks one topic, is
-        # not needed (its alias duties move to the arbiter header as in the skip path).
+        # A tldr/summary without a topic covers ALL topics of the most recent conversation
+        # (latest_conversation: back to a quiet gap, capped at MAX_CONTEXT_TOKENS), so the
+        # selector, which picks one topic, is not needed (its alias duties move to the arbiter
+        # header as in the skip path). With a topic, the selector narrows the full window.
         if (req.mode in ("tldr", "summary") or kw_mode is not None) and not req.topic:
             skip = True
         if skip and kw_mode is not None:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
+        if mode in ("tldr", "summary") and not req.topic:
+            selected = self.latest_conversation(window)
         if skip and mode == "auto" and await self.should_recall(req, window):
             return await self.recall(req, progress, query=req.text)
         if not skip:
@@ -934,10 +987,11 @@ class Pipeline:
                         "summary": "summary",
                     }.get(sel.intent, "auto")
                     if mode in ("tldr", "summary") and not req.topic:
-                        selected, topic = list(window), None  # every topic, not just one
+                        # every topic of the latest conversation, not just one
+                        selected, topic = self.latest_conversation(window), None
                     if mode == "verdict" and not verdicts_enabled:
                         return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
-                    if mode == "verdict":
+                    if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
                             req.channel_id, [m.id for m in selected]
                         )
@@ -949,6 +1003,9 @@ class Pipeline:
                                 selected_ids=cached.message_ids,
                                 selector_skipped=False,
                             )
+
+        if follow_up_question and mode in ("auto", "verdict"):
+            mode = "question"
 
         # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
         prev_payload = None
@@ -1009,7 +1066,9 @@ class Pipeline:
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
             allowed_urls |= extract_urls([replied.content])
-        limits_kind = {"tldr": "tldr", "summary": "summary"}.get(mode, "verdict")
+        limits_kind = {"tldr": "tldr", "summary": "summary", "question": "answer"}.get(
+            mode, "verdict"
+        )
 
         await progress.status("⚖️ Deliberating…")
 
@@ -1020,7 +1079,7 @@ class Pipeline:
         cache_ids = [m.id for m in selected]
 
         async def on_header(header: dict[str, Any]) -> str | None:
-            if header.get("kind") != "verdict" or not skip or not verdicts_enabled:
+            if header.get("kind") != "verdict" or not skip or not verdicts_enabled or no_cache:
                 return None
             cached = await self.find_cached_verdict(req.channel_id, cache_ids)
             if cached is None:
@@ -1062,7 +1121,12 @@ class Pipeline:
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
 
-        if mode in ("tldr", "summary") or kind != "verdict" or not verdicts_enabled:
+        if (
+            mode in ("tldr", "summary")
+            or kind != "verdict"
+            or not verdicts_enabled
+            or follow_up_question
+        ):
             return PipelineResult(
                 body, "answer", selected_ids=[m.id for m in selected], selector_skipped=skip
             )
@@ -1280,8 +1344,13 @@ class Pipeline:
             )
         await progress.status(f"📜 Reading {len(found)} old messages…")
         names = await self.display_names(req.guild_id, found)
-        rendered = prompts.render_messages(found, names, self.cfg.tz, with_dates=True)
+        now = datetime.fromtimestamp(self.clock(), self.cfg.tz)
+        rendered = prompts.render_messages(
+            found, names, self.cfg.tz, with_dates=True, today=now.date()
+        )
         payload = {
+            "now": now.strftime("%a %Y-%m-%d %H:%M"),
+            "timezone": str(self.cfg.tz),
             "summoner": prompts.escape_name(req.user_name),
             "question": prompts.escape_untrusted(query, 500),
             "excerpts": rendered.lines,

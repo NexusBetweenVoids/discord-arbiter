@@ -14,7 +14,7 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from arbiter.db import StoredMessage
@@ -77,6 +77,7 @@ def render_messages(
     *,
     with_dates: bool = False,
     short_ids: Mapping[int, str] | None = None,
+    today: date | None = None,
 ) -> RenderedWindow:
     """Render chronologically ordered messages. Day separators are inserted on date change."""
     lines: list[str] = []
@@ -91,7 +92,11 @@ def render_messages(
         dt = datetime.fromtimestamp(m.created_at, tz)
         day = dt.strftime("%Y-%m-%d")
         if with_dates:
-            stamp = dt.strftime("%Y-%m-%d %H:%M")
+            # Full timestamps so answers can cite date AND time; "today" is spelled out.
+            if today is not None and dt.date() == today:
+                stamp = dt.strftime("today %H:%M")
+            else:
+                stamp = dt.strftime("%a %Y-%m-%d %H:%M")
         else:
             if day != last_day:
                 lines.append(f"--- {dt.strftime('%a %d %b %Y')} ---")
@@ -291,9 +296,12 @@ RECALL_ANSWER_SYSTEM = (
     _ARBITER_BASE
     + """
 
-TASK: Answer a question about this channel's OLD history using only the search excerpts given.
-Cite dates (e.g. "14 Mar 2019 — Bob vs Kim over pineapple pizza; Kim won."). If the excerpts
-don't contain the answer, say you couldn't find it. kind "answer" unless asked who won."""
+TASK: Answer a question about this channel's history using only the search excerpts given.
+For EVERY event you mention, cite its date AND time (HH:MM, as shown in the excerpts, which are
+in the "timezone" given), e.g. "14 Mar 2019 at 21:05 — Bob vs Kim over pineapple pizza; Kim
+won." If it happened today, give only the time: "today at 14:02". Never give a date without a
+time. If the excerpts don't contain the answer, say you couldn't find it. kind "answer" unless
+asked who won."""
 )
 
 

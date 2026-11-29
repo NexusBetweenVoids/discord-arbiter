@@ -21,6 +21,12 @@ log = logging.getLogger(__name__)
 
 IMAGE_EXT = re.compile(r"\.(png|jpe?g|gif|webp|bmp|heic|avif)$", re.IGNORECASE)
 
+
+class ChannelGoneError(PermissionError):
+    """The channel/thread no longer exists on Discord (404 / Unknown Channel). A subclass of
+    PermissionError so callers that only care about "can't read it" keep working."""
+
+
 # Alias heuristic: who else is "active" in the conversation around a message.
 ACTIVE_WINDOW_SECONDS = 1800
 ACTIVE_MESSAGES = 30
