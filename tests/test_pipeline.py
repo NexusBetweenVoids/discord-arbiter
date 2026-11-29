@@ -1,0 +1,500 @@
+"""Pipeline: candidate window, selector skip/validation, verdict rules, cache, appeals, clarify,
+verdicts-off mode, follow-ups on verdicts, streaming throttle. LLM mocked."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from arbiter.llm import LLMError
+from arbiter.pipeline import (
+    ALREADY_RULED,
+    CLARIFY_DEFAULT,
+    EditThrottle,
+    Pipeline,
+    PipelineConfig,
+    SelectorError,
+    SummonRequest,
+    header_state,
+    parse_header,
+    parse_selector_output,
+    should_skip_selector,
+    trim_to_budget,
+    validate_ids,
+)
+
+from .conftest import CHAN_A, GUILD, NOW, msg
+from .fakes.llm import FakeLLM
+
+
+class Rec:
+    def __init__(self):
+        self.statuses: list[str] = []
+        self.partials: list[str] = []
+
+    async def status(self, text):
+        self.statuses.append(text)
+
+    async def partial(self, text):
+        self.partials.append(text)
+
+
+def verdict_reply(winner="Kim", ids=(1, 2), text=None):
+    header = json.dumps({"kind": "verdict", "winner": winner, "ids": list(ids)})
+    return f"{header}\n{text or f'⚖️ {winner} wins — better argument.'}"
+
+
+def answer_reply(text="It's 42.", kind="answer"):
+    return json.dumps({"kind": kind, "winner": None, "ids": []}) + "\n" + text
+
+
+def selector_reply(intent="verdict", ids=("1", "2"), confidence=0.9, aliases=None):
+    return json.dumps(
+        {
+            "intent": intent,
+            "topic": "pizza",
+            "confidence": confidence,
+            "message_ids": list(ids),
+            "aliases": aliases or {},
+        }
+    )
+
+
+async def seed_dispute(db, n_filler=0):
+    await db.watch_channel(CHAN_A, GUILD)
+    msgs = [
+        msg("pineapple on pizza is great", author=1, name="Kim", t=NOW - 500, id=101),
+        msg("pineapple is a crime", author=2, name="Bob", t=NOW - 400, id=102),
+        msg(
+            "fruit is fine on savoury food, see https://example.com/ham",
+            author=1,
+            name="Kim",
+            t=NOW - 300,
+            id=103,
+        ),
+    ]
+    msgs += [
+        msg(f"filler {i}", author=3, name="Lee", t=NOW - 200 + i * 0.01, id=200 + i)
+        for i in range(n_filler)
+    ]
+    await db.insert_messages(msgs)
+    return msgs
+
+
+def make(db, clock, sel=None, arb=None, *, arbiter=None, **cfg):
+    arb = arb or arbiter
+    return Pipeline(
+        db,
+        PipelineConfig(**cfg),
+        selector=sel or FakeLLM(),
+        arbiter=arb or FakeLLM(),
+        clock=clock,
+    )
+
+
+def req(text="who's right?", **kw):
+    return SummonRequest(
+        guild_id=GUILD, channel_id=CHAN_A, user_id=2, user_name="Bob", text=text, **kw
+    )
+
+
+# ---------------------------------------------------------------- pure helpers
+@pytest.mark.parametrize(
+    "n,tokens,skip",
+    [
+        (100, 50_000, True),
+        (101, 10_000, True),
+        (101, 10_001, False),
+        (5000, 9_000, True),
+        (0, 0, True),
+    ],
+)
+def test_selector_skip_thresholds(n, tokens, skip):
+    assert should_skip_selector(n, tokens, PipelineConfig()) is skip
+
+
+def test_selector_json_validation():
+    out = parse_selector_output(
+        '```json\n{"intent":"verdict","confidence":"0.8","message_ids":[1,"#2"],"topic":null}\n```'
+    )
+    assert out.intent == "verdict" and out.confidence == 0.8 and out.message_ids == ["1", "2"]
+    assert parse_selector_output('Sure! {"intent":"question","confidence":7}').confidence == 1.0
+    for bad in (
+        "not json",
+        '{"intent":"destroy"}',
+        '{"intent":"verdict","message_ids":"1,2"}',
+        "[1,2]",
+    ):
+        with pytest.raises(SelectorError):
+            parse_selector_output(bad)
+
+
+def test_validate_ids_drops_unknown():
+    assert validate_ids(["1", "#2", "99", "2", "x"], {"1": 101, "2": 102}) == [101, 102]
+
+
+def test_parse_header():
+    h, body = parse_header('{"kind":"verdict","winner":"Kim","ids":[1]}\n⚖️ Kim wins\nreason')
+    assert h["winner"] == "Kim" and body == "⚖️ Kim wins\nreason"
+    assert parse_header("⚖️ Kim wins") == (None, "⚖️ Kim wins")
+    h, body = parse_header('```json\n{"kind":"answer"}\n```\nhello')
+    assert h == {"kind": "answer"} and body == "hello"
+    assert header_state("") == "pending"
+    assert header_state('{"kind":') == "pending"
+    assert header_state('{"kind":"x"}\n') == "complete"
+    assert header_state("Kim wins") == "none"
+
+
+def test_trim_to_budget_keeps_newest():
+    newest_first = [msg("x" * 400, id=i) for i in range(10, 0, -1)]
+    kept = trim_to_budget(newest_first, 250)
+    assert [m.id for m in kept] == [9, 10]
+
+
+def test_edit_throttle():
+    t = EditThrottle(0.0, first_after=2.0, interval=1.5)
+    assert not t.ready(1.9)
+    assert t.ready(2.0)
+    assert not t.ready(3.0)
+    assert t.ready(3.6)
+    assert t.edits == 2
+
+
+# ---------------------------------------------------------------- candidate window
+async def test_window_respects_hours_and_token_cap(db, clock):
+    await db.insert_messages(
+        [msg("old", t=NOW - 25 * 3600), *[msg("y" * 400, t=NOW - i) for i in range(1, 30)]]
+    )
+    p = make(db, clock, max_context_tokens=1000)
+    w = await p.load_window(CHAN_A)
+    assert all(m.content != "old" for m in w)
+    assert 5 <= len(w) < 29
+    assert w == sorted(w, key=lambda m: m.created_at)  # chronological
+
+
+# ---------------------------------------------------------------- skipped selector path
+async def test_small_window_skips_selector_and_returns_verdict(db, clock):
+    await seed_dispute(db)
+    sel, arb = FakeLLM(), FakeLLM([verdict_reply(ids=(1, 2))])
+    rec = Rec()
+    r = await make(db, clock, sel, arb).run(req(), rec)
+    assert sel.calls == []  # call 1 skipped
+    assert r.kind == "verdict" and r.selector_skipped and r.text.startswith("⚖️ Kim wins")
+    assert set(r.selected_ids) == {101, 102}
+    assert rec.statuses == ["🔍 Reading 3 messages…", "⚖️ Deliberating…"]
+    system = arb.calls[0]["messages"][0]["content"]
+    assert "Infer what the summoner wants" in system
+    v = await db.last_verdict(CHAN_A)
+    assert v.winner == "Kim" and v.parties == [1, 2]
+    assert [s["text"] for s in v.snapshot][0] == "pineapple on pizza is great"
+
+
+async def test_answer_has_no_winner_and_no_verdict_record(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply("Pineapple is a fruit.")])
+    r = await make(db, clock, arbiter=arb).run(req("is pineapple a fruit?"), Rec())
+    assert r.kind == "answer" and r.text == "Pineapple is a fruit."
+    assert await db.last_verdict(CHAN_A) is None
+
+
+async def test_missing_header_still_answers(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM(["Kim wins, obviously."])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "answer" and r.text == "Kim wins, obviously."
+
+
+async def test_output_is_filtered(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM(
+        [
+            verdict_reply(
+                text="⚖️ @everyone Kim wins https://evil.test https://example.com/ham\nl2\nl3\nl4"
+            )
+        ]
+    )
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert "@everyone" not in r.text and "evil" not in r.text
+    assert "https://example.com/ham" in r.text  # in the source messages
+    assert r.text.count("\n") == 2
+
+
+async def test_arbiter_error_is_one_line(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([LLMError("⚠️ AI provider timed out, try again")])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "error" and r.text == "⚠️ AI provider timed out, try again"
+
+
+# ---------------------------------------------------------------- selector path
+async def test_large_window_runs_selector_and_sends_only_selected(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(ids=("1", "2", "3", "999"))])
+    arb = FakeLLM([verdict_reply()])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    assert len(sel.calls) == 1 and sel.calls[0]["json"] is True
+    assert "filler 5" in sel.prompts[1]  # selector sees the whole window
+    arb_user = arb.calls[0]["messages"][1]["content"]
+    assert "filler" not in arb_user  # arbiter only sees the selection
+    assert r.selected_ids == [101, 102, 103] and r.selector_skipped is False
+    assert "exactly one winner" in arb.calls[0]["messages"][0]["content"]
+
+
+async def test_invalid_selector_output_falls_back(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM(['{"message_ids": "all of them"}'])
+    arb = FakeLLM([verdict_reply()])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    assert r.kind == "verdict"
+
+
+async def test_selector_recall_intent_routes_to_recall(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM(
+        [selector_reply(intent="recall"), '{"keywords":["pineapple"],"phrases":[],"authors":[]}']
+    )
+    arb = FakeLLM([answer_reply("12 Mar — Kim vs Bob; Kim won.")])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(
+        req("when did we argue pineapple?"), Rec()
+    )
+    assert r.text.startswith("12 Mar") and len(sel.calls) == 2
+
+
+# ---------------------------------------------------------------- verdict cache
+async def test_verdict_cache_with_selector(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(), selector_reply()])
+    arb = FakeLLM([verdict_reply()])
+    p = make(db, clock, sel, arb, selector_skip_tokens=10)
+    first = await p.run(req(), Rec())
+    clock.advance(300)
+    second = await p.run(req("again?"), Rec())
+    assert second.kind == "cached" and second.text.endswith(ALREADY_RULED)
+    assert second.text.startswith(first.text.split("\n")[0])
+    assert len(arb.calls) == 1  # no re-roll
+    clock.advance(301)  # > 10 min after the verdict
+    arb.responses.append(verdict_reply(winner="Bob"))
+    sel.responses.append(selector_reply())
+    third = await p.run(req(), Rec())
+    assert third.kind == "verdict"
+
+
+async def test_verdict_cache_when_selector_skipped(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(), verdict_reply(winner="Bob", text="⚖️ Bob wins")])
+    p = make(db, clock, arbiter=arb)
+    await p.run(req(), Rec())
+    clock.advance(60)
+    r = await p.run(req("now who?"), Rec())
+    assert r.kind == "cached" and "Kim wins" in r.text and "Bob" not in r.text
+
+
+async def test_cache_is_per_channel(db, clock):
+    await seed_dispute(db)
+    p = make(db, clock, arbiter=FakeLLM([verdict_reply()]))
+    await p.run(req(), Rec())
+    assert await p.find_cached_verdict(CHAN_A + 1, [101, 102]) is None
+
+
+# ---------------------------------------------------------------- verdicts off
+async def test_verdicts_off_with_selector(db, clock):
+    await seed_dispute(db, n_filler=150)
+    await db.set_verdicts_enabled(CHAN_A, False)
+    sel = FakeLLM([selector_reply()])
+    arb = FakeLLM()
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    assert r.text == "⚖️ Verdicts are off in this channel." and arb.calls == []
+
+
+async def test_verdicts_off_skip_path_never_records_verdict(db, clock):
+    await seed_dispute(db)
+    await db.set_verdicts_enabled(CHAN_A, False)
+    arb = FakeLLM([verdict_reply()])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert "Verdicts are DISABLED" in arb.calls[0]["messages"][0]["content"]
+    assert r.kind == "answer" and await db.last_verdict(CHAN_A) is None
+
+
+async def test_tldr_and_summary_modes(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM(
+        [
+            answer_reply("📝 Kim and Bob argue about pineapple.\nextra"),
+            answer_reply("\n".join(f"line {i}" for i in range(9))),
+        ]
+    )
+    p = make(db, clock, arbiter=arb)
+    t = await p.run(req("", mode="tldr"), Rec())
+    assert t.text == "📝 Kim and Bob argue about pineapple."
+    s = await p.run(req("", mode="summary", topic="pizza"), Rec())
+    assert s.text.count("\n") == 4
+    assert "ONE-line" in arb.calls[0]["messages"][0]["content"]
+    assert '"topic": "pizza"' in arb.calls[1]["messages"][1]["content"]
+
+
+async def test_tldr_with_empty_window(db, clock):
+    r = await make(db, clock).run(req("", mode="tldr"), Rec())
+    assert r.kind == "info" and "Nothing to summarise" in r.text
+
+
+# ---------------------------------------------------------------- clarify flow
+async def test_low_confidence_asks_to_clarify(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="unclear", confidence=0.2)])
+    arb = FakeLLM()
+    p = make(db, clock, sel, arb, selector_skip_tokens=10)
+    r = await p.run(req(""), Rec())
+    assert r.kind == "clarify" and r.text == CLARIFY_DEFAULT and arb.calls == []
+
+
+async def test_clarified_summon_does_not_loop(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="unclear", confidence=0.2)])
+    arb = FakeLLM([answer_reply("Best guess answer.", kind="clarify")])
+    p = make(db, clock, sel, arb, selector_skip_tokens=10)
+    r = await p.run(req("x — clarification: the pizza thing", clarified=True), Rec())
+    assert r.kind == "answer" and r.text == "Best guess answer."
+
+
+async def test_arbiter_can_request_clarification_when_selector_skipped(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply("🤔 Rule on what — pizza or the movie?", kind="clarify")])
+    r = await make(db, clock, arbiter=arb).run(req(""), Rec())
+    assert r.kind == "clarify" and "pizza or the movie" in r.text
+
+
+# ---------------------------------------------------------------- follow-ups on verdicts
+async def test_reply_to_verdict_includes_verdict_and_its_messages(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(), answer_reply("Because Kim cited sources.")])
+    p = make(db, clock, arbiter=arb)
+    v = await p.run(req(), Rec())
+    await db.set_verdict_message(v.verdict_id, 4242)
+    await p.run(req("why?", reply_to_bot_message_id=4242), Rec())
+    user = arb.calls[1]["messages"][1]["content"]
+    assert "previous_verdict" in user and "Kim wins" in user
+
+
+async def test_bot_messages_are_not_in_context(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply()])
+    await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert 'previous_verdict": null' in arb.calls[0]["messages"][1]["content"]
+
+
+# ---------------------------------------------------------------- appeals
+async def _verdict(db, clock, p):
+    await seed_dispute(db)
+    r = await p.run(req(), Rec())
+    assert r.kind == "verdict"
+    return r
+
+
+async def test_appeal_once_per_party_and_final(db, clock):
+    arb = FakeLLM([verdict_reply(), verdict_reply(winner="Bob", text="⚖️ Bob wins — fair point.")])
+    p = make(db, clock, arbiter=arb)
+    await _verdict(db, clock, p)
+    r = await p.appeal(GUILD, CHAN_A, 2, "Bob", "pineapple makes pizza soggy", Rec())
+    assert r.kind == "verdict" and r.text.startswith("⚖️ Final ruling: ")
+    assert "soggy" in arb.calls[1]["messages"][1]["content"]
+    assert "APPEAL" in arb.calls[1]["messages"][0]["content"]
+    again = await p.appeal(GUILD, CHAN_A, 2, "Bob", "again", Rec())
+    assert "final" in again.text.lower() and len(arb.calls) == 2
+
+
+async def test_second_appeal_by_same_party_refused(db, clock):
+    arb = FakeLLM([verdict_reply(), verdict_reply(winner="Bob")])
+    p = make(db, clock, arbiter=arb)
+    v = await _verdict(db, clock, p)
+    await p.appeal(GUILD, CHAN_A, 2, "Bob", "x", Rec())
+    # Even targeting the original verdict directly, the reservation blocks a second appeal.
+    assert not await db.record_appeal(v.verdict_id, 2)
+
+
+async def test_appeal_only_by_party(db, clock):
+    p = make(db, clock, arbiter=FakeLLM([verdict_reply()]))
+    await _verdict(db, clock, p)
+    r = await p.appeal(GUILD, CHAN_A, 77, "Rando", "I object", Rec())
+    assert r.kind == "info" and "party" in r.text
+
+
+async def test_appeal_without_verdict(db, clock):
+    r = await make(db, clock).appeal(GUILD, CHAN_A, 2, "Bob", "", Rec())
+    assert "no verdict" in r.text
+
+
+async def test_failed_appeal_is_not_consumed(db, clock):
+    arb = FakeLLM(
+        [
+            verdict_reply(),
+            LLMError("⚠️ AI provider timed out, try again"),
+            verdict_reply(winner="Bob"),
+        ]
+    )
+    p = make(db, clock, arbiter=arb)
+    await _verdict(db, clock, p)
+    r1 = await p.appeal(GUILD, CHAN_A, 2, "Bob", "x", Rec())
+    assert r1.kind == "error"
+    r2 = await p.appeal(GUILD, CHAN_A, 2, "Bob", "x", Rec())
+    assert r2.kind == "verdict"
+
+
+async def test_appeal_uses_snapshot_not_edits_and_skips_deleted(db, clock):
+    arb = FakeLLM([verdict_reply(ids=(1, 2, 3)), verdict_reply()])
+    p = make(db, clock, arbiter=arb)
+    await _verdict(db, clock, p)
+    await db.update_message_content(101, "EDITED AFTER VERDICT")
+    await db.delete_messages([103])
+    await p.appeal(GUILD, CHAN_A, 1, "Kim", "", Rec())
+    user = arb.calls[1]["messages"][1]["content"]
+    assert "pineapple on pizza is great" in user  # snapshot text
+    assert "EDITED AFTER VERDICT" not in user
+    assert "fruit is fine" not in user  # deleted messages never reach the AI
+
+
+async def test_deleted_messages_never_reach_ai(db, clock):
+    await seed_dispute(db)
+    await db.delete_messages([102])
+    arb = FakeLLM([answer_reply()])
+    await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert "pineapple is a crime" not in "\n".join(arb.prompts)
+
+
+# ---------------------------------------------------------------- streaming
+async def test_streaming_partials_are_throttled(db, clock):
+    await seed_dispute(db)
+    long_text = verdict_reply(text="⚖️ Kim wins — " + "because reasons " * 20)
+    arb = FakeLLM([long_text], chunk=5)
+    ticks = iter(i * 0.25 for i in range(10_000))
+    p = Pipeline(
+        db,
+        PipelineConfig(),
+        selector=FakeLLM(),
+        arbiter=arb,
+        clock=clock,
+        monotonic=lambda: next(ticks),
+    )
+    rec = Rec()
+    r = await p.run(req(), rec)
+    assert r.kind == "verdict"
+    assert rec.partials, "long generations stream"
+    assert all("{" not in s for s in rec.partials)  # header never shown
+    # chunks arrive every 0.25 s -> at most one edit per 1.5 s after the first 2 s
+    n_chunks = len(long_text) // 5 + 1
+    assert len(rec.partials) <= (n_chunks * 0.25 - 2) / 1.5 + 1
+
+
+async def test_fast_generation_does_not_stream(db, clock):
+    await seed_dispute(db)
+    p = Pipeline(
+        db,
+        PipelineConfig(),
+        selector=FakeLLM(),
+        arbiter=FakeLLM([verdict_reply()]),
+        clock=clock,
+        monotonic=lambda: 0.0,
+    )
+    rec = Rec()
+    await p.run(req(), rec)
+    assert rec.partials == []
