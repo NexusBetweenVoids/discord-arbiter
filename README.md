@@ -69,7 +69,8 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 | `/alias set member alias` / `/alias remove member alias` | yourself; Manage Server for others | Manual alias correction |
 | `/alias ignore word` | Manage Server | Never treat a word as a nickname |
 | `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
-| `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused |
+| `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused, last backup, DB/WAL size, free disk |
+| `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`, 1000); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
 | `/arbiter pause` / `/arbiter resume` | Manage Server | Stop/resume answering in this server (still records) |
 | `/arbiter verdicts on\|off` | Manage Server | Per-channel no-verdicts mode |
 | `/version` | anyone (ephemeral) | Version, git commit, model ids |
@@ -101,14 +102,16 @@ larger windows straight to the arbiter; lower either to make the selector kick i
 
 Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
 `UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
-treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7).
+treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7), `BACKUP_COPY_DIR`
+(empty; see [Backups & restore](#backups--restore)), `GUILD_DAILY_CAP_MAX` (1000, upper bound
+for `/arbiter cap`).
 
 ### Privacy
 
 - Data lives in a local SQLite file (WAL) on the `/data` volume; retention is unlimited.
   A nightly backup (03:00 UTC) is written to `/data/backups`, keeping the last `BACKUP_KEEP` (7);
   see [Backups & restore](#backups--restore). Plan disk space for roughly
-  `(BACKUP_KEEP + 1) × database size` plus one copy per schema upgrade.
+  `(BACKUP_KEEP + 1) × database size` plus one copy per schema upgrade and per restore.
 - Nothing is sent to the AI except during a summon/command. The selector sees the candidate
   window (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages.
 - No message content is logged at INFO level.
@@ -175,24 +178,64 @@ a complete, verified, single-file database (no `-wal`/`-shm` needed).
   last successful backup is older than 36 h (also logged as WARNING). A stale backup does not
   make the container unhealthy.
 
-Restore:
+**Second copy (`BACKUP_COPY_DIR`).** Set it to a directory inside the container, typically a
+second bind mount on another disk or a NAS share (uncomment the example volume in
+`deploy/compose.yaml`, e.g. `/mnt/nas/arbiter:/backup-copy`, and set
+`BACKUP_COPY_DIR=/backup-copy`; the host folder must be writable by uid 10001). After every
+successful regular backup the verified file is copied there atomically (temp file, size +
+`integrity_check`, fsync, rename) and that folder is pruned to the same `BACKUP_KEEP`. The
+directory is never created by the bot, so a missing mount shows up as an error instead of
+silently filling the container. A failed copy is logged as WARNING and shown in `/arbiter status`
+(`⚠ copy failed: …`) but never fails the backup. There is deliberately no "post-backup shell
+command" hook: running commands from environment variables is not supported.
 
-```sh
-docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>
-# stop the stack (Dockhand), then on the host:
-cd /opt/discord-arbiter/data
-cp arbiter.sqlite3 arbiter.sqlite3.broken                     # optional
-cp backups/<file> arbiter.sqlite3 && rm -f arbiter.sqlite3-wal arbiter.sqlite3-shm
-chown 10001:10001 arbiter.sqlite3
-# start the stack; an older schema is migrated (after its own pre-migrate backup)
-```
+**Maintenance.** After the nightly backup the bot runs, on a separate connection in a worker
+thread: `PRAGMA optimize` (bounded), weekly an incremental FTS5 merge (stepwise `optimize`, short
+write transactions with a 2-minute budget), and `PRAGMA wal_checkpoint(TRUNCATE)` if the `-wal`
+file exceeds 64 MB. Duration is logged; the last result is kept in the `meta` table.
+`PRAGMA optimize` also runs on a clean shutdown. `/arbiter status` shows DB and WAL size, the
+server's stored message count and free space on `/data` (⚠ below 1 GB or 10 %).
+
+#### Restore
+
+`python -m arbiter.admin restore <file>` verifies the backup (integrity + schema version),
+saves the current database to `backups/pre-restore-<UTC stamp>Z.sqlite3` (verified, one per
+restore, **never auto-pruned**), copies the backup into place atomically and removes the old
+`-wal`/`-shm`. It refuses to run while the bot looks alive (`/data/heartbeat` younger than 2
+minutes; a clean stop removes the heartbeat). The bot must be **stopped** — run the restore in a
+one-off container on the same data folder:
+
+1. Optional, while the bot runs: `docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>`
+2. **Stop** the stack in Dockhand (or `docker compose stop arbiter` in the stack folder).
+3. Restore in a one-off container (same image, uid 10001, `/data` mount):
+
+   ```sh
+   # in the stack folder (same env as the stack):
+   docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
+   # or without the compose env (needs no tokens):
+   docker run --rm --user 10001:10001 -v /opt/discord-arbiter/data:/data \
+     ghcr.io/nexusbetweenvoids/discord-arbiter:<ARBITER_TAG> \
+     python -m arbiter.admin restore /data/backups/<file>
+   ```
+
+   It prints `OK: restored … (schema vN, M messages, size)` and where the previous database was
+   saved. A backup with an older schema is migrated on the next start (after its own
+   pre-migrate backup); a backup from a newer schema is refused (use a newer image).
+4. **Start** the stack again in Dockhand.
+
+`--force` skips the running-bot check (only after a crash, when the heartbeat file is still
+fresh) and, if the current database is too damaged to snapshot, keeps a raw copy of its files
+as `pre-restore-…` instead of refusing. Exit codes: `0` ok, `1` failed (nothing changed),
+`3` bot appears to be running.
 
 ### Admin maintenance
 
 ```sh
-docker exec discord-arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default'
+docker exec discord-arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default' (= /arbiter cap)
 docker exec discord-arbiter python -m arbiter.admin backup                         # prints OK/FAILED
 docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>
+# restore: stack stopped, see "Restore" above
+docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
 docker exec discord-arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
 ```
 

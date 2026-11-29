@@ -61,7 +61,8 @@ Not intended for public distribution.
 | `/alias set <member> <alias>` / `/alias remove …` | self for own aliases; Manage Server for others | Manual alias correction |
 | `/alias ignore <word>` | Manage Server | Word is never treated as an alias (in-jokes) |
 | `/watch`, `/unwatch` | Manage Channels | Channel enrolment |
-| `/arbiter status` | Manage Server (ephemeral) | Watched channels, message counts, today's usage, model, paused state |
+| `/arbiter status` | Manage Server (ephemeral) | Watched channels, message counts, today's usage, model, paused state, last backup (+ copy), DB/WAL size, free disk (warns < 1 GB or < 10 %) |
+| `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View/set this guild's daily summon cap, 1–`GUILD_DAILY_CAP_MAX` (1000); `reset` clears the override (same setting as the CLI `set-cap`) |
 | `/arbiter pause` / `resume` | Manage Server | Stop/resume answering in this guild (still records) |
 | `/arbiter verdicts off\|on` | Manage Server | Per-channel no-verdicts mode (answers/tldr still work) |
 | `/version` | anyone (ephemeral) | Bot version, git commit, model ids |
@@ -159,7 +160,7 @@ Two AI calls in total; still channel-isolated.
 | `LIMITS_ENABLED` | Toggle all usage limits | true |
 | `USER_COOLDOWN_SECONDS` | Per-user cooldown | 20 |
 | `CHANNEL_COOLDOWN_SECONDS` | Per-channel cooldown | 5 |
-| `GUILD_DAILY_REQUEST_CAP` | Per-guild daily summons (overridable per guild) | 200 |
+| `GUILD_DAILY_REQUEST_CAP` | Per-guild daily summons (overridable per guild via `/arbiter cap`) | 200 |
 | `DB_PATH` | SQLite file | `/data/arbiter.sqlite3` |
 | `LOG_LEVEL` | Logging | INFO |
 
@@ -190,7 +191,9 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - Docker host: `joey@docker` (SSH).
 - Image built by GitHub Actions and pushed to **GHCR** (`ghcr.io/nexusbetweenvoids/discord-arbiter`), tagged by version + commit; `/version` reports both.
 - A `docker compose` stack on the host, manageable in **Dockhand**, pulling a pinned tag; `.env` and `/data` volume on the host. Restart `unless-stopped`; healthcheck.
-- **Ops — backups:** startup catches up a missed nightly backup (newest regular backup > 24 h or none recorded). Before migrating an existing DB, a verified `pre-migrate-v<a>-to-v<b>-<UTC>Z.sqlite3` snapshot is written; if that fails, startup aborts and nothing is migrated. Pre-migrate snapshots are never auto-pruned by age; one per from/to pair is kept and reused if the migration is retried (no copy per restart). Last backup time/file/size/result is kept in the `meta` table (schema v4) and shown in `/arbiter status`, with a warning (and log WARNING) if the last success is > 36 h old; the healthcheck ignores backups (no restart loops). Admin: `backup`, `verify-backup <file>`. Restore = stop, copy backup over the DB, delete `-wal`/`-shm`, start (README).
+- **Ops — backups:** startup catches up a missed nightly backup (newest regular backup > 24 h or none recorded). Before migrating an existing DB, a verified `pre-migrate-v<a>-to-v<b>-<UTC>Z.sqlite3` snapshot is written; if that fails, startup aborts and nothing is migrated. Pre-migrate snapshots are never auto-pruned by age; one per from/to pair is kept and reused if the migration is retried (no copy per restart). Last backup time/file/size/result is kept in the `meta` table (schema v4) and shown in `/arbiter status`, with a warning (and log WARNING) if the last success is > 36 h old; the healthcheck ignores backups (no restart loops). Admin: `backup`, `verify-backup <file>`, `restore <file> [--force]`: refuses while the heartbeat is < 2 min old (a clean stop removes it), verifies the backup (integrity, schema version not newer than the code), snapshots the current DB to `pre-restore-<UTC>Z.sqlite3` (never pruned), copies the backup into place atomically and removes `-wal`/`-shm`; run with the stack stopped via `docker compose run --rm` (README).
+- **Ops — second copy:** optional `BACKUP_COPY_DIR` (a second bind mount): every successful regular backup is copied there atomically and verified, same retention; failures are WARNING + shown in status, never fail the backup. No shell-command hooks from env.
+- **Ops — maintenance:** daily after the nightly backup, on a private connection in a worker thread: bounded `PRAGMA optimize`, weekly incremental FTS5 merge (short transactions, time budget), `wal_checkpoint(TRUNCATE)` when the WAL > 64 MB; result + duration in `meta` (`maintenance.last`) and the log. `PRAGMA optimize` on clean shutdown.
 
 ## 11. Repository & security
 - Public repo `NexusBetweenVoids/discord-arbiter`, **AGPL-3.0**.
