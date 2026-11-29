@@ -715,3 +715,91 @@ async def test_reply_never_cites_internal_ids_or_starts_with_status_emoji(db, cl
     assert not re.search(r"#\d", r.text) and not r.text.startswith("🔍")
     assert r.text.startswith("⚖️ Kim wins")
     assert "cite the time" in arb.calls[0]["messages"][0]["content"]
+
+
+# ---------------------------------------------------------------- alias duties in skip path
+def header_reply(header, text):
+    return json.dumps(header) + "\n" + text
+
+
+async def test_skip_path_sends_alias_review_and_applies_header_feedback(db, clock):
+    from arbiter.aliases import AliasStore, Candidate
+
+    await seed_dispute(db)
+    await db.upsert_member(GUILD, 1, "kim", "Kim")
+    await db.upsert_member(GUILD, 2, "bob", "Bob")
+    store = AliasStore(db)
+    await store.observe(GUILD, Candidate("Kimmy", 1, 102, 2))
+    header = {
+        "kind": "verdict",
+        "winner": "Kim",
+        "ids": [1, 2],
+        "aliases": {
+            "confirm": [{"alias": "Kimmy", "user": "u2"}],  # u2 = Kim (u1 is the summoner)
+            "new": [{"alias": "Bobster", "user": "u1", "message_id": 1}],
+            "abuse": [{"alias": "Stinky", "user": "u1", "reason": "mocking"}],
+        },
+    }
+    arb = FakeLLM([header_reply(header, "⚖️ Kim wins — better argument.")])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "verdict" and r.selector_skipped is True
+    system, user = (m["content"] for m in arb.calls[0]["messages"])
+    assert "ALIAS DUTIES" in system
+    assert '"alias_review"' in user and "Kimmy" in user and "u2: Kim" in user
+    assert (await db.get_alias(GUILD, "kimmy", 1))["status"] == "confirmed"
+    assert (await db.get_alias(GUILD, "bobster", 2))["status"] == "candidate"
+    assert (await db.get_alias(GUILD, "stinky", 2))["status"] == "abuse"
+    assert "aliases" not in r.text and "Kimmy" not in r.text
+
+
+async def test_skip_path_malformed_alias_header_is_ignored(db, clock):
+    await seed_dispute(db)
+    for bad in ("nonsense", [1, 2], {"new": "x", "confirm": [{"alias": 5}]}, None):
+        header = {"kind": "answer", "winner": None, "ids": [], "aliases": bad}
+        arb = FakeLLM([header_reply(header, "It's 42.")])
+        r = await make(db, clock, arbiter=arb).run(req("what is it?"), Rec())
+        assert r.kind == "answer" and r.text == "It's 42."
+    assert await db.list_aliases(GUILD, ["candidate", "confirmed", "abuse"]) == []
+
+
+async def test_single_author_window_yields_ai_confirmable_candidate(db, clock):
+    """Integration limitation: every message comes from one account (incl. the summon).
+    The header path still records an AI-observed nickname as a candidate."""
+    from arbiter.aliases import AliasStore
+
+    await db.watch_channel(CHAN_A, GUILD)
+    await db.upsert_member(GUILD, 2, "testbot", "Testbot")
+    await db.insert_messages(
+        [
+            msg("Alice: Python is the best first language", author=2, name="Testbot", id=301),
+            msg("Al, you're wrong, JS runs everywhere", author=2, name="Testbot", id=302),
+            msg("Al: I'm right, beginners need readable code", author=2, name="Testbot", id=303),
+        ]
+    )
+    header = {
+        "kind": "verdict",
+        "winner": "Testbot",
+        "ids": [1, 2, 3],
+        "aliases": {"new": [{"alias": "Al", "user": "u1", "message_id": "3"}]},
+    }
+    arb = FakeLLM(
+        [
+            header_reply(header, "⚖️ Testbot wins — readable code matters."),
+            header_reply(
+                {
+                    "kind": "answer",
+                    "ids": [],
+                    "aliases": {"confirm": [{"alias": "Al", "user": "u1"}]},
+                },
+                "Still Python.",
+            ),
+        ]
+    )
+    p = make(db, clock, arbiter=arb)
+    await p.run(req("who's right, Al or Bob?"), Rec())
+    row = await db.get_alias(GUILD, "al", 2)
+    assert row["status"] == "candidate" and row["source"] == "ai"
+    clock.advance(3600)
+    await p.run(req("and now?"), Rec())
+    assert await AliasStore(db).injectable(GUILD, [2]) == {2: ["Al"]}
+    assert "Al" in arb.calls[1]["messages"][1]["content"]

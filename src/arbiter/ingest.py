@@ -14,12 +14,16 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from dataclasses import dataclass
 from typing import Any
 
-from arbiter.aliases import AliasStore, extract_candidates
+from arbiter.aliases import AliasStore, extract_candidates, has_vocative, mentioned_user_ids
 from arbiter.db import Database, ImportJob, StoredMessage
 
 log = logging.getLogger(__name__)
 
 IMAGE_EXT = re.compile(r"\.(png|jpe?g|gif|webp|bmp|heic|avif)$", re.IGNORECASE)
+
+# Alias heuristic: who else is "active" in the conversation around a message.
+ACTIVE_WINDOW_SECONDS = 1800
+ACTIVE_MESSAGES = 30
 
 # Discord message types that carry user content (default, reply, thread starter, slash).
 _CONTENT_TYPES = {0, 19, 20, 21, 23}
@@ -223,22 +227,40 @@ class Ingestor:
         await self.db.upsert_member(
             rec.guild_id, author.id, getattr(author, "name", ""), rec.author_name
         )
-        if rec.reply_to_id is None or rec.is_summon:
+        text = msg.content or ""
+        if rec.is_summon or not has_vocative(text):
             return
-        target = await self.db.get_message(rec.channel_id, rec.reply_to_id)
-        if target is None:
-            return
-        members = await self.db.get_members(rec.guild_id, [target.author_id, rec.author_id])
+        target: StoredMessage | None = None
+        mentioned: list[int] = []
+        active: list[int] = []
+        if rec.reply_to_id is not None:
+            target = await self.db.get_message(rec.channel_id, rec.reply_to_id)
+            if target is None:
+                return
+        else:
+            mentioned = [u for u in mentioned_user_ids(text) if u != self.bot_user_id]
+            if not mentioned:
+                recent = await self.db.get_window(
+                    rec.channel_id, rec.created_at - ACTIVE_WINDOW_SECONDS, limit=ACTIVE_MESSAGES
+                )
+                active = list(dict.fromkeys(m.author_id for m in recent))
+        ids = {rec.author_id, *mentioned, *active}
+        if target is not None:
+            ids.add(target.author_id)
+        members = await self.db.get_members(rec.guild_id, ids)
         known: dict[int, list[str]] = {uid: [u, d] for uid, (u, d) in members.items()}
-        known.setdefault(target.author_id, []).append(target.author_name)
+        if target is not None:
+            known.setdefault(target.author_id, []).append(target.author_name)
         ignored = await self.db.ignored_words(rec.guild_id)
         for cand in extract_candidates(
-            text=msg.content or "",
+            text=text,
             message_id=rec.id,
             author_id=rec.author_id,
-            reply_to_author_id=target.author_id,
+            reply_to_author_id=target.author_id if target is not None else None,
             known_names=known,
             ignored=ignored,
+            mentioned_ids=mentioned,
+            active_others=active,
         ):
             await self.aliases.observe(rec.guild_id, cand)
 

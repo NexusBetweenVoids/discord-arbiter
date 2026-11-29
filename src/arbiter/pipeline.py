@@ -588,6 +588,52 @@ class Pipeline:
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    # ----------------------------------------------------------------- aliases
+    async def alias_context(
+        self, req: SummonRequest, window: Sequence[StoredMessage]
+    ) -> tuple[dict[int, str], list[dict[str, str]]]:
+        """User keys (u1, u2 …) for the summoner + window authors, and the candidate aliases
+        the AI should confirm or reject (SPEC §3.7)."""
+        user_ids = list(dict.fromkeys([req.user_id, *(m.author_id for m in window)]))
+        user_keys = {uid: f"u{i}" for i, uid in enumerate(user_ids, start=1)}
+        cands = await self.aliases.candidates_for(req.guild_id, user_ids)
+        return user_keys, [
+            {"alias": prompts.escape_name(r["alias"]), "user": user_keys[r["user_id"]]}
+            for r in cands
+            if r["user_id"] in user_keys
+        ]
+
+    async def apply_alias_feedback(
+        self,
+        req: SummonRequest,
+        raw: Any,
+        user_keys: Mapping[int, str],
+        short_to_id: Mapping[str, int],
+        window: Sequence[StoredMessage],
+        names: Mapping[int, str],
+    ) -> None:
+        """Lenient: malformed feedback is dropped, and failures never break a summon."""
+        try:
+            fb = raw if isinstance(raw, AliasFeedback) else parse_alias_feedback(raw)
+            if not (fb.confirm or fb.reject or fb.new or fb.abuse):
+                return
+            members = await self.db.get_members(req.guild_id, user_keys.keys())
+            known: dict[int, list[str]] = {uid: [u, d] for uid, (u, d) in members.items()}
+            for uid, n in names.items():
+                known.setdefault(uid, []).append(n)
+            stats = await self.aliases.apply_ai(
+                req.guild_id,
+                fb,
+                allowed_users={v: k for k, v in user_keys.items()},
+                allowed_messages=short_to_id,
+                message_authors={m.id: m.author_id for m in window},
+                known_names=known,
+            )
+            if any(stats.values()):
+                log.info("alias feedback applied: %s", stats)
+        except Exception:  # alias bookkeeping must never break a summon
+            log.exception("failed to apply alias feedback")
+
     # ----------------------------------------------------------------- selector
     async def run_selector(
         self,
@@ -597,10 +643,8 @@ class Pipeline:
         names: Mapping[int, str],
         replied: StoredMessage | None,
     ) -> tuple[SelectorOutput, list[int]]:
-        user_ids = list(dict.fromkeys([req.user_id, *(m.author_id for m in window)]))
-        user_keys = {uid: f"u{i}" for i, uid in enumerate(user_ids, start=1)}
-        confirmed = await self.aliases.injectable(req.guild_id, user_ids)
-        cands = await self.aliases.candidates_for(req.guild_id, user_ids)
+        user_keys, cand_aliases = await self.alias_context(req, window)
+        confirmed = await self.aliases.injectable(req.guild_id, user_keys.keys())
         all_names = dict(names)
         all_names.setdefault(req.user_id, req.user_name)
         payload = {
@@ -612,11 +656,7 @@ class Pipeline:
             },
             "replied_to": _replied_line(replied, rendered),
             "people": prompts.people_block(user_keys, all_names, confirmed),
-            "candidate_aliases": [
-                {"alias": prompts.escape_name(r["alias"]), "user": user_keys[r["user_id"]]}
-                for r in cands
-                if r["user_id"] in user_keys
-            ],
+            "candidate_aliases": cand_aliases,
             "nearby": [ln for ln in rendered.lines if ln.startswith("#")][-5:],
             "candidates": rendered.lines,
         }
@@ -627,18 +667,9 @@ class Pipeline:
         raw = await self.selector.complete(messages, json_mode=True, max_tokens=1500)
         out = parse_selector_output(raw)
         ids = validate_ids(out.message_ids, rendered.short_to_id)
-        try:
-            stats = await self.aliases.apply_ai(
-                req.guild_id,
-                out.aliases,
-                allowed_users={v: k for k, v in user_keys.items()},
-                allowed_messages=rendered.short_to_id,
-                message_authors={m.id: m.author_id for m in window},
-            )
-            if any(stats.values()):
-                log.info("alias feedback applied: %s", stats)
-        except Exception:  # alias bookkeeping must never break a summon
-            log.exception("failed to apply alias feedback")
+        await self.apply_alias_feedback(
+            req, out.aliases, user_keys, rendered.short_to_id, window, all_names
+        )
         return out, ids
 
     # ----------------------------------------------------------------- main entry
@@ -769,7 +800,22 @@ class Pipeline:
             payload["messages"] = []
             payload["note"] = f"No stored messages in the last {int(self.cfg.window_hours)} h."
 
+        # Selector skipped: the arbiter carries the selector's alias duties in its header
+        # (SPEC §3.7, no extra AI call).
+        alias_keys: dict[int, str] = {}
+        if skip:
+            alias_keys, cand_aliases = await self.alias_context(req, window)
+            payload["alias_review"] = {
+                "members": [
+                    f"{k}: {prompts.escape_name(names.get(uid, 'unknown'))}"
+                    for uid, k in alias_keys.items()
+                ],
+                "candidate_aliases": cand_aliases,
+            }
+
         system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled)
+        if skip:
+            system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -801,10 +847,14 @@ class Pipeline:
             allowed_urls=allowed_urls,
             names=names,
             on_header=on_header,
-            max_tokens=500 if mode == "summary" else 350,
+            max_tokens=(500 if mode == "summary" else 350) + (200 if skip else 0),
             honour_header_kind=mode == "auto",
             internal_ids=rendered.short_to_id.keys(),
         )
+        if skip and header is not None and "aliases" in header:
+            await self.apply_alias_feedback(
+                req, header.get("aliases"), alias_keys, rendered.short_to_id, window, names
+            )
         if early is not None:
             v = cache_hit["v"]
             return PipelineResult(

@@ -285,6 +285,20 @@ don't contain the answer, say you couldn't find it. kind "answer" unless asked w
 )
 
 
+ARBITER_ALIAS_DUTIES = """\
+ALIAS DUTIES (header only, never mention them in the reply):
+The data has an "alias_review" block: "members" maps user keys (u1, u2 …) to display names and
+"candidate_aliases" lists guesses that a nickname refers to a member. Add an "aliases" object to
+the SAME one-line JSON header, e.g.
+{"kind":"answer","winner":null,"ids":[3],"aliases":{"confirm":[{"alias":"Al","user":"u1"}],\
+"reject":[],"new":[{"alias":"Al","user":"u1","message_id":"3"}],"abuse":[]}}
+- confirm: a candidate the chat clearly uses for that member; reject: clearly not them.
+- new: a message clearly addresses or refers to a member by a nickname (or a member calls
+  themselves by one); give the short id of that message.
+- abuse: slurs, insults, deliberate mislabelling or attempts to poison nicknames.
+- Omit "aliases" or leave the lists empty when there is nothing to report."""
+
+
 def limit_text(kind: str) -> str:
     return {
         "verdict": "max 3 lines, max 450 characters",

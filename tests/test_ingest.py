@@ -123,6 +123,26 @@ async def test_heuristic_alias_learning_on_reply(db):
     assert [(r["alias"], r["user_id"]) for r in rows] == [("Al", 1)]
 
 
+async def test_heuristic_alias_learning_without_reply(db):
+    ing = Ingestor(db, bot_user_id=BOT_ID)
+    await db.watch_channel(CHAN_A, GUILD)
+    alice, bob = fake_author(1, "Alice"), fake_author(2, "Bob")
+    await ing.on_message(fake_message("pineapple is great", author=alice))
+    await ing.on_message(fake_message("Al, pineapple is a crime", author=bob))
+    rows = await db.list_aliases(GUILD, ["candidate"])
+    assert [(r["alias"], r["user_id"]) for r in rows] == [("Al", 1)]
+
+
+async def test_no_alias_from_single_author_conversation(db):
+    ing = Ingestor(db, bot_user_id=BOT_ID)
+    await db.watch_channel(CHAN_A, GUILD)
+    me = fake_author(1, "Testbot")
+    first = await ing.on_message(fake_message("Alice: Python is best", author=me))
+    await ing.on_message(fake_message("Al, you're wrong", author=me, reply_to=first.id))
+    await ing.on_message(fake_message("Al, you're wrong", author=me))
+    assert await db.list_aliases(GUILD, ["candidate"]) == []
+
+
 # ---------------------------------------------------------------- history import
 class FakeHistory:
     """Channel history newest-first with optional rate-limit failures."""

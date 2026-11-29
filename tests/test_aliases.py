@@ -10,6 +10,8 @@ from arbiter.aliases import (
     Candidate,
     extract_candidates,
     format_alias_list,
+    has_vocative,
+    mentioned_user_ids,
     normalize,
     parse_alias_feedback,
     validate_alias,
@@ -121,7 +123,8 @@ async def test_ai_new_rejections_abuse_and_unknown_refs(db):
                 {"alias": "Bobby", "user": "u2", "message_id": "7"},
                 {"alias": "Ghost", "user": "u9", "message_id": "7"},  # unknown user
                 {"alias": "Nope", "user": "u2", "message_id": "999"},  # unknown message
-                {"alias": "Self", "user": "u1", "message_id": "7"},  # observer == target
+                {"alias": "Self", "user": "u1", "message_id": "7"},  # self-nickname: allowed
+                {"alias": "Kim", "user": "u1", "message_id": "7"},  # another member's name
             ],
             "abuse": [{"alias": "Stinky", "user": "u2", "reason": "mocking"}],
         }
@@ -132,8 +135,11 @@ async def test_ai_new_rejections_abuse_and_unknown_refs(db):
         allowed_users={"u1": 1, "u2": 2},
         allowed_messages={"7": 700},
         message_authors={700: 1},
+        known_names={3: ["kim", "Kim"]},
     )
-    assert stats["new"] == 1 and stats["abuse"] == 1
+    assert stats["new"] == 2 and stats["abuse"] == 1
+    assert (await db.get_alias(GUILD, "self", 1))["status"] == "candidate"
+    assert await db.get_alias(GUILD, "kim", 1) is None
     assert (await db.get_alias(GUILD, "bobby", 2))["status"] == "candidate"
     assert (await db.get_alias(GUILD, "stinky", 2))["status"] == "abuse"
     assert await db.get_alias(GUILD, "ghost", 9) is None
@@ -180,3 +186,43 @@ async def test_alias_list_format(db):
     out = format_alias_list(rows, {1: "Alice"})
     assert "**Alice**: Al ✎" in out
     assert format_alias_list([], {}) == "No known aliases yet."
+
+
+# ---------------------------------------------------------------- conversation heuristics
+def conv(text, *, author=2, mentioned=(), active=()):
+    return [
+        (c.alias, c.user_id)
+        for c in extract_candidates(
+            text=text,
+            message_id=51,
+            author_id=author,
+            reply_to_author_id=None,
+            known_names=KNOWN,
+            mentioned_ids=mentioned,
+            active_others=active,
+        )
+    ]
+
+
+def test_vocative_to_sole_other_participant():
+    assert conv("Al, you're wrong about Python", active=[1, 2]) == [("Al", 1)]
+    assert conv("nah that's backwards, Al.", active=[2, 1, 1]) == [("Al", 1)]
+
+
+def test_vocative_with_single_mention():
+    assert conv("<@123456> Al, you're wrong", mentioned=[1]) == [("Al", 1)]
+
+
+def test_conversation_heuristic_is_conservative():
+    assert conv("Al, you're wrong", active=[1, 3]) == []  # two possible targets
+    assert conv("Al, you're wrong", active=[2]) == []  # nobody else around
+    assert conv("Zed, you're wrong", active=[1]) == []  # not a short form of Alice
+    assert conv("Al, look at this", mentioned=[1, 3]) == []  # ambiguous mention
+    assert conv("Alice, you're wrong", active=[1]) == []  # real name, not an alias
+    assert conv("Al, you're wrong", author=1, active=[1]) == []  # talking to themselves
+
+
+def test_has_vocative_and_mentions():
+    assert has_vocative("<@123456> Al, you're wrong")
+    assert not has_vocative("python is great")
+    assert mentioned_user_ids("<@123456> and <@!123456> and <@7654321>") == [123456, 7654321]
