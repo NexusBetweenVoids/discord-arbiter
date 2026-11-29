@@ -171,7 +171,7 @@ Two AI calls in total; still channel-isolated.
 - Deletes and edits seen by the bot are mirrored.
 - What goes to the AI on a summon: the **selector sees the whole candidate window** (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages (or the whole window when the selector is skipped). OpenRouter routing restricted to providers that don't keep data.
 - No message content in logs at INFO level.
-- Nightly SQLite backup (`.backup` to the data volume, keep last 7) since data is now long-lived.
+- Nightly SQLite backup (online `.backup` to `/data/backups`, keep last `BACKUP_KEEP`=7) since data is now long-lived. Every backup is verified (`integrity_check` on the copy) and written atomically (temp file + fsync + rename).
 
 ## 7. Indexing for long-lived data
 SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 table on message content (kept in sync on insert/edit/delete) for `/recall`. Expected size: well under a few GB even for 10 years of a small server.
@@ -190,6 +190,7 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - Docker host: `joey@docker` (SSH).
 - Image built by GitHub Actions and pushed to **GHCR** (`ghcr.io/nexusbetweenvoids/discord-arbiter`), tagged by version + commit; `/version` reports both.
 - A `docker compose` stack on the host, manageable in **Dockhand**, pulling a pinned tag; `.env` and `/data` volume on the host. Restart `unless-stopped`; healthcheck.
+- **Ops — backups:** startup catches up a missed nightly backup (newest regular backup > 24 h or none recorded). Before migrating an existing DB, a verified `pre-migrate-v<a>-to-v<b>-<UTC>Z.sqlite3` snapshot is written; if that fails, startup aborts and nothing is migrated. Pre-migrate snapshots are never auto-pruned by age; one per from/to pair is kept and reused if the migration is retried (no copy per restart). Last backup time/file/size/result is kept in the `meta` table (schema v4) and shown in `/arbiter status`, with a warning (and log WARNING) if the last success is > 36 h old; the healthcheck ignores backups (no restart loops). Admin: `backup`, `verify-backup <file>`. Restore = stop, copy backup over the DB, delete `-wal`/`-shm`, start (README).
 
 ## 11. Repository & security
 - Public repo `NexusBetweenVoids/discord-arbiter`, **AGPL-3.0**.

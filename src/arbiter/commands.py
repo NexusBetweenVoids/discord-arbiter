@@ -81,6 +81,7 @@ def status_text(
     channels: Sequence[tuple[WatchedChannel, str, int, ImportJob | None]],
     tz: ZoneInfo,
     max_channels: int = 15,
+    backup_line: str = "",
 ) -> str:
     lines = [
         f"**Arbiter status** · {'⏸️ paused' if paused else '▶️ active'} · "
@@ -88,6 +89,8 @@ def status_text(
         f"Usage today: {usage}/{cap} · model `{model}`"
         + ("" if selector_model == model else f" · selector `{selector_model}`"),
     ]
+    if backup_line:
+        lines.append(backup_line)
     tops = [c for c in channels if c[0].parent_id is None]
     threads = [c for c in channels if c[0].parent_id is not None]
     if not channels:

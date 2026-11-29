@@ -85,6 +85,13 @@ class Settings(BaseSettings):
             return None
         return v
 
+    @field_validator("backup_keep", mode="before")
+    @classmethod
+    def _empty_keep_is_default(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return 7
+        return v
+
     @field_validator("display_timezone")
     @classmethod
     def _valid_tz(cls, v: str) -> str:

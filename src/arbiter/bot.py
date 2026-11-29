@@ -9,13 +9,12 @@ import math
 import time
 from collections.abc import AsyncIterator, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import discord
 from discord import app_commands
 
-from arbiter import commands
+from arbiter import backup, commands
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info
 from arbiter.db import Database, ImportJob
@@ -269,7 +268,30 @@ class ArbiterBot(discord.Client):
                 self.write_heartbeat()
             await asyncio.sleep(HEARTBEAT_INTERVAL)
 
+    async def backup_now(self) -> backup.BackupResult:
+        result = await backup.run_backup(
+            self.db, self.settings.backup_dir, self.settings.backup_keep
+        )
+        _, last_ok = await backup.backup_state(self.db)
+        if backup.is_stale(last_ok, time.time()):
+            log.warning(
+                "No successful backup in the last %d h (backup dir %s)",
+                backup.STALE_AFTER_SECONDS // 3600,
+                self.settings.backup_dir,
+            )
+        return result
+
     async def _backup_loop(self) -> None:
+        # Catch up a missed night (bot was down at 03:00, or never backed up yet). Also when
+        # nothing is recorded yet (first start after upgrading), so /arbiter status has data.
+        try:
+            stale = await asyncio.to_thread(backup.needs_catchup, self.settings.backup_dir)
+            _, last_ok = await backup.backup_state(self.db)
+            if stale or last_ok is None:
+                log.info("No recorded backup in the last 24 h: backing up now")
+                await self.backup_now()
+        except Exception:
+            log.exception("Startup backup catch-up failed")
         while True:
             now = datetime.now(UTC)
             nxt = now.replace(hour=BACKUP_HOUR_UTC, minute=0, second=0, microsecond=0)
@@ -277,10 +299,7 @@ class ArbiterBot(discord.Client):
                 nxt += timedelta(days=1)
             await asyncio.sleep((nxt - now).total_seconds())
             try:
-                path = await run_backup(
-                    self.db, self.settings.backup_dir, self.settings.backup_keep
-                )
-                log.info("Nightly backup written to %s", path)
+                await self.backup_now()
             except Exception:
                 log.exception("Nightly backup failed")
 
@@ -768,23 +787,5 @@ class ArbiterBot(discord.Client):
             selector_model=self.settings.effective_selector_model,
             channels=rows,
             tz=self.settings.tz,
+            backup_line=backup.status_line(*await backup.backup_state(self.db), time.time()),
         )
-
-
-def prune_backups(backup_dir: Path, keep: int) -> list[Path]:
-    """Delete all but the newest ``keep`` backups; returns removed paths."""
-    backups = sorted(backup_dir.glob("arbiter-*.sqlite3"))
-    removed = backups[:-keep] if keep > 0 else []
-    for old in removed:
-        with contextlib.suppress(OSError):
-            old.unlink()
-    return removed
-
-
-async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> Path:
-    """`.backup` to the data volume (stepwise, separate connection), keep ``keep`` files."""
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    dest = backup_dir / f"arbiter-{stamp}.sqlite3"
-    await db.backup_to(str(dest))
-    await asyncio.to_thread(prune_backups, backup_dir, keep)
-    return dest

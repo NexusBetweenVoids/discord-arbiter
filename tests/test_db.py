@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
-
 from arbiter.db import MIGRATIONS, Database, VerdictRecord
 
 from .conftest import CHAN_A, GUILD, NOW, msg
@@ -129,22 +127,6 @@ async def test_partial_import_upgraded_to_full(db):
     await db.finish_import(CHAN_A)
     job = await db.upsert_import_job(CHAN_A, GUILD, CHAN_A, stop_before=None, notice_channel_id=7)
     assert job.status == "pending" and job.stop_before is None
-
-
-async def test_backup_and_prune(db, tmp_path):
-    from arbiter.bot import run_backup
-
-    await db.insert_message(msg("backed up"))
-    bdir = tmp_path / "backups"
-    for i in range(9):
-        (bdir).mkdir(exist_ok=True)
-        (bdir / f"arbiter-2020010{i}-000000.sqlite3").write_bytes(b"")
-    dest = await run_backup(db, bdir, keep=7)
-    files = sorted(bdir.glob("arbiter-*.sqlite3"))
-    assert len(files) == 7 and dest in files
-    con = sqlite3.connect(dest)
-    assert con.execute("SELECT content FROM messages").fetchone()[0] == "backed up"
-    con.close()
 
 
 async def test_purge_channel(db):

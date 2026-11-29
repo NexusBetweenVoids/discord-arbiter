@@ -2,7 +2,8 @@
 
 python -m arbiter.admin purge-channel <channel_id> --yes
 python -m arbiter.admin set-cap <guild_id> <n|default>
-python -m arbiter.admin backup
+python -m arbiter.admin backup [--keep N]
+python -m arbiter.admin verify-backup <file>
 """
 
 from __future__ import annotations
@@ -11,14 +12,39 @@ import argparse
 import asyncio
 import os
 import sys
-from pathlib import Path
 
-from arbiter.db import Database
+from arbiter import backup
+from arbiter.db import Database, default_backup_dir
+
+DEFAULT_BACKUP_KEEP = 7
+
+
+def backup_keep_from_env() -> int:
+    """$BACKUP_KEEP; empty (compose passes unset variables as "") means the default."""
+    raw = os.environ.get("BACKUP_KEEP", "").strip()
+    if not raw:
+        return DEFAULT_BACKUP_KEEP
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"Ignoring invalid BACKUP_KEEP={raw!r}; using {DEFAULT_BACKUP_KEEP}.")
+        return DEFAULT_BACKUP_KEEP
 
 
 async def _run(args: argparse.Namespace) -> int:
     db_path = args.db or os.environ.get("DB_PATH", "/data/arbiter.sqlite3")
-    db = await Database.open(db_path)
+    if args.cmd == "verify-backup":
+        # Never opened through Database.open: that would migrate the backup file.
+        v = await asyncio.to_thread(backup.verify_backup, args.file)
+        if not v.ok:
+            print(f"FAILED: {args.file}: {v.integrity}")
+            return 1
+        print(
+            f"OK: {args.file}: integrity ok · schema v{v.schema_version} · {v.messages:,} messages"
+        )
+        return 0
+    bdir = default_backup_dir(db_path)
+    db = await Database.open(db_path, backup_dir=bdir)
     try:
         if args.cmd == "purge-channel":
             if not args.yes:
@@ -31,10 +57,12 @@ async def _run(args: argparse.Namespace) -> int:
             await db.set_daily_cap(args.guild_id, cap)
             print(f"Daily cap for guild {args.guild_id}: {cap if cap is not None else 'default'}")
         elif args.cmd == "backup":
-            from arbiter.bot import run_backup
-
-            dest = await run_backup(db, Path(db_path).parent / "backups", args.keep)
-            print(f"Backup written to {dest}")
+            keep = args.keep if args.keep is not None else backup_keep_from_env()
+            r = await backup.run_backup(db, bdir, keep)
+            if not r.ok:
+                print(f"FAILED: {r.path}: {r.reason}")
+                return 1
+            print(f"OK: {r.path} ({backup.format_size(r.size)}, integrity ok)")
     finally:
         await db.close()
     return 0
@@ -50,8 +78,10 @@ def main(argv: list[str] | None = None) -> int:
     cap = sub.add_parser("set-cap", help="Per-guild daily request cap override")
     cap.add_argument("guild_id", type=int)
     cap.add_argument("cap", help="number, or 'default' to clear the override")
-    bk = sub.add_parser("backup", help="Write a backup now")
-    bk.add_argument("--keep", type=int, default=7)
+    bk = sub.add_parser("backup", help="Write a verified backup now")
+    bk.add_argument("--keep", type=int, default=None, help="regular backups to keep ($BACKUP_KEEP)")
+    vb = sub.add_parser("verify-backup", help="integrity_check + schema version + message count")
+    vb.add_argument("file")
     return asyncio.run(_run(p.parse_args(argv)))
 
 
