@@ -134,3 +134,18 @@ def test_bot_constructs_and_registers_all_commands(env):
     }
     assert expected <= names
     assert bot.allowed_mentions.everyone is False and bot.allowed_mentions.users is False
+
+
+def test_llm_reasoning_setting(env, monkeypatch):
+    from pydantic import ValidationError
+
+    assert Settings().reasoning == {"effort": "none"}  # type: ignore[call-arg]  # default off
+    monkeypatch.setenv("LLM_REASONING", "minimal")
+    assert Settings().reasoning == {"effort": "minimal", "exclude": True}  # type: ignore[call-arg]
+    monkeypatch.setenv("LLM_REASONING", "512")
+    assert Settings().reasoning == {"max_tokens": 512, "exclude": True}  # type: ignore[call-arg]
+    monkeypatch.setenv("LLM_REASONING", "default")
+    assert Settings().reasoning is None  # type: ignore[call-arg]
+    monkeypatch.setenv("LLM_REASONING", "very much")
+    with pytest.raises(ValidationError):
+        Settings()  # type: ignore[call-arg]

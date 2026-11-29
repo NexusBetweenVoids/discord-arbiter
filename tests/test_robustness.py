@@ -87,3 +87,76 @@ async def test_complete_reply_is_not_retried(db, clock):
     arb = FakeLLM([answer_reply("It's 42.")])
     r = await make(db, clock, arbiter=arb).run(req("what is it?"), Rec())
     assert r.text == "It's 42." and len(arb.calls) == 1
+
+
+# ---------------------------------------------------------------- 2. selector failures
+from arbiter.pipeline import (  # noqa: E402
+    SelectorError,
+    extract_json_object,
+    parse_selector_output,
+)
+
+
+def _sel(ids, intent="verdict"):
+    return json.dumps(
+        {"intent": intent, "topic": "gpu", "confidence": 0.9, "message_ids": ids, "aliases": {}}
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '```json\n{"intent":"verdict","message_ids":["1"]}\n```',
+        'Here you go:\n```json\n{"intent":"verdict","message_ids":["1"]}\n```\nHope that helps {:}',
+        '{"intent":"verdict","message_ids":["1"]}\n\nNote: picked the GPU messages {see above}.',
+        'Sure! {not json} then {"intent":"verdict","message_ids":["1"]}',
+    ],
+)
+def test_extract_json_tolerates_fences_and_trailing_text(raw):
+    assert extract_json_object(raw)["message_ids"] == ["1"]
+
+
+def test_selector_error_reasons_are_specific_and_content_free():
+    with pytest.raises(SelectorError) as e:
+        parse_selector_output('{"intent": "verdict", "message_ids": ["1", "2", "3')  # cut off
+    assert e.value.reason.startswith("parse: invalid JSON")
+    with pytest.raises(SelectorError) as e:
+        parse_selector_output('{"intent": "vibes", "message_ids": "Priya said 9070 XT"}')
+    assert "intent: literal_error" in e.value.reason and "message_ids" in e.value.reason
+    assert "Priya" not in e.value.reason
+    with pytest.raises(SelectorError) as e:
+        parse_selector_output("")
+    assert e.value.reason == "parse: empty response"
+
+
+async def test_selector_retries_once_then_uses_selection(db, clock, caplog):
+    msgs = await lf.seed(db)
+    gpu = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "gpu"]
+    truncated = _sel(gpu)[:120]  # JSON cut off by the token budget
+    sel = FakeLLM([Resp(truncated, "length"), _sel(gpu)])
+    arb = FakeLLM([verdict_reply(winner="Priya", ids=gpu[:3], text="⚖️ Priya wins — value.")])
+    r = await make(db, clock, sel, arb).run(req("who won the GPU argument?"), Rec())
+    assert r.selector_skipped is False and r.kind == "verdict"
+    assert set(r.selected_ids) == {m.id for m in msgs if lf.tags()[m.id] == "gpu"}
+    assert [c["reasoning_off"] for c in sel.calls] == [False, True]
+    warn = [x.getMessage() for x in caplog.records if x.levelname == "WARNING"]
+    assert any("selector attempt 1/2 failed: parse: invalid JSON" in w for w in warn)
+    assert any("finish_reason=length" in w for w in warn)
+    # no chat content in WARNING/INFO logs
+    assert not any("9070" in x.getMessage() for x in caplog.records if x.levelno >= 20)
+
+
+async def test_selector_http_error_reason_logged_then_fallback(db, clock, caplog):
+    from arbiter.llm import LLMError
+
+    class Upstream(Exception):
+        status_code = 502
+
+    await lf.seed(db)
+    err = LLMError("⚠️ AI provider error, try again", cause=Upstream("bad gateway"))
+    sel = FakeLLM([err, err])
+    arb = FakeLLM([answer_reply("It's about GPUs.")])
+    r = await make(db, clock, sel, arb).run(req("what's going on?"), Rec())
+    assert r.kind == "answer" and len(sel.calls) == 2
+    warn = [x.getMessage() for x in caplog.records if x.levelname == "WARNING"]
+    assert any("HTTP 502" in w and "falling back" in w for w in warn)

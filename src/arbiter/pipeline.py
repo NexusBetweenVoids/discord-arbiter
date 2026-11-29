@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from arbiter import prompts
 from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
-from arbiter.llm import CallInfo, ChatModel, LLMError
+from arbiter.llm import CallInfo, ChatModel, LLMError, http_status
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 
 log = logging.getLogger(__name__)
@@ -196,33 +196,72 @@ class SelectorOutput(BaseModel):
 
 
 class SelectorError(ValueError):
-    pass
+    """Unusable selector output. ``reason`` is a short, content-free description for logs."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+_FENCE_ANY = re.compile(r"```(?:json|JSON)?")
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Parse the first JSON object in a model response (tolerates code fences / chatter)."""
-    s = raw.strip()
-    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
-    try:
-        obj = json.loads(s)
-    except json.JSONDecodeError:
-        start, end = s.find("{"), s.rfind("}")
-        if start < 0 or end <= start:
-            raise SelectorError("no JSON object in response") from None
+    """Parse the first JSON object in a model response. Tolerates code fences anywhere,
+    chatter before it and trailing text after it (raw_decode from each '{' in turn)."""
+    s = _FENCE_ANY.sub("", raw).strip()
+    if not s:
+        raise SelectorError("parse: empty response")
+    pos = s.find("{")
+    if pos < 0:
+        raise SelectorError("parse: no JSON object in response")
+    last: json.JSONDecodeError | None = None
+    for _ in range(8):  # a few candidates only; never quadratic on big outputs
         try:
-            obj = json.loads(s[start : end + 1])
+            obj, _end = _DECODER.raw_decode(s, pos)
         except json.JSONDecodeError as exc:
-            raise SelectorError("invalid JSON") from exc
-    if not isinstance(obj, dict):
-        raise SelectorError("JSON is not an object")
-    return obj
+            last = exc
+            pos = s.find("{", pos + 1)
+            if pos < 0:
+                break
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = s.find("{", pos + 1)
+        if pos < 0:
+            break
+    detail = f"{last.msg} at char {last.pos}" if last else "no object"
+    raise SelectorError(f"parse: invalid JSON ({detail})")
+
+
+def _validation_reason(exc: ValidationError) -> str:
+    parts = [
+        f"{'.'.join(str(x) for x in e.get('loc', ())) or '<root>'}: {e.get('type')}"
+        for e in exc.errors()[:5]
+    ]
+    return "validation: " + "; ".join(parts)
 
 
 def parse_selector_output(raw: str) -> SelectorOutput:
     try:
         return SelectorOutput.model_validate(extract_json_object(raw))
     except ValidationError as exc:
-        raise SelectorError(f"schema validation failed: {exc.error_count()} errors") from exc
+        raise SelectorError(_validation_reason(exc)) from exc
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Short reason for a failed model call or unusable output; never contains chat text."""
+    if isinstance(exc, SelectorError):
+        return exc.reason
+    if isinstance(exc, LLMError):
+        status = http_status(exc)
+        cause = exc.__cause__
+        if status is not None:
+            return f"HTTP {status}"
+        if cause is not None and "Timeout" in type(cause).__name__:
+            return "timeout"
+        return f"llm: {type(cause).__name__ if cause else exc.user_message}"
+    return type(exc).__name__
 
 
 def validate_ids(ids: Iterable[str], short_to_id: Mapping[str, int]) -> list[int]:
@@ -710,8 +749,29 @@ class Pipeline:
             {"role": "system", "content": prompts.SELECTOR_SYSTEM},
             {"role": "user", "content": prompts.data_block(payload)},
         ]
-        raw = await self.selector.complete(messages, json_mode=True, max_tokens=1500)
-        out = parse_selector_output(raw)
+        out: SelectorOutput | None = None
+        for attempt in (1, 2):
+            info = CallInfo()
+            try:
+                raw = await self.selector.complete(
+                    messages,
+                    json_mode=True,
+                    max_tokens=SELECTOR_MAX_TOKENS,
+                    reasoning_off=attempt > 1,
+                    info=info,
+                )
+                out = parse_selector_output(raw)
+                break
+            except (LLMError, SelectorError) as exc:
+                reason = failure_reason(exc)
+                if info.truncated:
+                    reason += " (finish_reason=length)"
+                log.warning("selector attempt %d/2 failed: %s", attempt, reason)
+                if isinstance(exc, SelectorError):
+                    log.debug("selector raw output (first 200 chars): %r", raw[:200])
+                if attempt == 2:
+                    raise
+        assert out is not None  # noqa: S101 - loop either breaks with output or raises
         ids = validate_ids(out.message_ids, rendered.short_to_id)
         await self.apply_alias_feedback(
             req, out.aliases, user_keys, rendered.short_to_id, window, all_names
@@ -764,7 +824,8 @@ class Pipeline:
                 sel, ids = await self.run_selector(req, window, rendered, names, replied)
             except (LLMError, SelectorError) as exc:
                 log.warning(
-                    "selector failed (%s); falling back to recent window", type(exc).__name__
+                    "selector failed after retry (%s); falling back to recent window",
+                    failure_reason(exc),
                 )
                 sel, ids = None, []
                 selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
