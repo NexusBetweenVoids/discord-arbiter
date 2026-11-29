@@ -287,15 +287,16 @@ def test_11_alias_learning(drv: Driver, fresh_context, db, run_id, record) -> No
     obs = db.query("SELECT COUNT(*) AS n FROM alias_observations WHERE alias_norm='al'")[0]["n"]
     record("11-alias", reply=r.content, aliases=aliases, observations=obs)
     assert_clean(r)
-    # Whatever was learned must be an AI- or heuristic-sourced candidate/confirmed alias of a
-    # real account (never "abuse" for a plain nickname).
+    # Whatever was learned must belong to a real account and never be flagged as "abuse" for a
+    # plain nickname. "rejected" is a legitimate AI review outcome: the row persists across
+    # runs, and with a single-author script "Al" is not clearly the tester's own nickname.
     for row in aliases:
-        assert row["status"] in ("candidate", "confirmed"), row
+        assert row["status"] in ("candidate", "confirmed", "rejected"), row
     # Still best-effort: every message comes from the single tester account, so the local
     # heuristics (which need a second person) cannot fire, and a learned alias depends on the
     # model reporting "Al" as the tester's self-nickname in the arbiter header.
-    if not aliases:
-        pytest.xfail("model reported no alias for 'Al' (single-author script; see report)")
+    if not any(row["status"] in ("candidate", "confirmed") for row in aliases):
+        pytest.xfail("no live alias for 'Al' (single-author script; see report)")
 
 
 def test_99_summary(drv: Driver, record) -> None:
