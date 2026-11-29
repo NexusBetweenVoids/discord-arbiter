@@ -993,6 +993,33 @@ class Database:
         )
         return row_to_verdict(row) if row else None
 
+    async def get_verdict(
+        self, verdict_id: int, channel_id: int | None = None
+    ) -> VerdictRecord | None:
+        """A verdict row by id; with ``channel_id`` only if it belongs to that channel."""
+        if channel_id is None:
+            row = await self._fetchone("SELECT * FROM verdicts WHERE id=?", (verdict_id,))
+        else:
+            row = await self._fetchone(
+                "SELECT * FROM verdicts WHERE id=? AND channel_id=?", (verdict_id, channel_id)
+            )
+        return row_to_verdict(row) if row else None
+
+    async def has_appealed(self, verdict_id: int, user_id: int) -> bool:
+        row = await self._fetchone(
+            "SELECT 1 FROM appeals WHERE verdict_id=? AND user_id=?", (verdict_id, user_id)
+        )
+        return row is not None
+
+    async def meta_with_prefix(self, prefix: str, limit: int = 1000) -> list[tuple[str, str]]:
+        """``(key, value)`` of up to ``limit`` meta rows whose key starts with ``prefix``."""
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        rows = await self._fetchall(
+            "SELECT key, value FROM meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?",
+            (prefix, upper, limit),
+        )
+        return [(str(r["key"]), str(r["value"])) for r in rows]
+
     async def record_appeal(self, verdict_id: int, user_id: int) -> bool:
         """Reserve the user's single appeal for this verdict. False if already used."""
         n = await self._write(

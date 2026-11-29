@@ -92,18 +92,28 @@ class MessageProgress(ProgressEditor):
         self.source = source
         self.message: discord.Message | None = None
 
-    async def _send(self, text: str) -> None:
+    async def _send(self, text: str, view: discord.ui.View | None = None) -> None:
         if self.message is None:
-            self.message = await self.source.reply(
-                text, mention_author=False, allowed_mentions=NO_MENTIONS
-            )
-        else:
+            if view is None:
+                self.message = await self.source.reply(
+                    text, mention_author=False, allowed_mentions=NO_MENTIONS
+                )
+            else:
+                self.message = await self.source.reply(
+                    text, mention_author=False, allowed_mentions=NO_MENTIONS, view=view
+                )
+        elif view is None:
             await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
+        else:
+            await self.message.edit(content=text, allowed_mentions=NO_MENTIONS, view=view)
 
-    async def final(self, text: str, *, private: bool = False) -> int | None:
+    async def final(
+        self, text: str, *, private: bool = False, view: discord.ui.View | None = None
+    ) -> int | None:
+        """``view``: components under the answer (VERDICT_BUTTONS)."""
         # A message can't be private: refusals/errors are replies like any answer.
         await self._close()
-        await self._send(text)
+        await self._send(text, view)
         return self.message.id if self.message else None
 
 
@@ -115,19 +125,26 @@ class InteractionProgress(ProgressEditor):
         self.interaction = interaction
         self.ephemeral = ephemeral
 
-    async def _send(self, text: str) -> Any:
+    async def _send(self, text: str, view: discord.ui.View | None = None) -> Any:
+        if view is None:
+            return await self.interaction.edit_original_response(
+                content=text, allowed_mentions=NO_MENTIONS
+            )
         return await self.interaction.edit_original_response(
-            content=text, allowed_mentions=NO_MENTIONS
+            content=text, allowed_mentions=NO_MENTIONS, view=view
         )
 
-    async def final(self, text: str, *, private: bool = False) -> int | None:
+    async def final(
+        self, text: str, *, private: bool = False, view: discord.ui.View | None = None
+    ) -> int | None:
         """``private``: a refusal/error line — only the invoker sees it, even when the
-        command's answer would have been public (commands.reply_private)."""
+        command's answer would have been public (commands.reply_private). ``view``:
+        components under the answer (VERDICT_BUTTONS)."""
         await self._close()
         if private and not self.ephemeral:
             await commands.reply_private(self.interaction, text, ephemeral=False)
             return None
-        sent = await self._send(text)
+        sent = await self._send(text, view)
         commands.mark_answered(self.interaction)
         return sent.id
 

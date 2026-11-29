@@ -107,6 +107,10 @@ class Settings(BaseSettings):
     # --- additions beyond SPEC §5 (all optional) ---
     # Timezone used when rendering HH:MM timestamps for the model and in answers.
     display_timezone: str = "UTC"
+    # Proposal (off by default): Appeal / Why? / 🗑 buttons under verdict replies; they stop
+    # working and are removed after VERDICT_BUTTONS_HOURS.
+    verdict_buttons: bool = False
+    verdict_buttons_hours: float = 24
     # Heartbeat file touched by the bot and checked by `python -m arbiter.healthcheck`.
     heartbeat_path: str | None = None
     # Comma-separated bot user ids whose messages are treated like human ones (integration
@@ -230,6 +234,20 @@ class Settings(BaseSettings):
         for part in v.split(","):
             if part.strip() and not re.fullmatch(r"\d+", part.strip()):
                 raise ValueError("TRUSTED_BOT_IDS must be comma-separated numeric user ids")
+        return v
+
+    @field_validator("verdict_buttons_hours", mode="before")
+    @classmethod
+    def _empty_hours_is_default(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return 24
+        return v
+
+    @field_validator("verdict_buttons_hours")
+    @classmethod
+    def _positive_hours(cls, v: float) -> float:
+        if not 0 < v <= 24 * 14:
+            raise ValueError("VERDICT_BUTTONS_HOURS must be > 0 and <= 336")
         return v
 
     @field_validator("display_timezone")
