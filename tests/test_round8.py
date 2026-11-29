@@ -725,3 +725,111 @@ async def test_startup_sync_is_concurrent_bounded_and_uses_last_message_id(
     assert sorted(fetched) == sorted(set(channels) - idle)  # idle ones: no REST call
     assert 1 < state["max"] <= bot_mod.SYNC_CONCURRENCY
     assert set(channels) <= b.ingestor.synced
+
+
+# ---------------------------------------------------------------- review fixes (trailer)
+_LEAK = __import__("re").compile(r'\{\s*"(?:ids|aliases)"')
+
+
+def _trailer_variants():
+    t = '{"ids":[1,2],"aliases":{"new":[{"alias":"Al","user":"u1","message_id":"2"}]}}'
+    pretty = '{\n  "ids": [1, 2],\n  "aliases": {"new": []}\n}'
+    bodies = ["⚖️ A wins.", "⚖️ A wins — line one.\nline two.", "Look:\n```\ncode {x}\n```"]
+    for b in bodies:
+        yield b, f"{b}\n{t}"  # own line at the end
+        yield b, f"{b} {t}"  # end of a line, no newline before it
+        yield b, f"{b}\n{t}\nThat is final."  # text after the trailer
+        yield b, f"{t}\n{b}"  # trailer first
+        yield b, f"{b}\n```json\n{t}\n```"  # fenced
+        yield b, f"{b}\n{pretty}"  # pretty-printed
+        yield b, f"{b}\n```\n{pretty}\n```\n"  # fenced + pretty
+
+
+def test_trailer_never_leaks_into_final_or_partials():
+    from arbiter.output import ANSWER, filter_output
+    from arbiter.pipeline import split_trailer, visible_partial
+
+    for _, full in _trailer_variants():
+        for cut in range(1, len(full) + 1):  # every streaming prefix, incl. truncation
+            prefix = full[:cut]
+            shown = visible_partial(prefix)
+            assert not _LEAK.search(shown), (full, cut, shown)
+            final = split_trailer(prefix)[1]
+            assert not _LEAK.search(final), (full, cut, final)
+            assert not _LEAK.search(filter_output(final, ANSWER, final=True))
+        trailer, body = split_trailer(full)
+        assert trailer is not None and trailer["ids"] == [1, 2], full
+
+
+def test_trailer_mid_line_and_mid_body_keep_their_ids():
+    from arbiter.pipeline import split_trailer
+
+    assert split_trailer('A wins. {"ids":[1,2]}') == ({"ids": [1, 2]}, "A wins.")
+    t, b = split_trailer('A wins.\n{"ids":[1,2]}\nThat is final.')
+    assert t == {"ids": [1, 2]} and b == "A wins.\nThat is final."
+
+
+def test_closing_code_fence_is_kept():
+    from arbiter.pipeline import split_trailer
+
+    body = "Look:\n```\ncode\n```"
+    assert split_trailer(body + '\n{"ids":[1]}') == ({"ids": [1]}, body)
+    assert split_trailer(body + '\n```json\n{"ids":[1]}\n```') == ({"ids": [1]}, body)
+    assert split_trailer(body + "\n```\n" + '{"ids":[1]}') == ({"ids": [1]}, body)
+
+
+def test_partials_hide_a_pretty_or_fenced_trailer_while_it_arrives():
+    from arbiter.pipeline import visible_partial
+
+    assert visible_partial("A wins.\n{\n") == "A wins."
+    assert visible_partial('A wins.\n{\n  "id') == "A wins."
+    assert visible_partial("A wins.\n```json\n") == "A wins."
+    assert visible_partial('A wins.\n```json\n{"ids": [1') == "A wins."
+    assert visible_partial('A wins. {"al') == "A wins."
+    assert visible_partial("A wins. {it's fine}") == "A wins. {it's fine}"
+
+
+async def test_truncated_trailer_keeps_body_without_retry(db):
+    from .fakes.llm import Resp
+
+    body = "⚖️ Kim wins — fruit is fine. Bob conceded at 14:02"
+    reply = Resp('{"kind":"verdict","winner":"Kim"}\n' + body + '\n{"ids":[1,', "length")
+    r, _, arb = await _skip_path_run(db, reply)
+    assert len(arb.calls) == 1  # no double-budget retry
+    assert r.kind == "verdict" and r.text == body  # complete body, not trimmed
+    assert r.selected_ids == [101, 102, 103]  # ids lost: whole window is the basis
+
+
+async def test_ids_trailer_only_requested_on_the_skip_path(db):
+    import json
+
+    from arbiter.pipeline import Pipeline, PipelineConfig, SummonRequest
+
+    from .conftest import Clock
+    from .fakes.llm import FakeLLM
+
+    _, _, arb = await _skip_path_run(db, '{"kind":"answer","winner":null}\nok')
+    assert '{"ids":[<short ids>]}' in arb.calls[0]["messages"][0]["content"]
+    await db.insert_messages([msg(f"f{i}", id=900 + i, t=NOW - 200 + i) for i in range(150)])
+    sel = FakeLLM([json.dumps({"intent": "verdict", "confidence": 0.9, "message_ids": ["1-3"]})])
+    arb2 = FakeLLM(['{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — reasons.'])
+    p = Pipeline(db, PipelineConfig(), selector=sel, arbiter=arb2, clock=Clock())
+    r = await p.run(SummonRequest(GUILD, CHAN_A, 2, "Bob", "who's right?"), _Rec())
+    assert r.kind == "verdict" and r.selected_ids == [101, 102, 103]
+    assert '"ids"' not in arb2.calls[0]["messages"][0]["content"]
+
+
+async def test_editor_close_propagates_outer_cancellation():
+    import asyncio
+
+    p = _SlowProgress.make(delay=0.3)
+    await p.status("🔍 Reading…")
+    await asyncio.sleep(0.01)  # in flight
+    final = asyncio.create_task(p.final("answer"))
+    await asyncio.sleep(0.05)  # final is waiting for the in-flight edit
+    final.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await final
+    assert final.cancelled()
+    await asyncio.sleep(0.3)
+    assert p.sent == ["🔍 Reading…"]  # the cancelled final never edited

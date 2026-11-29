@@ -106,11 +106,13 @@ class ProgressEditor:
     async def _close(self) -> None:
         self._closed = True
         self._pending = None
-        if self._task is not None:
+        task = self._task
+        if task is not None and not task.done():
             if not self._sending:
-                self._task.cancel()  # only waiting for its edit slot: the final goes now
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._task
+                task.cancel()  # only waiting for its edit slot: the final goes now
+            # asyncio.wait never raises the task's own cancellation/exception, but a
+            # cancellation of *this* coroutine (e.g. bot shutdown) still propagates.
+            await asyncio.wait({task})
 
 
 class MessageProgress(ProgressEditor):

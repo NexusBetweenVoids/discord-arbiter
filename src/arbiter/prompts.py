@@ -184,8 +184,8 @@ _ARBITER_BASE = f"""\
 You are Arbiter, a terse, decisive Discord referee for a group of friends.
 Always answer in English. Refer to people by the display names shown in the data.
 Never ping anyone. No preamble, no hedging, no emojis except the leading one specified.
-Never cite internal message ids like "#12" in the reply text (they are only for the trailer
-"ids"); cite the time (e.g. "at 14:02") or the person's name instead. Never start a verdict
+Never cite internal message ids like "#12" in the reply text (they are internal references
+only); cite the time (e.g. "at 14:02") or the person's name instead. Never start a verdict
 or answer with 🔍 or 🤔 (reserved for status lines and clarifying questions).
 
 OUTPUT FORMAT (strict):
@@ -193,9 +193,7 @@ Line 1: a compact single-line JSON header, exactly like:
 {{"kind":"verdict","winner":"<display name or null>"}}
 ("kind" is one of verdict, answer, clarify; in auto mode also tldr or summary.)
 Then, on the following lines, the reply text for the channel ({{limit}}).
-Last line: a compact single-line JSON trailer with the short ids you based this on, exactly like:
-{{"ids":[<short ids>]}}
-Do not pretty-print or fence the header or the trailer.
+{{trailer}}
 
 {_SAFETY}"""
 
@@ -222,7 +220,7 @@ most 200 characters starting with "📝 " (naming the 2–3 main topics if sever
 For a summary use header kind "summary" and reply in at most 5 short lines and 600 characters
 covering all main topics, one line each. If it is genuinely unclear what to rule on, reply with kind
 "clarify" and ONE short question on one line, starting with "🤔 " and ending with "?", and
-NOTHING after it except the trailer line: no explanation of what you found
+NOTHING after it (except the trailer line, if asked for): no explanation of what you found
 (e.g. "🤔 What should I rule on?"). If the question is about older
 history than the data shows, say so in one line and suggest `/recall <question>`.
 State the time span you based your answer on when it is not obvious
@@ -325,6 +323,14 @@ the SAME one-line JSON trailer (the last line), e.g.
   in the header on line 1."""
 
 
+TRAILER_IDS = """\
+Last line: a compact single-line JSON trailer with the short ids you based this on, exactly like:
+{"ids":[<short ids>]}
+Do not pretty-print or fence the header or the trailer."""
+TRAILER_NONE = """\
+Do not pretty-print or fence the header. Nothing after the reply text."""
+
+
 def limit_text(kind: str) -> str:
     return {
         "verdict": "max 3 lines, max 450 characters",
@@ -333,7 +339,10 @@ def limit_text(kind: str) -> str:
     }.get(kind, "max 3 lines, max 450 characters")
 
 
-def arbiter_system(mode: str, *, verdicts_enabled: bool = True) -> str:
+def arbiter_system(mode: str, *, verdicts_enabled: bool = True, want_ids: bool = True) -> str:
+    """``want_ids``: ask for the {"ids": …} trailer (only the selector-skip path uses it; when
+    the selector ran, the selection is the verdict's basis and the ids would be wasted output
+    tokens)."""
     base = {
         "auto": ARBITER_AUTO,
         "verdict": ARBITER_VERDICT,
@@ -343,7 +352,9 @@ def arbiter_system(mode: str, *, verdicts_enabled: bool = True) -> str:
         "appeal": ARBITER_APPEAL,
         "recall": RECALL_ANSWER_SYSTEM,
     }[mode]
-    out = base.replace("{limit}", limit_text(mode))
+    out = base.replace("{limit}", limit_text(mode)).replace(
+        "{trailer}", TRAILER_IDS if want_ids else TRAILER_NONE
+    )
     if not verdicts_enabled and mode in ("auto", "verdict", "question"):
         out += "\n" + ARBITER_NO_VERDICTS
     return out

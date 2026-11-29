@@ -399,53 +399,107 @@ def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
 
 
 TRAILER_KEYS = frozenset({"ids", "aliases"})
-_TRAILER_START = re.compile(r'^\s*(?:```(?:json)?\s*)?\{\s*"(?:ids|aliases)"')
+# Start of a trailer object anywhere in the text (also pretty-printed: "{\n  \"ids\"").
+_TRAILER_OPEN = re.compile(r'\{\s*"(?:ids|aliases)"')
+_FENCE_LINE = re.compile(r"^[ \t]*```(?:json|JSON)?[ \t]*$")
+_PARTIAL_OPENERS = ('{"ids"', '{"aliases"')
+
+
+def _line_bounds(text: str, start: int, end: int) -> tuple[int, int, bool]:
+    """Widen [start, end) to whole lines when the object stands on lines of its own
+    (third value: whether it does)."""
+    ls = text.rfind("\n", 0, start) + 1
+    le = text.find("\n", end)
+    le = len(text) if le < 0 else le
+    if text[ls:start].strip() or text[end:le].strip():
+        return start, end, False  # shares a line with reply text: cut only the object
+    return ls, min(le + 1, len(text)), True
+
+
+def _is_opening_fence(text: str, line_start: int) -> bool:
+    """The line ending just before ``line_start`` is a fence that OPENS a block (an odd
+    number of fence lines up to and including it)."""
+    prev_end = line_start - 1
+    if prev_end < 0:
+        return False
+    prev_start = text.rfind("\n", 0, prev_end) + 1
+    if not _FENCE_LINE.match(text[prev_start:prev_end]):
+        return False
+    fences = sum(1 for ln in text[:prev_end].split("\n") if _FENCE_LINE.match(ln))
+    return fences % 2 == 1
+
+
+def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
+    """(trailer, body without it, a dangling/cut-off trailer was dropped).
+
+    Every ``{"ids"…`` / ``{"aliases"…`` object is removed wherever it sits (own line, end of
+    a line, mid-body) and its ids/aliases are collected; an undecodable one (cut off by
+    max_tokens) is dropped with everything after it. A fence is removed only when it opened
+    the trailer (and its closing fence right after it)."""
+    trailer: dict[str, Any] = {}
+    out: list[str] = []
+    pos = 0
+    dangling = False
+    while True:
+        m = _TRAILER_OPEN.search(body, pos)
+        if m is None:
+            out.append(body[pos:])
+            break
+        start = m.start()
+        try:
+            obj, end = _DECODER.raw_decode(body, start)
+        except json.JSONDecodeError:
+            obj, end = None, -1
+        if not isinstance(obj, dict):
+            cut = start
+            ls = body.rfind("\n", 0, start) + 1
+            if not body[ls:start].strip() and _is_opening_fence(body, ls):
+                cut = body.rfind("\n", 0, ls - 1) + 1
+            out.append(body[pos:cut])
+            dangling = True
+            break
+        trailer.update({k: v for k, v in obj.items() if k in TRAILER_KEYS})
+        cut_start, cut_end, own_line = _line_bounds(body, start, end)
+        if own_line and _is_opening_fence(body, cut_start):
+            fence_start = body.rfind("\n", 0, cut_start - 1) + 1
+            nl = body.find("\n", cut_end)
+            closing = body[cut_end : len(body) if nl < 0 else nl]
+            cut_start = fence_start  # the fence opened the trailer
+            if _FENCE_LINE.match(closing):
+                cut_end = len(body) if nl < 0 else nl + 1
+        out.append(body[pos:cut_start])
+        pos = cut_end
+    text = "".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return (trailer or None), text, dangling
 
 
 def split_trailer(body: str) -> tuple[dict[str, Any] | None, str]:
-    """Split the arbiter's trailing JSON line (``{"ids":[…],"aliases":{…}}``, possibly
-    fenced or pretty-printed) from the reply body. A cut-off trailer is dropped too, so it
-    never reaches the channel. Bodies without a trailer are returned unchanged."""
-    text = body.rstrip()
-    if not text.endswith(("}", "`")) and "\n" not in text and not _TRAILER_START.match(text):
-        return None, body.strip()
-    pos = len(text)
-    for _ in range(4):  # the last few candidate object starts only
-        pos = text.rfind("{", 0, pos)
-        if pos < 0:
-            break
-        line_start = text.rfind("\n", 0, pos) + 1
-        if text[line_start:pos].strip() not in ("", "```", "```json"):
-            continue
-        try:
-            obj, end = _DECODER.raw_decode(text, pos)
-        except json.JSONDecodeError:
-            continue
-        if (
-            isinstance(obj, dict)
-            and obj
-            and set(obj) <= TRAILER_KEYS
-            and not text[end:].strip(" \t\n`")
-        ):
-            rest = text[:line_start].rstrip()
-            rest = re.sub(r"\n?```(?:json)?\s*$", "", rest).rstrip()
-            return obj, rest
-    # A trailer that was cut off (max_tokens) or is malformed: drop the dangling line.
-    last_nl = text.rfind("\n")
-    last = text[last_nl + 1 :]
-    if _TRAILER_START.match(last):
-        return None, text[: max(last_nl, 0)].rstrip()
-    return None, body.strip()
+    """Split the arbiter's trailing JSON (``{"ids":[…],"aliases":{…}}``; own line, end of a
+    line, fenced or pretty-printed) from the reply body. Trailer objects anywhere in the body
+    are cut out and a cut-off one is dropped, so none ever reaches the channel."""
+    trailer, text, _ = _split_trailer(body)
+    return trailer, text
 
 
 def visible_partial(body: str) -> str:
-    """Body text safe to show while streaming: no trailer, and no unfinished last line that
-    may be the start of one."""
-    _, text = split_trailer(body)
-    last_nl = text.rfind("\n")
-    last = text[last_nl + 1 :].lstrip()
-    if last.startswith(("{", "`")):
-        text = text[: max(last_nl, 0)]
+    """Body text safe to show while streaming: no trailer (complete or still arriving)."""
+    text = split_trailer(body)[1]
+    # An object that may become a trailer: the text after the last "{" is (a prefix of)
+    # '{"ids"' / '{"aliases"'.
+    last = text.rfind("{")
+    if last >= 0:
+        tail = re.sub(r"\s+", "", text[last:])
+        if any(o.startswith(tail) or tail.startswith(o) for o in _PARTIAL_OPENERS):
+            text = text[:last]
+    # A pretty-printed or fenced block whose closing "}" hasn't arrived yet.
+    lines = text.split("\n")
+    for idx in range(len(lines) - 1, -1, -1):
+        stripped = lines[idx].strip()
+        if stripped == "{" or stripped.startswith("`"):  # "`" may be a fence still arriving
+            if not any(ln.strip().startswith("}") for ln in lines[idx + 1 :]):
+                text = "\n".join(lines[:idx])
+            break
     return text.rstrip()
 
 
@@ -805,7 +859,7 @@ class Pipeline:
 
         async def attempt(
             budget: int, reasoning_off: bool
-        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo]:
+        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo, bool]:
             info = CallInfo()
             throttle: EditThrottle | None = None  # starts with the first visible body token
             buf = ""
@@ -828,7 +882,7 @@ class Pipeline:
                         if header is not None and on_header is not None:
                             early = await on_header(header)
                             if early is not None:
-                                return header, "", early, info
+                                return header, "", early, info, False
                     now = self.monotonic()
                     if throttle is None:
                         if not visible_partial(parse_header(buf)[1]):
@@ -853,26 +907,34 @@ class Pipeline:
                 if aclose is not None:
                     await aclose()
             header, body = parse_header(buf)
-            trailer, body = split_trailer(body)
+            trailer, body, dangling = _split_trailer(body)
+            header = merge_trailer(header, trailer)
             if header is not None and not header_done and on_header is not None:
-                early = await on_header(header)
+                early = await on_header(header)  # header incl. trailer aliases, if any
                 if early is not None:
-                    return header, "", early, info
-            return merge_trailer(header, trailer), body, None, info
+                    return header, "", early, info, dangling
+            return header, body, None, info, dangling
 
-        header, body, early, info = await attempt(max_tokens, False)
+        header, body, early, info, dangling = await attempt(max_tokens, False)
         if early is not None:
             return header, "", early
+        if info.truncated and dangling and finish(body, header):
+            # Cut off inside the trailer: the reply itself is complete; only ids/aliases
+            # were lost. No retry, no sentence trimming.
+            log.info("arbiter reply cut off in its trailer; keeping the complete body")
+            return header, finish(body, header), None
         if info.truncated or not finish(body, header):
             log.warning(
                 "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
                 "truncated" if info.truncated else "empty",
                 info.reasoning_tokens,
             )
-            header, body, early, info = await attempt(max_tokens * RETRY_BUDGET_FACTOR, True)
+            header, body, early, info, dangling = await attempt(
+                max_tokens * RETRY_BUDGET_FACTOR, True
+            )
             if early is not None:
                 return header, "", early
-        if info.truncated:
+        if info.truncated and not dangling:
             body = trim_to_sentence(body)
         return header, finish(body, header), None
 
@@ -1201,7 +1263,9 @@ class Pipeline:
                 "candidate_aliases": cand_aliases,
             }
 
-        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled)
+        # Trailer ids are only used on the skip path (verdict basis); with the selector the
+        # selection is the basis, so the model needn't spend output tokens on them.
+        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled, want_ids=skip)
         if skip:
             system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
@@ -1341,7 +1405,7 @@ class Pipeline:
             await progress.status("⚖️ Reconsidering…")
             names = {s["author_id"]: s["author"] for s in snap}
             header, body, _ = await self._generate(
-                prompts.arbiter_system("appeal"),
+                prompts.arbiter_system("appeal", want_ids=False),
                 prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
                 progress,
                 limits_kind="verdict",
@@ -1508,7 +1572,7 @@ class Pipeline:
             "excerpts": rendered.lines,
         }
         _, body, _ = await self._generate(
-            prompts.arbiter_system("recall"),
+            prompts.arbiter_system("recall", want_ids=False),
             prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
             progress,
             limits_kind="recall",
