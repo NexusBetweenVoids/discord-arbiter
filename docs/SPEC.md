@@ -52,9 +52,9 @@ Not intended for public distribution.
 |---|---|---|
 | `@Arbiter …` / `/ask` | anyone | Answer or verdict, 2–3 lines max |
 | `/appeal [argument]` | a party in the last verdict | Re-judges the last verdict in this channel; **max 1 appeal per party per verdict**; result labelled final |
-| `/tldr` | anyone | Public 1-line gist (≤200 chars) of the current/most recent discussion; optional `topic` |
+| `/tldr` | anyone | Public 1-line gist (≤200 chars) of the current/most recent discussion (naming the 2–3 main topics when several are active); optional `topic` |
 | `/tldr-private` | anyone | Same, ephemeral (only the requester sees it) |
-| `/summarize` | anyone | Public summary, ≤5 lines / ≤600 chars; optional `topic` |
+| `/summarize` | anyone | Public summary, ≤5 lines / ≤600 chars, covering all active topics in the window (whole window, not the selector's pick); optional `topic` narrows it |
 | `/summarize-private` | anyone | Same, ephemeral |
 | `/recall <query>` | anyone | Answers questions about old history in this channel (e.g. "what did we argue about in 2019?", "when did Bob first mention Elden Ring?"), 2–3 lines with dates; see §4.6 |
 | `/aliases list` | anyone | Known nickname → member mappings for this guild |
@@ -117,10 +117,10 @@ Input: selected messages (chronological, resolved names, confirmed aliases), the
 - Verdict + quoted text are snapshotted at verdict time; later edits don't re-trigger judgement.
 
 ### 4.5 Unclear summons
-If intent is `unclear` or confidence is low, the bot asks a one-line clarifying question (e.g. "What should I rule on?"). The summoner's reply to it (within 5 min, no @mention needed) continues the summon.
+If intent is `unclear` or confidence is low, the bot asks a one-line clarifying question (e.g. "What should I rule on?"); the line is only the question (text after the first `?` is dropped). The summoner's reply to it (within 5 min, no @mention needed) continues the summon.
 
 ### 4.6 Recall (old history)
-`/recall <query>`, or an @mention whose selector intent is `recall`. When the selector is skipped, the arbiter suggests `/recall` if the question is about older history.
+`/recall <query>`, or an @mention whose selector intent is `recall`. When the selector is skipped, the arbiter suggests `/recall` if the question is about older history. A cheap local hint ("when did someone first…", "who first said…", "when was the last time…", "did anyone ever…") plus a local FTS check routes such questions to recall in the skip path when older history has a match (for "first" questions) or only older history matches (for last-time/ever questions); the selector prompt treats them as `recall`.
 1. **Query planner** (1 cheap AI call, selector model): turns the query into FTS5 keywords/phrases (with alias expansion), an optional date range, and optional authors.
 2. **Local search (no AI):**
    - SQLite FTS5 over this channel only, filtered by date and author.
@@ -153,7 +153,7 @@ Two AI calls in total; still channel-isolated.
 | `IMPORT_FULL_HISTORY` | Import whole history on `/watch` | true |
 | `RECALL_MAX_TOKENS` | Cap on recall context | 15000 |
 | `MAX_CONTEXT_TOKENS` | Cap on candidate window | 30000 |
-| `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Skip call 1 below these | 100 / 10000 |
+| `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Skip call 1 when the window is at or below **either** (so it runs only above both) | 100 / 10000 |
 | `VERDICT_CACHE_MINUTES` | Re-ask returns cached verdict | 10 |
 | `LIMITS_ENABLED` | Toggle all usage limits | true |
 | `USER_COOLDOWN_SECONDS` | Per-user cooldown | 20 |

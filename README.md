@@ -73,6 +73,13 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `CONTEXT_WINDOW_HOURS` | 24 |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
 
+**Selector skip rule.** The selector call is *skipped* when the candidate window has
+≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10 000) tokens
+(`should_skip_selector` in `src/arbiter/pipeline.py`). So it only runs when the window exceeds
+**both** limits; with typical ~15-token chat lines that needs roughly 650+ messages, and smaller
+windows go to the arbiter whole (up to `MAX_CONTEXT_TOKENS`). This follows SPEC §4.2 as written;
+lowering `SELECTOR_SKIP_TOKENS` makes the selector kick in earlier.
+
 Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
 `UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
 treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7).
