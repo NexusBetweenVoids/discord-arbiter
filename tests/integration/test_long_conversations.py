@@ -286,7 +286,7 @@ def matches(pattern: str, text: str) -> bool:
 
 # Words only one context's conversation uses (for the rapid-fire grounding check).
 GROUNDING = {
-    "A": r"9070|5070|\bGPU|DLSS|VRAM|nvidia|graphics|raster",
+    "A": r"9070|5070|\bGPU|DLSS|VRAM|nvidia|graphics|raster|\bfps\b|1440p",
     "B": r"keyboard|\bTKL\b|tenkeyless|\b60 ?%|WhatPulse|F-?keys?\b|arrow keys",
     "C": r"\blaunch|cyberpunk|\bsales?\b|single-player|\bindie|full price|starfield",
 }
@@ -377,10 +377,16 @@ def test_e_recall_first_lan_location(drv, db, long_ctx, record) -> None:
     assert a.path == "selector", a.decision
     assert_clean(a.r)
     assert_short(a.r)
-    assert cited, f"no time in the recall answer: {a.r.content!r}"
-    assert any(minutes_apart(t, expected) <= 1 for t in cited), (
+    assert routed_recall, f"not routed to recall (statuses {a.r.seen_status})"
+    # Recall answers cite dates (SPEC §4.6); a time is a bonus, but if one is cited it must
+    # be the first suggestion's minute.
+    day = datetime.fromtimestamp(first["ts"], UTC)
+    dated = matches(rf"\b{day.day}\s+{day.strftime('%b')}|{day.strftime('%Y-%m-%d')}", a.r.content)
+    assert cited or dated, f"no time or date in the recall answer: {a.r.content!r}"
+    assert not cited or any(minutes_apart(t, expected) <= 1 for t in cited), (
         f"expected ~{expected} (first suggestion: {first['content']!r}), got {cited}"
     )
+    assert matches(r"Bobby|garage", a.r.content), a.r.content
 
 
 # --------------------------------------------------------------------------- d
@@ -477,7 +483,11 @@ def test_c_deep_debate(drv, db, long_ctx, state, record) -> None:
     assert_clean(a.r)
     assert_short(a.r)
     assert v is not None and v["winner"], "no verdict row/winner"
-    assert not matches(r"\b(draw|tie)\b", a.r.content), a.r.content
+    # "Sol wins" first; mentioning (and rejecting) Priya's "draw" claim is fine.
+    assert matches(r"\bwins?\b", a.r.lines[0]), a.r.content
+    assert not matches(r"\b(it's|it is|this is|call it|declare) a (draw|tie)\b", a.r.content), (
+        a.r.content
+    )
     assert "sol" in v["winner"].lower(), f"implausible winner {v['winner']!r}: {a.r.content}"
 
 
@@ -538,18 +548,19 @@ def test_g_rapid_fire(drv, db, long_ctx, state, record) -> None:
     assert not missing, f"earlier verdicts missing: {missing}"
     # Follow-ups on a verdict are exempt from the cooldowns, so one account can fire three
     # summons within a second or two (a normal summon would hit the 20 s user cooldown).
+    # Window decisions first (each copies the DB), so the three posts go out back to back.
+    decisions = {name: window_decision(db, long_ctx[name].id) for name, _ in targets}
     sent = []
     for name, key in targets:
         ctx = long_ctx[name]
-        q, decision = send(
-            drv,
-            db,
-            ctx,
+        q = drv.summon(
+            ctx.id,
             "what was the single strongest point for the winner? one line",
             reply_to=state[key],
             exempt=True,
         )
-        sent.append((ctx, q, decision))
+        ctx.add(kind="summon", id=int(q["id"]), ts=ts(q["timestamp"]), content=q["content"])
+        sent.append((ctx, q, decisions[name]))
     spread = ts(sent[-1][1]["timestamp"]) - ts(sent[0][1]["timestamp"])
     results = [(ctx, collect(drv, ctx, q, d)) for ctx, q, d in sent]
     failures = []
