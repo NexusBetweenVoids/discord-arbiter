@@ -224,3 +224,94 @@ async def test_summary_with_topic_still_uses_selector(db, clock):
     r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="LAN venue"), Rec())
     assert len(sel.calls) == 1 and not _sees_all_topics(arb.calls[0])
     assert set(r.selected_ids) == {m.id for m in msgs if lf.tags()[m.id] == "lan"}
+
+
+# ---------------------------------------------------------------- 4. recall routing
+from arbiter import prompts  # noqa: E402
+from arbiter.pipeline import recall_hint  # noqa: E402
+
+from .conftest import NOW, msg  # noqa: E402
+
+FIRST_Q = lf.data()["summons"][1]  # "when did someone first suggest a location for the LAN?"
+PLAN = '{"keywords":["lan","location"],"phrases":[],"authors":[]}'
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (FIRST_Q, "first"),
+        ("who first said the 9070 XT was better?", "first"),
+        ("when was the first time Bobby brought up his garage", "first"),
+        ("when was the last time we did a LAN?", "last"),
+        ("did anyone ever finish the Elden Ring DLC?", "last"),
+        ("has anyone ever mentioned Deadlock", "last"),
+        ("who won the GPU argument?", None),
+        ("what did Bobs say he'd bring to game night?", None),
+        ("summarize", None),
+    ],
+)
+def test_recall_hint(text, expected):
+    assert recall_hint(text) == expected
+
+
+async def _seed_with_old_lan(db, *, old=True):
+    await lf.seed(db)
+    if old:
+        await db.insert_messages(
+            [
+                msg(
+                    "LAN location idea: my uncle's barn, booking it is free",
+                    author=1001,
+                    name="Dex",
+                    t=NOW - 40 * 86400,
+                    id=1,
+                )
+            ]
+        )
+
+
+def _skip(db, clock, sel, arb):
+    # the live window had 384 messages; force the skip path to exercise its routing
+    return make(db, clock, sel, arb, selector_skip_messages=10_000)
+
+
+async def test_skip_path_first_question_with_older_match_goes_to_recall(db, clock):
+    await _seed_with_old_lan(db)
+    sel = FakeLLM([PLAN])
+    arb = FakeLLM([answer_reply("12 Oct 2025 — Dex first suggested his uncle's barn.")])
+    r = await _skip(db, clock, sel, arb).run(req(FIRST_Q), Rec())
+    assert r.kind == "answer" and "barn" in r.text
+    assert "OLD history" in arb.calls[0]["messages"][0]["content"]  # recall answer prompt
+    assert 1 in r.selected_ids and max(r.selected_ids) >= lf.FIRST_ID  # old + window hits
+
+
+async def test_skip_path_first_question_without_older_history_answers_from_window(db, clock):
+    await _seed_with_old_lan(db, old=False)
+    first = lf.reply("first_location_answer")
+    arb = FakeLLM([answer_reply(first)])
+    sel = FakeLLM()
+    r = await _skip(db, clock, sel, arb).run(req(FIRST_Q), Rec())
+    assert sel.calls == [] and r.text == first
+
+
+async def test_skip_path_last_time_prefers_window_match(db, clock):
+    await _seed_with_old_lan(db)
+    arb = FakeLLM([answer_reply("Today at 15:46, Wren confirmed the LAN booking.")])
+    sel = FakeLLM()
+    r = await _skip(db, clock, sel, arb).run(
+        req("when was the last time someone talked about the LAN booking?"), Rec()
+    )
+    assert sel.calls == [] and r.text.startswith("Today")
+
+
+async def test_selector_prompt_routes_past_questions_to_recall():
+    assert "did anyone ever" in prompts.SELECTOR_SYSTEM
+    assert "who first said" in prompts.SELECTOR_SYSTEM
+
+
+async def test_selector_recall_intent_on_long_window(db, clock):
+    await _seed_with_old_lan(db)
+    sel = FakeLLM([_sel([], intent="recall"), PLAN])
+    arb = FakeLLM([answer_reply("12 Oct 2025 — Dex first suggested his uncle's barn.")])
+    r = await make(db, clock, sel, arb).run(req(FIRST_Q), Rec())
+    assert r.kind == "answer" and len(sel.calls) == 2

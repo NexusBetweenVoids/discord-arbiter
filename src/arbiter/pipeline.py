@@ -438,8 +438,29 @@ _QUERY_STOP = frozenset(
     """a an the and or but of in on at to for with about from by is are was were be been did do
     does what who whom when where why how which that this these those we us our you your they
     them their he she it his her its i me my first last time ever argue argued argument
-    mention mentioned talk talked say said discuss discussed happen happened""".split()
+    mention mentioned talk talked say said discuss discussed happen happened someone anyone
+    somebody anybody everyone people suggest suggested""".split()
 )
+
+_RECALL_FIRST = re.compile(
+    r"(?i)\b(?:when\s+(?:did|was|were)\b.{0,40}?\bfirst|who\s+(?:first|was\s+the\s+first)"
+    r"|first\s+(?:time|mention(?:ed)?|brought\s+up|said|suggested))\b"
+)
+_RECALL_LAST = re.compile(
+    r"(?i)\b(?:when\s+was\s+the\s+last\s+time|last\s+time\s+(?:we|someone|anyone|\w+)\b"
+    r"|did\s+(?:anyone|anybody|someone|we|\w+)\s+ever|(?:has|have)\s+(?:anyone|anybody|we)\s+"
+    r"ever|ever\s+(?:said|mentioned|talked|argued))"
+)
+
+
+def recall_hint(text: str) -> Literal["first", "last"] | None:
+    """Cheap local hint (no AI) that a question is about the channel's past: "first" for
+    when-did-someone-first / who-first questions, "last" for last-time / did-anyone-ever."""
+    if _RECALL_FIRST.search(text):
+        return "first"
+    if _RECALL_LAST.search(text):
+        return "last"
+    return None
 
 
 def fts_term(term: str, *, prefix: bool) -> str | None:
@@ -468,6 +489,11 @@ def build_fts_query(keywords: Iterable[str], phrases: Iterable[str] = ()) -> str
 def fallback_keywords(query: str) -> list[str]:
     words = re.findall(r"[\w'\-]{3,}", query.lower())
     return [w for w in words if w not in _QUERY_STOP and not w.isdigit()][:8]
+
+
+def keyword_hits(content: str, keywords: Iterable[str]) -> int:
+    words = re.findall(r"[\w'\-]+", content.casefold())
+    return sum(1 for k in keywords if any(w.startswith(k.casefold()) for w in words))
 
 
 def resolve_people(
@@ -673,6 +699,31 @@ class Pipeline:
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    # ----------------------------------------------------------------- recall routing
+    async def should_recall(self, req: SummonRequest, window: Sequence[StoredMessage]) -> bool:
+        """Skip path (no selector): route a question about the past to recall (SPEC §4.6)
+        only when older history has a match the window can't answer from. Local FTS only.
+
+        "first" questions go to recall when anything older matches (the first time may predate
+        the window); "last time" / "ever" questions stay on the window when it has a match."""
+        kind = recall_hint(req.text)
+        if kind is None:
+            return False
+        kws = fallback_keywords(req.text)
+        match = build_fts_query(kws)
+        if not match:
+            return False
+        need = min(2, len(kws))
+        w_start = window[0].created_at if window else self.clock()
+
+        async def hits(**span: float) -> bool:
+            found = await self.db.search_fts(req.channel_id, match, limit=10, **span)
+            return any(keyword_hits(m.content, kws) >= need for m in found)
+
+        if not await hits(end=w_start):
+            return False
+        return kind == "first" or not await hits(start=w_start)
+
     # ----------------------------------------------------------------- aliases
     async def alias_context(
         self, req: SummonRequest, window: Sequence[StoredMessage]
@@ -824,6 +875,8 @@ class Pipeline:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
+        if skip and mode == "auto" and await self.should_recall(req, window):
+            return await self.recall(req, progress, query=req.text)
         if not skip:
             try:
                 sel, ids = await self.run_selector(req, window, rendered, names, replied)
@@ -836,6 +889,8 @@ class Pipeline:
                 selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
                 if kw_mode is not None:
                     mode = kw_mode
+                elif req.mode == "ask" and await self.should_recall(req, window):
+                    return await self.recall(req, progress, query=req.text)
             if sel is not None:
                 topic = topic or sel.topic or None
                 if ids:
@@ -1271,6 +1326,7 @@ __all__ = [
     "build_fts_query",
     "import_notice",
     "keyword_intent",
+    "recall_hint",
     "parse_header",
     "parse_selector_output",
     "should_skip_selector",

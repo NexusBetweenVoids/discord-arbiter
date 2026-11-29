@@ -154,6 +154,11 @@ Intent rules:
 - question: a factual or general question answerable from chat or general knowledge.
 - tldr / summary: they want a gist / summary of the discussion.
 - recall: they ask about OLD history beyond the candidate list (e.g. "in 2019", "first time").
+  Questions about the channel's past such as "when did someone first …", "who first said …",
+  "when was the last time …", "did anyone ever …" are recall: the first/last occurrence may lie
+  before the candidate list. Use question instead only when the question is explicitly about
+  the current discussion ("just now", "today", "in this argument") or it is clear from the
+  candidates that the topic only started there.
 - unclear: you genuinely cannot tell what they want. Use low confidence when guessing.
 Selection rules:
 - Pick every message relevant to the asked topic; relevant messages may be non-contiguous and
