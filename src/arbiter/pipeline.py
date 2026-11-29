@@ -473,6 +473,18 @@ _RECALL_LAST = re.compile(
 )
 
 
+_REJUDGE = re.compile(
+    r"(?i)\b(?:re-?judge|re-?rule|rule\s+again|judge\s+(?:it|this|that)?\s*again|reconsider"
+    r"|re-?evaluate|who\s+(?:won|wins|is\s+right|was\s+right)|are\s+you\s+sure"
+    r"|(?:that's|thats|that\s+is)\s+wrong|change\s+(?:your|the)\s+(?:verdict|ruling|mind))"
+)
+
+
+def rejudge_hint(text: str) -> bool:
+    """Does a follow-up on a verdict ask for a new ruling (vs. a question about it)?"""
+    return bool(_REJUDGE.search(text))
+
+
 def recall_hint(text: str) -> Literal["first", "last"] | None:
     """Cheap local hint (no AI) that a question is about the channel's past: "first" for
     when-did-someone-first / who-first questions, "last" for last-time / did-anyone-ever."""
@@ -872,6 +884,15 @@ class Pipeline:
         if req.reply_to_id is not None:
             replied = await self.db.get_message(req.channel_id, req.reply_to_id)
 
+        # Follow-ups on a verdict and clarify continuations are new questions about a ruling:
+        # they never get the "(already ruled)" cache (SPEC §4.4 cache is for re-asks only).
+        no_cache = prev_verdict is not None or req.clarified
+        # A follow-up that isn't asking for a re-judgement ("why?", "strongest point?") is
+        # answered as a question: answer limits, no new verdict row.
+        follow_up_question = (
+            prev_verdict is not None and req.mode == "ask" and not rejudge_hint(req.text)
+        )
+
         if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
             hours = int(self.cfg.window_hours)
             return PipelineResult(f"📭 Nothing to summarise from the last {hours} h here.", "info")
@@ -937,7 +958,7 @@ class Pipeline:
                         selected, topic = list(window), None  # every topic, not just one
                     if mode == "verdict" and not verdicts_enabled:
                         return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
-                    if mode == "verdict":
+                    if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
                             req.channel_id, [m.id for m in selected]
                         )
@@ -949,6 +970,9 @@ class Pipeline:
                                 selected_ids=cached.message_ids,
                                 selector_skipped=False,
                             )
+
+        if follow_up_question and mode in ("auto", "verdict"):
+            mode = "question"
 
         # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
         prev_payload = None
@@ -1009,7 +1033,9 @@ class Pipeline:
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
             allowed_urls |= extract_urls([replied.content])
-        limits_kind = {"tldr": "tldr", "summary": "summary"}.get(mode, "verdict")
+        limits_kind = {"tldr": "tldr", "summary": "summary", "question": "answer"}.get(
+            mode, "verdict"
+        )
 
         await progress.status("⚖️ Deliberating…")
 
@@ -1020,7 +1046,7 @@ class Pipeline:
         cache_ids = [m.id for m in selected]
 
         async def on_header(header: dict[str, Any]) -> str | None:
-            if header.get("kind") != "verdict" or not skip or not verdicts_enabled:
+            if header.get("kind") != "verdict" or not skip or not verdicts_enabled or no_cache:
                 return None
             cached = await self.find_cached_verdict(req.channel_id, cache_ids)
             if cached is None:
@@ -1062,7 +1088,12 @@ class Pipeline:
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
 
-        if mode in ("tldr", "summary") or kind != "verdict" or not verdicts_enabled:
+        if (
+            mode in ("tldr", "summary")
+            or kind != "verdict"
+            or not verdicts_enabled
+            or follow_up_question
+        ):
             return PipelineResult(
                 body, "answer", selected_ids=[m.id for m in selected], selector_skipped=skip
             )
