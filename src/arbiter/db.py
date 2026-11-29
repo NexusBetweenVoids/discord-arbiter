@@ -516,6 +516,13 @@ class Database:
             )
         return [row_to_watched(r) for r in rows]
 
+    async def guild_ever_watched(self, guild_id: int) -> bool:
+        """Whether any channel of this guild was ever watched (active or not)."""
+        row = await self._fetchone(
+            "SELECT 1 FROM watched_channels WHERE guild_id=? LIMIT 1", (guild_id,)
+        )
+        return row is not None
+
     # ------------------------------------------------------------------ messages
     async def insert_messages(self, msgs: Iterable[StoredMessage]) -> int:
         rows = [

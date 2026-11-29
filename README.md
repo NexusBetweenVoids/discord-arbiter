@@ -118,6 +118,7 @@ name of the offending setting (never its value).
 |---|---|---|
 | `DISCORD_TOKEN` | required | Bot token |
 | `DEV_GUILD_ID` | empty | Register slash commands in this server only (instant); empty = global |
+| `WELCOME_MESSAGE` | `false` | Post one ≤ 4-line, ping-free welcome per server (what is stored and for how long, how to summon, `/arbiter pause`): when the bot joins (system channel, else the first channel it can post in) or, failing that, on the server's first `/watch` (in that channel). Remembered in the `meta` table, so never twice |
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call |
 | `LLM_API_KEY` | required | Key for `LLM_BASE_URL` |
 | `LLM_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | Arbiter model (pinned snapshot of DeepSeek V4.1 Flash) |

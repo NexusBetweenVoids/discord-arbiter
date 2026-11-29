@@ -230,6 +230,26 @@ HELP = "\n".join(
 )
 
 
+# One-time welcome per server (WELCOME_MESSAGE, off by default). Like HELP: several lines.
+WELCOME = "\n".join(
+    (
+        (
+            "👋 I'm Arbiter. I store the messages of channels an admin has `/watch`ed "
+            "(kept indefinitely) so I can settle arguments when asked."
+        ),
+        (
+            "Summon me with @Arbiter (e.g. reply to a message with “@Arbiter who's right?”) or "
+            "`/ask who's right?` · `/tldr` · `/summarize` · `/recall what did we decide in May?` · "
+            "`/appeal`."
+        ),
+        (
+            "Admins (Manage Server) can stop me answering with `/arbiter pause`; "
+            "`/unwatch` stops logging a channel."
+        ),
+    )
+)
+
+
 def version(version: str, commit: str, model: str, selector: str) -> str:
     return f"Arbiter {version} · commit {commit} · model `{model}` · selector {selector}"
 

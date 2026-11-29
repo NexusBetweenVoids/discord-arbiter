@@ -41,7 +41,7 @@ REFUSAL_PREFIXES = ("⚠️", "⏳", "🛑", "🔒")
 @pytest.mark.parametrize("key", sorted(messages.catalogue()))
 def test_every_message_follows_the_voice(key):
     text = messages.catalogue()[key]
-    if key == "HELP":
+    if key in ("HELP", "WELCOME"):  # multi-line by design; checked in their own tests
         return
     assert "\n" not in text, "one line"
     assert len(text) <= 200

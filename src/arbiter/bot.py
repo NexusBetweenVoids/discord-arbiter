@@ -19,7 +19,7 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, ledger, logs, maintenance, reaction_summon, telemetry
+from arbiter import backup, commands, ledger, logs, maintenance, reaction_summon, telemetry, welcome
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
@@ -830,6 +830,9 @@ class ArbiterBot(discord.Client):
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         # Only delivered when REACTION_SUMMON=true (guild_reactions intent).
         await self.reaction_summoner.handle(payload)
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await welcome.on_guild_join(self, guild)  # no-op unless WELCOME_MESSAGE=true
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))
