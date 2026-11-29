@@ -5,31 +5,152 @@ Self-hosted Discord bot that settles arguments. Short verdicts, always a winner.
 Arbiter quietly records messages in channels it is told to watch. When summoned
 (`@Arbiter …` or `/ask`) it picks the relevant part of the conversation and replies
 with a short, decisive answer, typically naming the winner of a dispute.
+Full design: [docs/SPEC.md](docs/SPEC.md).
 
-> Status: early scaffolding. Bot logic is not implemented yet.
-> Full design: [docs/SPEC.md](docs/SPEC.md).
+## Features
 
-## Setup
+- **Passive logging** of watched channels, including their threads and forum posts (each its
+  own isolated context). Edits and deletes are mirrored; deleted messages never reach the AI.
+- **Full history import** on `/watch` (newest first, resumable, rate-limit aware, progress in
+  `/arbiter status`, one-line notice when done) and **gap-fill** after restarts.
+- **Two-step AI pipeline**: a selector picks the relevant (possibly non-contiguous) messages
+  from the last 24 h, then the arbiter answers in 2–3 lines. The selector is skipped for small
+  windows (≤ 100 messages or ≤ 10k tokens). Temperature 0.
+- **Verdict rules**: exactly one winner in a real dispute; single-person "rate X" summons are
+  judged against the strongest counter-argument; factual questions get plain answers.
+- **No re-rolls**: the same message set within 10 minutes returns the cached verdict
+  "(already ruled)". `/appeal` once per party per verdict; the result is final.
+- **Clarifying questions** for unclear summons; the summoner's reply (within 5 min, no
+  @mention needed) continues the summon.
+- **`/recall`** over the channel's whole history via SQLite FTS5 (keywords, dates, authors,
+  or the busiest conversation bursts in a period).
+- **Nickname learning** per guild: local heuristics + piggybacked AI validation (no extra calls),
+  abuse flags, manual overrides and an ignore list.
+- **Safety**: chat data is sent as delimited, escaped JSON marked untrusted; selector output is
+  schema-validated and ids are checked against the candidate set; every reply goes through an
+  output filter (line/char caps, mentions stripped, links only if they appeared in the source
+  messages) and is sent with `allowed_mentions=none`.
+- **Usage limits**: per-user (20 s) and per-channel (5 s) cooldowns, per-guild daily cap (200,
+  overridable per guild via the admin CLI), all switchable with `LIMITS_ENABLED`.
+- Status reply within a second (`🔍 Reading 143 messages…` → `⚖️ Deliberating…`), edited into
+  the answer; streaming edits only after ~2 s and at most every 1.5 s.
 
-Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+## Commands
 
-```sh
-cp .env.example .env      # fill in DISCORD_TOKEN, LLM_API_KEY, LLM_MODEL, ...
-uv sync
-uv run python -m arbiter
-uv run ruff check . && uv run pytest
-uvx pre-commit install  # optional: gitleaks + ruff hooks
-```
+| Command | Who | What |
+|---|---|---|
+| `@Arbiter …` / `/ask question` | anyone | Answer or verdict, 2–3 lines |
+| `/appeal [argument]` | a party in the last verdict | Re-judge once; result is final |
+| `/tldr [topic]` / `/tldr-private [topic]` | anyone | 1-line gist (public / only you) |
+| `/summarize [topic]` / `/summarize-private [topic]` | anyone | ≤ 5 lines summary (public / only you) |
+| `/recall query` | anyone | Questions about old history in this channel, with dates |
+| `/aliases list` | anyone | Known nickname → member mappings (only you see it) |
+| `/alias set member alias` / `/alias remove member alias` | yourself; Manage Server for others | Manual alias correction |
+| `/alias ignore word` | Manage Server | Never treat a word as a nickname |
+| `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
+| `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused |
+| `/arbiter pause` / `/arbiter resume` | Manage Server | Stop/resume answering in this server (still records) |
+| `/arbiter verdicts on\|off` | Manage Server | Per-channel no-verdicts mode |
+| `/version` | anyone (ephemeral) | Version, git commit, model ids |
 
-Configuration keys are documented in `.env.example` and docs/SPEC.md §5.
-Discord application setup: docs/SPEC.md §13.
+Replying to an Arbiter message only summons it if the reply text contains an explicit
+`@Arbiter` (Discord's automatic reply-ping doesn't count) — except when answering its
+clarifying question. Replying to a verdict with `@Arbiter why?` includes that verdict as context.
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in `DISCORD_TOKEN` and `LLM_API_KEY`. All keys are
+documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
+
+| Key | Default |
+|---|---|
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` |
+| `LLM_MODEL` / `SELECTOR_MODEL` | `deepseek/deepseek-v4.1-flash-1017` (pinned snapshot of DeepSeek V4.1 Flash) |
+| `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` — sent as OpenRouter's `provider` routing object; set empty for non-OpenRouter endpoints |
+| `CONTEXT_WINDOW_HOURS` | 24 |
+| `DB_PATH` | `/data/arbiter.sqlite3` |
+
+Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
+`UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
+treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7).
+
+### Privacy
+
+- Data lives in a local SQLite file (WAL) on the `/data` volume; retention is unlimited.
+  A nightly backup (03:00 UTC) is written to `/data/backups`, keeping the last 7.
+- Nothing is sent to the AI except during a summon/command. The selector sees the candidate
+  window (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages.
+- No message content is logged at INFO level.
+
+## Discord application setup
+
+1. Developer Portal → your application → **Bot** → reset/copy the token into `.env`.
+2. Enable the privileged intents **Message Content Intent** and **Server Members Intent**
+   (the bot exits with a clear error if they are off).
+3. Invite with scopes `bot` + `applications.commands` and permissions: View Channels,
+   Read Message History, Send Messages, Send Messages in Threads, Embed Links.
+   (Manage Threads is optional and only needed to import *private* archived threads.)
+4. Set `DEV_GUILD_ID` to a test server for instant command sync; leave empty for global sync
+   (can take up to an hour to appear).
+5. Keep tokens only in `.env` on the Docker host.
 
 ## Deployment
 
 Images are published to `ghcr.io/nexusbetweenvoids/discord-arbiter`
-(tags: `main`, `sha-<commit>`, and `vX.Y.Z` / `X.Y` on releases).
-Use [deploy/compose.yaml](deploy/compose.yaml) (works in Dockhand): put `.env` next to it,
-set `ARBITER_TAG` to a pinned tag, and `docker compose up -d`. Data lives in the `arbiter-data` volume at `/data`.
+(tags: `main`, `sha-<commit>`, and `vX.Y.Z` / `X.Y` on releases); `/version` reports the
+version and commit baked into the image.
+
+On the Docker host (`joey@docker`), use [deploy/compose.yaml](deploy/compose.yaml) — it works
+as a Dockhand stack:
+
+1. Put the filled-in `.env` **next to `compose.yaml`** (in Dockhand: the stack's env file).
+2. Set `ARBITER_TAG` in `.env` to a pinned tag (e.g. `sha-abc1234`).
+3. `docker compose up -d`. Data lives in the `arbiter-data` volume at `/data`.
+
+The container runs as a non-root user with a read-only root filesystem, restarts
+`unless-stopped`, and reports health via `python -m arbiter.healthcheck`, which checks that
+the bot touched `/data/heartbeat` within the last 3 minutes.
+
+### Admin maintenance
+
+```sh
+docker exec arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default'
+docker exec arbiter python -m arbiter.admin backup
+docker exec arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
+```
+
+## Development
+
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+
+```sh
+cp .env.example .env      # fill in DISCORD_TOKEN, LLM_API_KEY, ...
+uv sync
+uv run python -m arbiter  # DB_PATH=./data/arbiter.sqlite3 for local runs
+uv run ruff check . && uv run ruff format --check . && uv run pytest
+uvx pre-commit install    # optional: gitleaks + ruff hooks
+```
+
+Exit codes: `2` invalid config, `3` Discord rejected the token, `4` privileged intents
+disabled, `5` database not writable.
+
+### Tests
+
+`uv run pytest` runs the unit suite with a mocked LLM (`tests/fakes/llm.py`): storage, channel
+isolation (explicit no-leak tests), import/resume/rate limits, aliases, selector validation,
+verdict cache, appeals, clarify flow, recall, limits, output filter and a prompt-injection
+corpus (`tests/test_injection.py`).
+
+A fake OpenAI-compatible server is included for deterministic integration runs:
+
+```sh
+uv run python -m tests.fakes.openai_server --port 8999 --script tests/fakes/example_script.json
+# then point the bot at it:
+LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS= uv run python -m arbiter
+```
+
+Rules match a regex against the prompt (first match wins); it supports streaming, delays,
+error statuses, `GET /_requests` (recorded bodies) and `POST /_script` (replace rules).
 
 ## License
 
