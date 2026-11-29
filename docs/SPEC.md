@@ -1,6 +1,6 @@
 # Discord Arbiter Bot — Specification (v0.2)
 
-> Status: **v0.3 — complete, awaiting owner sign-off. Not approved for build.**
+> Status: **v0.3 — approved by owner 2026-11-29.**
 > Bot name: **Arbiter**. Repo: `NexusBetweenVoids/discord-arbiter` (public, AGPL-3.0).
 > Updated: 2026-11-29 — incorporates the owner's decisions from the "Arbiter — Pre-build Decisions" doc.
 

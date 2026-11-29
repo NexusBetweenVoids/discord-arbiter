@@ -91,8 +91,13 @@ def test_settings_validation(env, monkeypatch):
     monkeypatch.setenv("OPENROUTER_PROVIDER_PREFS", "[1]")
     with pytest.raises(ValidationError):
         Settings()  # type: ignore[call-arg]
-    monkeypatch.setenv("OPENROUTER_PROVIDER_PREFS", "")
+    monkeypatch.setenv("OPENROUTER_PROVIDER_PREFS", "")  # compose passes unset vars as ""
+    assert Settings().provider_prefs == {"data_collection": "deny"}  # type: ignore[call-arg]
+    monkeypatch.setenv("OPENROUTER_PROVIDER_PREFS", "{}")
     assert Settings().provider_prefs == {}  # type: ignore[call-arg]
+    for k in ("LLM_TIMEOUT_SECONDS", "DEV_GUILD_ID", "SELECTOR_API_KEY"):
+        monkeypatch.setenv(k, "" if k != "LLM_TIMEOUT_SECONDS" else "30")
+    Settings()  # type: ignore[call-arg]  # the compose defaults parse
 
 
 def test_intents():

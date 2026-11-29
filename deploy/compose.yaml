@@ -1,14 +1,54 @@
-# Arbiter stack for the Docker host (manageable in Dockhand).
-# Place a filled-in .env next to this file. Pin ARBITER_TAG (e.g. v0.1.0 or sha-abc1234) in .env.
-name: arbiter
+# Arbiter stack for the Docker host — paste into Dockhand (environment "home",
+# stack "discord-arbiter") and set the variables in Dockhand's env editor, or put a .env
+# next to this file. Needs Docker Compose >= 2.24 (optional env_file).
+#
+# Data lives on the host (bind mount, no named volume):
+#   sudo mkdir -p /opt/discord-arbiter/data && sudo chown 10001:10001 /opt/discord-arbiter/data
+# The host folder MUST be owned by 10001:10001 — the container runs as that non-root uid.
+name: discord-arbiter
 
 services:
   arbiter:
-    image: ghcr.io/nexusbetweenvoids/discord-arbiter:${ARBITER_TAG:?set ARBITER_TAG in .env}
-    container_name: arbiter
-    env_file: .env
+    image: ghcr.io/nexusbetweenvoids/discord-arbiter:${ARBITER_TAG:?set ARBITER_TAG to a pinned tag, e.g. sha-abc1234}
+    container_name: discord-arbiter
+    user: "10001:10001"
+    # Optional: a .env next to this file. Dockhand's env editor works without it because
+    # every setting is also passed explicitly below via ${VAR} interpolation.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?set DISCORD_TOKEN}
+      DEV_GUILD_ID: ${DEV_GUILD_ID:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:?set LLM_API_KEY}
+      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-v4.1-flash-1017}
+      SELECTOR_BASE_URL: ${SELECTOR_BASE_URL:-}
+      SELECTOR_API_KEY: ${SELECTOR_API_KEY:-}
+      SELECTOR_MODEL: ${SELECTOR_MODEL:-}
+      # empty = default {"data_collection": "deny"}; "{}" = send no provider prefs
+      OPENROUTER_PROVIDER_PREFS: ${OPENROUTER_PROVIDER_PREFS:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      CONTEXT_WINDOW_HOURS: ${CONTEXT_WINDOW_HOURS:-24}
+      IMPORT_FULL_HISTORY: ${IMPORT_FULL_HISTORY:-true}
+      RECALL_MAX_TOKENS: ${RECALL_MAX_TOKENS:-15000}
+      MAX_CONTEXT_TOKENS: ${MAX_CONTEXT_TOKENS:-30000}
+      SELECTOR_SKIP_MESSAGES: ${SELECTOR_SKIP_MESSAGES:-100}
+      SELECTOR_SKIP_TOKENS: ${SELECTOR_SKIP_TOKENS:-10000}
+      VERDICT_CACHE_MINUTES: ${VERDICT_CACHE_MINUTES:-10}
+      LIMITS_ENABLED: ${LIMITS_ENABLED:-true}
+      USER_COOLDOWN_SECONDS: ${USER_COOLDOWN_SECONDS:-20}
+      CHANNEL_COOLDOWN_SECONDS: ${CHANNEL_COOLDOWN_SECONDS:-5}
+      GUILD_DAILY_REQUEST_CAP: ${GUILD_DAILY_REQUEST_CAP:-200}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-UTC}
+      TRUSTED_BOT_IDS: ${TRUSTED_BOT_IDS:-}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+      # Fixed paths inside the container (both on the bind mount below).
+      DB_PATH: /data/arbiter.sqlite3
+      HEARTBEAT_PATH: /data/heartbeat
     volumes:
-      - arbiter-data:/data
+      - ${ARBITER_DATA_DIR:-/opt/discord-arbiter/data}:/data
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -16,10 +56,11 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
+      # Healthy while the bot touches /data/heartbeat (every 30 s while connected).
       test: ["CMD", "python", "-m", "arbiter.healthcheck"]
       interval: 60s
       timeout: 5s
-      start_period: 30s
+      start_period: 60s
       retries: 3
     logging:
       driver: json-file
@@ -29,7 +70,3 @@ services:
     labels:
       com.centurylinklabs.watchtower.enable: "false"
       org.opencontainers.image.source: "https://github.com/NexusBetweenVoids/discord-arbiter"
-
-volumes:
-  arbiter-data:
-    name: arbiter-data

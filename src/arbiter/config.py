@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Pinned exact OpenRouter id (verified against https://openrouter.ai/api/v1/models at build time).
 # "DeepSeek V4.1 Flash 1017" is the 2026-10-17 snapshot served by DeepSeek as `deepseek-flash`.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_PROVIDER_PREFS = '{"data_collection": "deny"}'
 
 
 class Settings(BaseSettings):
@@ -30,7 +31,8 @@ class Settings(BaseSettings):
     selector_api_key: SecretStr | None = None
     selector_model: str | None = None
 
-    openrouter_provider_prefs: str = '{"data_collection": "deny"}'
+    # Empty means the default (deny data collection); "{}" sends no provider preferences.
+    openrouter_provider_prefs: str = DEFAULT_PROVIDER_PREFS
     llm_timeout_seconds: float = 30
 
     context_window_hours: int = 24
@@ -85,10 +87,12 @@ class Settings(BaseSettings):
     @field_validator("openrouter_provider_prefs")
     @classmethod
     def _valid_prefs(cls, v: str) -> str:
-        if v.strip():
-            parsed = json.loads(v)
-            if not isinstance(parsed, dict):
-                raise ValueError("OPENROUTER_PROVIDER_PREFS must be a JSON object")
+        if not v.strip():
+            # Compose passes unset variables as "": never silently drop data-collection deny.
+            return DEFAULT_PROVIDER_PREFS
+        parsed = json.loads(v)
+        if not isinstance(parsed, dict):
+            raise ValueError("OPENROUTER_PROVIDER_PREFS must be a JSON object")
         return v
 
     @property
@@ -105,7 +109,7 @@ class Settings(BaseSettings):
 
     @property
     def provider_prefs(self) -> dict[str, Any]:
-        return json.loads(self.openrouter_provider_prefs) if self.openrouter_provider_prefs else {}
+        return json.loads(self.openrouter_provider_prefs)
 
     @property
     def tz(self) -> ZoneInfo:

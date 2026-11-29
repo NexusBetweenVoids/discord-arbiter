@@ -24,8 +24,10 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
   @mention needed) continues the summon.
 - **`/recall`** over the channel's whole history via SQLite FTS5 (keywords, dates, authors,
   or the busiest conversation bursts in a period).
-- **Nickname learning** per guild: local heuristics + piggybacked AI validation (no extra calls),
-  abuse flags, manual overrides and an ignore list.
+- **Nickname learning** per guild: local heuristics propose candidates; the selector (no extra
+  calls) confirms or rejects them and flags abuse (slurs, poisoning, mocking nicknames). There
+  is no hard-coded blocklist or observer threshold — the AI judges abuse. Manual overrides and
+  an ignore list (`/alias ignore`) always win.
 - **Safety**: chat data is sent as delimited, escaped JSON marked untrusted; selector output is
   schema-validated and ids are checked against the candidate set; every reply goes through an
   output filter (line/char caps, mentions stripped, links only if they appeared in the source
@@ -66,7 +68,7 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 |---|---|
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` |
 | `LLM_MODEL` / `SELECTOR_MODEL` | `deepseek/deepseek-v4.1-flash-1017` (pinned snapshot of DeepSeek V4.1 Flash) |
-| `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` — sent as OpenRouter's `provider` routing object; set empty for non-OpenRouter endpoints |
+| `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` (also when empty) — sent as OpenRouter's `provider` routing object; set `{}` for non-OpenRouter endpoints |
 | `CONTEXT_WINDOW_HOURS` | 24 |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
 
@@ -77,7 +79,8 @@ treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7).
 ### Privacy
 
 - Data lives in a local SQLite file (WAL) on the `/data` volume; retention is unlimited.
-  A nightly backup (03:00 UTC) is written to `/data/backups`, keeping the last 7.
+  A nightly backup (03:00 UTC) is written to `/data/backups`, keeping the last `BACKUP_KEEP` (7).
+  Plan disk space for roughly `(BACKUP_KEEP + 1) × database size` (live DB + backups).
 - Nothing is sent to the AI except during a summon/command. The selector sees the candidate
   window (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages.
 - No message content is logged at INFO level.
@@ -100,23 +103,38 @@ Images are published to `ghcr.io/nexusbetweenvoids/discord-arbiter`
 (tags: `main`, `sha-<commit>`, and `vX.Y.Z` / `X.Y` on releases); `/version` reports the
 version and commit baked into the image.
 
-On the Docker host (`joey@docker`), use [deploy/compose.yaml](deploy/compose.yaml) — it works
-as a Dockhand stack:
+On the Docker host (`joey@docker`) the stack is managed in **Dockhand** with
+[deploy/compose.yaml](deploy/compose.yaml). All data lives on the host in
+`/opt/discord-arbiter/data` (bind-mounted at `/data`; no Docker named volume).
 
-1. Put the filled-in `.env` **next to `compose.yaml`** (in Dockhand: the stack's env file).
-2. Set `ARBITER_TAG` in `.env` to a pinned tag (e.g. `sha-abc1234`).
-3. `docker compose up -d`. Data lives in the `arbiter-data` volume at `/data`.
+1. Create the host data folder, owned by the container's non-root uid:
 
-The container runs as a non-root user with a read-only root filesystem, restarts
-`unless-stopped`, and reports health via `python -m arbiter.healthcheck`, which checks that
-the bot touched `/data/heartbeat` within the last 3 minutes.
+   ```sh
+   sudo mkdir -p /opt/discord-arbiter/data && sudo chown 10001:10001 /opt/discord-arbiter/data
+   ```
+
+2. In Dockhand, create a stack in environment **home** named **discord-arbiter**, paste
+   `deploy/compose.yaml`, and set the variables in Dockhand's env editor: at least
+   `ARBITER_TAG` (a pinned tag such as `sha-abc1234` — not `main`), `DISCORD_TOKEN` and
+   `LLM_API_KEY`; optionally anything else from `.env.example`. The compose file passes every
+   setting through explicitly, so no `.env` file is required (one next to the compose file is
+   still picked up if present). Optional: `ARBITER_DATA_DIR` to use another host folder.
+3. Deploy. The container runs as uid 10001 with a read-only root filesystem, restarts
+   `unless-stopped`, and reports health via `python -m arbiter.healthcheck`, which checks
+   that the bot touched `/data/heartbeat` (i.e. `/opt/discord-arbiter/data/heartbeat`) within
+   the last 3 minutes while connected to Discord.
+
+**Host backups:** if you back up `/opt`, copy the consistent snapshots in
+`/opt/discord-arbiter/data/backups/` rather than the live `arbiter.sqlite3` — in WAL mode the
+live file (plus `-wal`/`-shm`) can be inconsistent mid-write. `docker exec discord-arbiter python
+-m arbiter.admin backup` writes a fresh snapshot on demand.
 
 ### Admin maintenance
 
 ```sh
-docker exec arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default'
-docker exec arbiter python -m arbiter.admin backup
-docker exec arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
+docker exec discord-arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default'
+docker exec discord-arbiter python -m arbiter.admin backup
+docker exec discord-arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
 ```
 
 ## Development
@@ -146,7 +164,7 @@ A fake OpenAI-compatible server is included for deterministic integration runs:
 ```sh
 uv run python -m tests.fakes.openai_server --port 8999 --script tests/fakes/example_script.json
 # then point the bot at it:
-LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS= uv run python -m arbiter
+LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS={} uv run python -m arbiter
 ```
 
 Rules match a regex against the prompt (first match wins); it supports streaming, delays,
