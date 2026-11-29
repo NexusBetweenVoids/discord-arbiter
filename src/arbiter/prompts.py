@@ -203,8 +203,9 @@ ARBITER_AUTO = (
 
 TASK: Infer what the summoner wants from their request and the chat: a verdict, an answer to a
 question, a tl;dr or a summary. For a tl;dr use header kind "tldr" and reply with ONE line of at
-most 200 characters starting with "📝 ". For a summary use header kind "summary" and reply in at
-most 5 short lines and 600 characters. If it is genuinely unclear what to rule on, reply with kind
+most 200 characters starting with "📝 " (naming the 2–3 main topics if several were discussed).
+For a summary use header kind "summary" and reply in at most 5 short lines and 600 characters
+covering all main topics, one line each. If it is genuinely unclear what to rule on, reply with kind
 "clarify" and ONE short question (e.g. "What should I rule on?"). If the question is about older
 history than the data shows, say so in one line and suggest `/recall <question>`.
 State the time span you based your answer on when it is not obvious
@@ -237,16 +238,20 @@ ARBITER_TLDR = (
     _ARBITER_BASE
     + """
 
-TASK: Give a ONE-line gist (max 200 characters) of the current or most recent discussion
-(or of the given topic). kind "answer", winner null. Start with "📝 "."""
+TASK: Give a ONE-line gist (max 200 characters) of the chat. If a topic is given, cover only that
+topic. Otherwise the data may interleave several conversations: name the 2–3 main topics and
+the gist of each (e.g. "📝 GPU: Priya won on value; LAN: hall booked Sat; Elden Ring: Sol won").
+kind "answer", winner null. Start with "📝 "."""
 )
 
 ARBITER_SUMMARY = (
     _ARBITER_BASE
     + """
 
-TASK: Summarise the current or most recent discussion (or the given topic) in at most 5 short
-lines and 600 characters: who argued what and how it ended. kind "answer", winner null.
+TASK: Summarise the chat in at most 5 short lines and 600 characters. If a topic is given,
+cover only that topic. Otherwise the data may interleave several conversations: cover ALL the
+main topics, not just the latest one, roughly one line per topic, most important first (who
+argued what and how it ended); skip small talk. kind "answer", winner null.
 Mention the time span covered."""
 )
 

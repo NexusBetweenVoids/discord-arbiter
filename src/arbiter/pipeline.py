@@ -815,6 +815,11 @@ class Pipeline:
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
         # in the skip path this is the only intent signal before the arbiter call.
         kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
+        # A tldr/summary without a topic covers ALL active topics: it gets the whole window
+        # (already capped at MAX_CONTEXT_TOKENS), so the selector, which picks one topic, is
+        # not needed (its alias duties move to the arbiter header as in the skip path).
+        if (req.mode in ("tldr", "summary") or kw_mode is not None) and not req.topic:
+            skip = True
         if skip and kw_mode is not None:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
@@ -853,6 +858,8 @@ class Pipeline:
                         "tldr": "tldr",
                         "summary": "summary",
                     }.get(sel.intent, "auto")
+                    if mode in ("tldr", "summary") and not req.topic:
+                        selected, topic = list(window), None  # every topic, not just one
                     if mode == "verdict" and not verdicts_enabled:
                         return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
                     if mode == "verdict":

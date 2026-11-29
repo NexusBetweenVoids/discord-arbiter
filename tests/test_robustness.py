@@ -160,3 +160,67 @@ async def test_selector_http_error_reason_logged_then_fallback(db, clock, caplog
     assert r.kind == "answer" and len(sel.calls) == 2
     warn = [x.getMessage() for x in caplog.records if x.levelname == "WARNING"]
     assert any("HTTP 502" in w and "falling back" in w for w in warn)
+
+
+# ---------------------------------------------------------------- 3. multi-topic summaries
+TOPIC_PROBES = {
+    "gpu": "9070 XT",
+    "lan": "community hall",
+    "elden": "Messmer",
+}
+
+
+def _sees_all_topics(arb_call) -> bool:
+    user = arb_call["messages"][1]["content"]
+    return all(p in user for p in TOPIC_PROBES.values())
+
+
+MULTI = (
+    "GPU: Priya won on value (9070 XT); Dex conceded at 15:43.\n"
+    "LAN: hall vs Bobby's garage; hall booked Sat 10–midnight.\n"
+    "Elden Ring DLC: Sol won, Kenji admitted blessing 12.\n"
+    "Deadlock queue tonight.\nline five\nline six is too many"
+)
+
+
+@pytest.mark.parametrize("text,mode", [("summarize", "ask"), ("", "summary")])
+async def test_summary_covers_every_topic_in_long_window(db, clock, text, mode):
+    await lf.seed(db)
+    sel = FakeLLM()  # must not be needed
+    arb = FakeLLM([answer_reply(MULTI)])
+    r = await make(db, clock, sel, arb).run(req(text, mode=mode), Rec())
+    assert sel.calls == [] and _sees_all_topics(arb.calls[0])
+    assert "cover ALL the" in arb.calls[0]["messages"][0]["content"]
+    assert len(r.selected_ids) == len(lf.data()["messages"])
+    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+
+
+async def test_tldr_may_name_several_topics_but_stays_one_line(db, clock):
+    await lf.seed(db)
+    arb = FakeLLM([answer_reply("📝 " + MULTI.replace("\n", " | "))])
+    r = await make(db, clock, FakeLLM(), arb).run(req("tldr"), Rec())
+    assert (
+        _sees_all_topics(arb.calls[0])
+        and "2–3 main topics" in arb.calls[0]["messages"][0]["content"]
+    )
+    assert "\n" not in r.text and len(r.text) <= 200
+
+
+async def test_selector_summary_intent_uses_whole_window(db, clock):
+    msgs = await lf.seed(db)
+    lan = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "lan"]
+    sel = FakeLLM([_sel(lan, intent="summary")])
+    arb = FakeLLM([answer_reply(MULTI)])
+    r = await make(db, clock, sel, arb).run(req("what did I miss?"), Rec())
+    assert len(sel.calls) == 1 and _sees_all_topics(arb.calls[0])
+    assert len(r.selected_ids) == len(msgs)
+
+
+async def test_summary_with_topic_still_uses_selector(db, clock):
+    msgs = await lf.seed(db)
+    lan = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "lan"]
+    sel = FakeLLM([_sel(lan, intent="summary")])
+    arb = FakeLLM([answer_reply("LAN: hall booked Sat 10–midnight.")])
+    r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="LAN venue"), Rec())
+    assert len(sel.calls) == 1 and not _sees_all_topics(arb.calls[0])
+    assert set(r.selected_ids) == {m.id for m in msgs if lf.tags()[m.id] == "lan"}
