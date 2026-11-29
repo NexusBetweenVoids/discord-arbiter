@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
     verdict_cache_minutes: int = 10
+    # Proposal (off by default): append a jump link to the single deciding message (picked by
+    # the model by short id, built and validated by code) under each verdict.
+    evidence_links: bool = False
     # tldr/summary cover the most recent conversation: back from the newest message to the
     # first quiet gap longer than this (at least the last 30 messages, at most the window).
     summary_gap_minutes: int = 45

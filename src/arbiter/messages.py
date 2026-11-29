@@ -7,7 +7,8 @@ by the prompts and the output filter); neither are admin data views (``/arbiter 
 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
-📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger.
+📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger ·
+🔗 evidence link.
 
 Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
 live tests recognise them by that shape.
@@ -90,6 +91,15 @@ def nothing_to_summarise(hours: int) -> str:
 
 CLARIFY_DEFAULT = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
+
+# ---------------------------------------------------------------- evidence link (EVIDENCE_LINKS)
+EVIDENCE_PREFIX = "🔗 Deciding message: "
+
+
+def evidence_line(url: str) -> str:
+    """Appended under a verdict; ``<…>`` suppresses Discord's embed."""
+    return f"{EVIDENCE_PREFIX}<{url}>"
+
 
 # ---------------------------------------------------------------- appeal
 APPEAL_NO_VERDICT = "⚖️ There's no verdict to appeal in this channel."
@@ -290,6 +300,7 @@ def catalogue() -> dict[str, str]:
         "alias_ignored_ok": alias_ignored_ok("lol"),
         "no_record": no_record("Alice"),
         "version": version("1.0.0", "abc123def456", "m", "same"),
+        "evidence_line": evidence_line("https://discord.com/channels/1/2/3"),
     }
     out.update({f"{k}()": v for k, v in samples.items()})
     return out

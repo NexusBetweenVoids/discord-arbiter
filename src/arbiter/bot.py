@@ -209,6 +209,7 @@ class ArbiterBot(discord.Client):
                 summary_gap_minutes=settings.summary_gap_minutes,
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
+                evidence_links=settings.evidence_links,
             ),
             selector=self.selector_chat,
             arbiter=self.arbiter_chat,
