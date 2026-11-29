@@ -10,7 +10,16 @@ from typing import Any, Protocol
 import openai
 from openai import AsyncOpenAI
 
+try:  # openai >= 3 ships on httpx2; older releases on httpx
+    import httpx2 as _httpx  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - depends on the installed openai
+    import httpx as _httpx  # type: ignore[import-not-found,no-redef]
+
 log = logging.getLogger(__name__)
+
+# Summons are minutes apart; httpx's default 5 s keep-alive would make nearly every summon pay
+# DNS + TCP + TLS again. Idle connections are kept for 5 minutes instead.
+KEEPALIVE_EXPIRY_SECONDS = 300.0
 
 ChatMessages = Sequence[dict[str, str]]
 
@@ -52,6 +61,7 @@ class CallInfo:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
+    cached_tokens: int | None = None  # prompt tokens served from the provider's prompt cache
 
     @property
     def truncated(self) -> bool:
@@ -91,7 +101,10 @@ class ChatModel(Protocol):
 
 
 class LLMClient:
-    """One persistent HTTP client per endpoint; temperature 0; provider prefs via extra_body."""
+    """One persistent HTTP client per endpoint; temperature 0; provider prefs via extra_body.
+
+    Pass ``client`` to share one connection pool between several clients (e.g. selector and
+    arbiter on the same endpoint with different timeouts/retries)."""
 
     def __init__(
         self,
@@ -103,18 +116,46 @@ class LLMClient:
         provider_prefs: dict[str, Any] | None = None,
         reasoning: dict[str, Any] | None = REASONING_OFF,
         client: AsyncOpenAI | None = None,
+        max_retries: int = 1,
     ) -> None:
         self.model = model
         self.timeout = timeout
         self.provider_prefs = provider_prefs or {}
         self.reasoning = reasoning
-        self._client = client or AsyncOpenAI(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=timeout,
-            max_retries=1,
-            default_headers={"X-Title": "Arbiter"},
-        )
+        self.base_url = base_url
+        self._http: Any = None
+        if client is None:
+            self._http = make_http_client()
+            client = AsyncOpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=timeout,
+                max_retries=max_retries,
+                default_headers={"X-Title": "Arbiter"},
+                http_client=self._http,
+            )
+            self._owner = True
+        else:
+            if client.max_retries != max_retries:
+                client = client.with_options(max_retries=max_retries)  # shares the pool
+            self._owner = False
+        self._client = client
+
+    @property
+    def client(self) -> AsyncOpenAI:
+        return self._client
+
+    async def warm_up(self) -> bool:
+        """Open a pooled connection to the endpoint (DNS + TCP + TLS) without spending tokens:
+        a plain unauthenticated HEAD to the base URL; any HTTP status will do. Never raises."""
+        if self._http is None:
+            return False
+        try:
+            await self._http.request("HEAD", self.base_url, timeout=5.0)
+        except Exception as exc:  # noqa: BLE001 - best effort only
+            log.debug("LLM warm-up to %s failed: %s", self.base_url, type(exc).__name__)
+            return False
+        return True
 
     def _extra_body(self, reasoning_off: bool = False) -> dict[str, Any] | None:
         body: dict[str, Any] = {}
@@ -195,7 +236,19 @@ class LLMClient:
         _log_call(self.model, "stream", max_tokens, got)
 
     async def aclose(self) -> None:
-        await self._client.close()
+        if self._owner:
+            await self._client.close()
+
+
+def make_http_client() -> Any:
+    """openai's default async HTTP client with long-lived keep-alive connections."""
+    return openai.DefaultAsyncHttpxClient(
+        limits=_httpx.Limits(
+            max_connections=100,
+            max_keepalive_connections=20,
+            keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS,
+        )
+    )
 
 
 def _fill_usage(info: CallInfo, usage: Any) -> None:
@@ -208,15 +261,21 @@ def _fill_usage(info: CallInfo, usage: Any) -> None:
         info.reasoning_tokens = details.get("reasoning_tokens")
     elif details is not None:
         info.reasoning_tokens = getattr(details, "reasoning_tokens", None)
+    prompt_details = getattr(usage, "prompt_tokens_details", None)
+    if isinstance(prompt_details, dict):
+        info.cached_tokens = prompt_details.get("cached_tokens")
+    elif prompt_details is not None:
+        info.cached_tokens = getattr(prompt_details, "cached_tokens", None)
 
 
 def _log_call(model: str, kind: str, max_tokens: int, info: CallInfo) -> None:
     log.debug(
-        "LLM %s %s: finish_reason=%s prompt=%s completion=%s reasoning=%s max_tokens=%s",
+        "LLM %s %s: finish_reason=%s prompt=%s cached=%s completion=%s reasoning=%s max_tokens=%s",
         kind,
         model,
         info.finish_reason,
         info.prompt_tokens,
+        info.cached_tokens,
         info.completion_tokens,
         info.reasoning_tokens,
         max_tokens,

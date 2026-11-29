@@ -156,6 +156,7 @@ async def bot(db, monkeypatch, tmp_path):
     for t in list(b._tasks):  # noqa: SLF001
         t.cancel()
     await b.selector_llm.aclose()
+    await b.arbiter_llm.aclose()
 
 
 def verdict(text="⚖️ Kim wins — better argument.", kind="verdict"):

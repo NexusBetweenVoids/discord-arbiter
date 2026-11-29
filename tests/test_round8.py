@@ -143,3 +143,104 @@ async def test_v5_drops_unused_index_but_keeps_guild_index(db):
     await db.insert_messages([msg("a"), msg("b", channel=CHAN_B)])
     assert await db.newest_message_id(CHAN_A) is not None
     assert await db.count_guild_messages(GUILD) == 2
+
+
+# ---------------------------------------------------------------- LLM client (#4 #5 #6)
+async def test_keepalive_and_warm_up_spend_no_tokens():
+    from arbiter.llm import KEEPALIVE_EXPIRY_SECONDS, LLMClient
+
+    from .fakes.openai_server import FakeOpenAIServer
+
+    srv = FakeOpenAIServer()
+    url = await srv.start()
+    c = LLMClient(base_url=url, api_key="k", model="m")
+    pool = c._http._transport._pool
+    assert pool._keepalive_expiry == KEEPALIVE_EXPIRY_SECONDS == 300
+    assert await c.warm_up() is True
+    assert srv.requests == []  # no chat completion -> no tokens
+    assert len(pool.connections) == 1
+    await c.complete([{"role": "user", "content": "hi"}])
+    assert len(pool.connections) == 1  # the warmed connection was reused
+    await c.aclose()
+    await srv.stop()
+
+
+async def test_warm_up_never_raises():
+    from arbiter.llm import LLMClient
+
+    c = LLMClient(base_url="http://127.0.0.1:9/v1", api_key="k", model="m")
+    assert await c.warm_up() is False
+    await c.aclose()
+
+
+async def test_selector_client_fails_fast_and_shares_the_pool(monkeypatch, tmp_path, db):
+    from arbiter.bot import ArbiterBot
+    from arbiter.config import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("SELECTOR_MODEL", "other/model")
+    b = ArbiterBot(Settings(), db)  # type: ignore[call-arg]
+    sel, arb = b.selector_llm, b.arbiter_llm
+    assert sel.timeout == 10 and sel.client.max_retries == 0 and sel.model == "other/model"
+    assert arb.timeout == 30 and arb.client.max_retries == 1
+    assert sel.client._client is arb.client._client  # one connection pool
+    await sel.aclose()  # not the owner: must not close the shared pool
+    assert not arb.client._client.is_closed
+    await arb.aclose()
+    assert arb.client._client.is_closed
+
+    monkeypatch.setenv("SELECTOR_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("SELECTOR_API_KEY", "y")
+    b2 = ArbiterBot(Settings(), db)  # type: ignore[call-arg]
+    assert b2.selector_llm.client._client is not b2.arbiter_llm.client._client
+    await b2.selector_llm.aclose()
+    await b2.arbiter_llm.aclose()
+
+
+def test_cached_tokens_are_read_from_usage():
+    from types import SimpleNamespace
+
+    from arbiter.llm import CallInfo, _fill_usage
+
+    info = CallInfo()
+    _fill_usage(
+        info,
+        SimpleNamespace(
+            prompt_tokens=30000,
+            completion_tokens=50,
+            completion_tokens_details=None,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=28000),
+        ),
+    )
+    assert info.cached_tokens == 28000
+    info2 = CallInfo()
+    _fill_usage(info2, SimpleNamespace(prompt_tokens_details={"cached_tokens": 7}))
+    assert info2.cached_tokens == 7
+
+
+async def test_recall_planner_llm_error_falls_back_to_keywords(db):
+    from arbiter.pipeline import Pipeline, PipelineConfig, SummonRequest
+
+    from .conftest import Clock
+    from .fakes.llm import FakeLLM, timeout_error
+
+    await db.insert_messages([msg("the pineapple argument was settled", t=NOW - 86400 * 9)])
+    sel = FakeLLM([timeout_error()])
+    arb = FakeLLM(['{"kind":"answer"}\nFound it.'])
+    p = Pipeline(db, PipelineConfig(), selector=sel, arbiter=arb, clock=Clock())
+    r = await p.run(SummonRequest(GUILD, CHAN_A, 1, "Bob", "pineapple argument", "recall"), _Rec())
+    assert r.text == "Found it." and len(arb.calls) == 1
+
+
+class _Rec:
+    def __init__(self):
+        self.statuses: list[str] = []
+        self.partials: list[str] = []
+
+    async def status(self, text):
+        self.statuses.append(text)
+
+    async def partial(self, text):
+        self.partials.append(text)

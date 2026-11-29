@@ -1265,10 +1265,10 @@ class Pipeline:
                 messages, json_mode=True, max_tokens=RECALL_PLANNER_MAX_TOKENS
             )
             return RecallPlan.model_validate(extract_json_object(raw))
-        except (SelectorError, ValidationError) as exc:
-            log.warning(
-                "recall planner output invalid (%s); using keyword fallback", type(exc).__name__
-            )
+        except (SelectorError, ValidationError, LLMError) as exc:
+            # The planner fails fast (short timeout, no HTTP retries): a local keyword search
+            # still answers most recall questions.
+            log.warning("recall planner failed (%s); using keyword fallback", failure_reason(exc))
             return RecallPlan(keywords=fallback_keywords(query))
 
     async def channel_people(

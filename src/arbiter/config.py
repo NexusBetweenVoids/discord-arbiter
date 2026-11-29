@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     # Empty means the default (deny data collection); "{}" sends no provider preferences.
     openrouter_provider_prefs: str = DEFAULT_PROVIDER_PREFS
     llm_timeout_seconds: float = 30
+    # The selector (and recall planner) fail fast: no HTTP-level retries and this timeout; the
+    # pipeline retries once itself and then falls back (recent window / keyword search).
+    selector_timeout_seconds: float = 10
     # OpenRouter `reasoning` control for both calls (see arbiter.llm.reasoning_param):
     # off (default: reasoning disabled), minimal|low|medium|high, a token cap, or "default".
     # Reasoning tokens count against each call's max_tokens budget.

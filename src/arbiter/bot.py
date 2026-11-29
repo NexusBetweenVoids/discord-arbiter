@@ -113,31 +113,31 @@ class ArbiterBot(discord.Client):
         self.db = db
         self.tree = app_commands.CommandTree(self)
         self.aliases = AliasStore(db)
-        self.selector_llm = LLMClient(
-            base_url=settings.effective_selector_base_url,
-            api_key=settings.effective_selector_api_key.get_secret_value(),
-            model=settings.effective_selector_model,
+        self.arbiter_llm = LLMClient(
+            base_url=settings.llm_base_url,
+            api_key=settings.llm_api_key.get_secret_value(),
+            model=settings.llm_model,
             timeout=settings.llm_timeout_seconds,
             provider_prefs=settings.provider_prefs,
             reasoning=settings.reasoning,
         )
-        same = (
+        same_endpoint = (
             settings.effective_selector_base_url == settings.llm_base_url
             and settings.effective_selector_api_key.get_secret_value()
             == settings.llm_api_key.get_secret_value()
-            and settings.effective_selector_model == settings.llm_model
         )
-        self.arbiter_llm = (
-            self.selector_llm
-            if same
-            else LLMClient(
-                base_url=settings.llm_base_url,
-                api_key=settings.llm_api_key.get_secret_value(),
-                model=settings.llm_model,
-                timeout=settings.llm_timeout_seconds,
-                provider_prefs=settings.provider_prefs,
-                reasoning=settings.reasoning,
-            )
+        # Selector + recall planner fail fast (own timeout, no HTTP retries: the pipeline
+        # retries once and falls back). On the same endpoint it shares the arbiter's
+        # connection pool, so the selector call leaves a warm connection for the arbiter.
+        self.selector_llm = LLMClient(
+            base_url=settings.effective_selector_base_url,
+            api_key=settings.effective_selector_api_key.get_secret_value(),
+            model=settings.effective_selector_model,
+            timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
+            provider_prefs=settings.provider_prefs,
+            reasoning=settings.reasoning,
+            client=self.arbiter_llm.client if same_endpoint else None,
+            max_retries=0,
         )
         self.pipeline = Pipeline(
             db,
@@ -212,6 +212,13 @@ class ArbiterBot(discord.Client):
         self.spawn(self._heartbeat_loop(), "heartbeat")
         self.spawn(self._backup_loop(), "backup")
         self.spawn(self.importer.run_forever(), "importer")
+        self.spawn(self.warm_up_llm(), "llm-warm-up")
+
+    async def warm_up_llm(self) -> None:
+        """Open the LLM endpoint connection(s) in the background (no tokens spent), so the
+        first summon doesn't pay DNS + TCP + TLS."""
+        # A selector sharing the arbiter's pool has nothing of its own to warm (returns False).
+        await asyncio.gather(self.arbiter_llm.warm_up(), self.selector_llm.warm_up())
 
     async def close(self) -> None:
         for t in list(self._tasks):
@@ -221,9 +228,8 @@ class ArbiterBot(discord.Client):
                 await t
         maintenance.request_stop()  # end a running FTS merge step loop promptly
         await super().close()
-        await self.selector_llm.aclose()
-        if self.arbiter_llm is not self.selector_llm:
-            await self.arbiter_llm.aclose()
+        await self.selector_llm.aclose()  # no-op when it shares the arbiter's pool
+        await self.arbiter_llm.aclose()
 
     async def on_ready(self) -> None:
         assert self.user is not None  # noqa: S101
