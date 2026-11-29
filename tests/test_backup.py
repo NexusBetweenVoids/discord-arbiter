@@ -4,6 +4,7 @@ integrity failures, status rendering, retention, admin CLI."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
 import time
@@ -295,3 +296,125 @@ def test_verify_legacy_wal_backup_in_readonly_dir(tmp_path):
     finally:
         ro_dir.chmod(0o755)
     assert v.ok and v.schema_version == 3 and v.messages == 0
+
+
+# ---------------------------------------------------------------- review fixes
+def test_snapshot_completes_under_concurrent_writes(tmp_path):
+    import threading
+
+    src = tmp_path / "live.sqlite3"
+    con = sqlite3.connect(src)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE t (x BLOB)")
+    con.executemany("INSERT INTO t VALUES (?)", [(os.urandom(2000),) for _ in range(5000)])
+    con.commit()
+    con.close()
+    stop = threading.Event()
+    writes = 0
+
+    def writer():
+        nonlocal writes
+        w = sqlite3.connect(src, timeout=5)
+        while not stop.is_set():
+            w.execute("INSERT INTO t VALUES (?)", (os.urandom(100),))
+            w.commit()
+            writes += 1
+            time.sleep(0.002)
+        w.close()
+
+    th = threading.Thread(target=writer)
+    th.start()
+    try:
+        time.sleep(0.02)
+        started = time.monotonic()
+        size = backup.snapshot(str(src), tmp_path / "bk" / "copy.sqlite3")
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        th.join()
+    assert writes > 0 and size > 10_000_000
+    assert elapsed < 10
+    assert backup.integrity_check(tmp_path / "bk" / "copy.sqlite3") == "ok"
+
+
+async def test_repeated_failed_migrations_keep_one_pre_migrate_copy(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "arbiter.sqlite3"
+    caplog.set_level(logging.INFO, logger="arbiter.db")
+    old = len(MIGRATIONS) - 1
+    await make_old_db(path, monkeypatch, old)
+    bdir = tmp_path / "bk"
+    # Two stale copies for the same pair from earlier, broken releases: an empty one is not
+    # reusable; a fresh snapshot replaces both.
+    bdir.mkdir()
+    (bdir / f"pre-migrate-v{old}-to-v{len(MIGRATIONS)}-20200101-000000Z.sqlite3").write_bytes(b"")
+    other_pair = bdir / "pre-migrate-v1-to-v2-20200101-000000Z.sqlite3"
+    other_pair.write_bytes(b"SQLite format 3\x00")
+    monkeypatch.setattr(dbmod, "MIGRATIONS", [*MIGRATIONS[:old], "THIS IS NOT SQL;"])
+    for _ in range(3):  # restart loop: snapshot ok, migration fails every time
+        with pytest.raises(sqlite3.OperationalError):
+            await Database.open(str(path), backup_dir=bdir)
+        assert raw_version(path) == old
+    files = list(bdir.glob(f"pre-migrate-v{old}-to-v{len(MIGRATIONS)}-*.sqlite3"))
+    assert len(files) == 1 and files[0].stat().st_size > 0
+    assert other_pair.exists()  # other from/to pairs are left alone
+    assert caplog.text.count("reusing existing pre-migration backup") == 2
+    monkeypatch.setattr(dbmod, "MIGRATIONS", MIGRATIONS)  # fixed release: migrates
+    d = await Database.open(str(path), backup_dir=bdir)
+    await d.close()
+    assert raw_version(path) == len(MIGRATIONS)
+    assert len(list(bdir.glob(f"pre-migrate-v{old}-to-v{len(MIGRATIONS)}-*"))) == 1
+
+
+def test_stale_temp_files_swept_and_cleanup_covers_wal_shm(tmp_path, monkeypatch):
+    src = tmp_path / "src.sqlite3"
+    sqlite3.connect(src).execute("CREATE TABLE t (x)").connection.close()
+    bdir = tmp_path / "bk"
+    bdir.mkdir()
+    old_t = time.time() - 2 * 3600
+    stale = [
+        bdir / ".arbiter-20260101-030000.sqlite3.tmp",
+        bdir / ".arbiter-20260101-030000.sqlite3.tmp-wal",
+        bdir / ".arbiter-20260101-030000.sqlite3.tmp-shm",
+        bdir / ".pre-migrate-v3-to-v4-20260101-030000Z.sqlite3.tmp-journal",
+    ]
+    fresh = bdir / ".arbiter-20990101-030000.sqlite3.tmp"  # maybe a backup in progress
+    for p in [*stale, fresh]:
+        p.write_bytes(b"x")
+    for p in stale:
+        os.utime(p, (old_t, old_t))
+    keeper = bdir / "arbiter-20260101-030000.sqlite3"
+    keeper.write_bytes(b"real backup")
+    os.utime(keeper, (old_t, old_t))
+    backup.snapshot(str(src), bdir / "arbiter-20260102-030000.sqlite3")
+    assert not any(p.exists() for p in stale)
+    assert fresh.exists() and keeper.exists()
+    # _cleanup removes every sidecar of a failed copy
+    tmp = bdir / ".x.sqlite3.tmp"
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        (bdir / f".x.sqlite3.tmp{suffix}").write_bytes(b"x")
+    backup._cleanup(tmp)  # noqa: SLF001
+    assert not list(bdir.glob(".x.sqlite3.tmp*"))
+
+
+def test_admin_backup_empty_backup_keep(tmp_path, monkeypatch, capsys):
+    from arbiter import admin
+
+    path = str(tmp_path / "arbiter.sqlite3")
+    monkeypatch.setenv("BACKUP_KEEP", "")
+    assert admin.backup_keep_from_env() == 7
+    assert admin.main(["--db", path, "backup"]) == 0
+    assert capsys.readouterr().out.startswith("OK: ")
+    monkeypatch.setenv("BACKUP_KEEP", "2")
+    assert admin.backup_keep_from_env() == 2
+    monkeypatch.setenv("BACKUP_KEEP", "lots")
+    assert admin.backup_keep_from_env() == 7
+
+
+def test_settings_empty_backup_keep(monkeypatch, tmp_path):
+    from arbiter.config import Settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("BACKUP_KEEP", "")
+    assert Settings().backup_keep == 7  # type: ignore[call-arg]

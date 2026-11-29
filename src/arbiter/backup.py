@@ -8,7 +8,8 @@ only then renamed into place. A file named ``arbiter-*.sqlite3`` / ``pre-migrate
 therefore always is a complete, verified database.
 
 Retention: only regular ``arbiter-*.sqlite3`` files are pruned (newest ``BACKUP_KEEP`` kept).
-``pre-migrate-v<a>-to-v<b>-*.sqlite3`` files are never deleted automatically.
+``pre-migrate-v<a>-to-v<b>-*.sqlite3`` files are never deleted by age; only one (the newest) is
+kept per from/to pair, and an existing one is reused if a migration is retried.
 """
 
 from __future__ import annotations
@@ -132,7 +133,30 @@ def _fsync_path(path: Path, *, directory: bool = False) -> None:
         os.close(fd)
 
 
-def snapshot(src: str, dest: Path, *, pages: int = 1000, pause: float = 0.01) -> int:
+TEMP_SUFFIXES = ("", "-journal", "-wal", "-shm")
+STALE_TEMP_SECONDS = 3600
+
+
+def sweep_stale_temps(
+    backup_dir: Path, now: float | None = None, max_age: float = STALE_TEMP_SECONDS
+) -> list[Path]:
+    """Remove hidden temp files (``.<name>.tmp`` and its ``-journal``/``-wal``/``-shm``) left
+    behind by a backup that was killed midway, if older than ``max_age``."""
+    now = time.time() if now is None else now
+    removed: list[Path] = []
+    for p in Path(backup_dir).glob(".*.sqlite3.tmp*"):
+        try:
+            if now - p.stat().st_mtime > max_age:
+                p.unlink()
+                removed.append(p)
+        except OSError:
+            continue
+    if removed:
+        log.info("Removed %d stale backup temp file(s) in %s", len(removed), backup_dir)
+    return removed
+
+
+def snapshot(src: str, dest: Path) -> int:
     """Write a verified copy of the database at ``src`` to ``dest`` atomically.
 
     Raises :class:`BackupError` on any failure (the temp file is removed; ``dest`` is never
@@ -142,14 +166,16 @@ def snapshot(src: str, dest: Path, *, pages: int = 1000, pause: float = 0.01) ->
     tmp = dest.with_name(f".{dest.name}.tmp")
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        for leftover in (tmp, Path(f"{tmp}-journal")):
-            with contextlib.suppress(FileNotFoundError):
-                leftover.unlink()
+        sweep_stale_temps(dest.parent)
+        _cleanup(tmp)
         source = sqlite3.connect(src)
         try:
             target = sqlite3.connect(tmp)
             try:
-                source.backup(target, pages=pages, sleep=pause)
+                # One step (pages=-1): copies from a single consistent WAL read snapshot and
+                # does not block writers. Stepwise copying restarts from page 0 whenever
+                # another connection commits between steps and may never finish.
+                source.backup(target, pages=-1)
                 # Self-contained single file: no -wal/-shm needed to read or restore it.
                 target.execute("PRAGMA journal_mode=DELETE")
             finally:
@@ -172,7 +198,7 @@ def snapshot(src: str, dest: Path, *, pages: int = 1000, pause: float = 0.01) ->
 
 
 def _cleanup(tmp: Path) -> None:
-    for p in (tmp, Path(f"{tmp}-journal")):
+    for p in (Path(f"{tmp}{suffix}") for suffix in TEMP_SUFFIXES):
         with contextlib.suppress(OSError):
             p.unlink()
 
@@ -186,6 +212,37 @@ def prune_backups(backup_dir: Path, keep: int) -> list[Path]:
     for old in removed:
         with contextlib.suppress(OSError):
             old.unlink()
+    return removed
+
+
+def _looks_like_sqlite(p: Path) -> bool:
+    try:
+        with p.open("rb") as f:
+            return f.read(16) == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
+def existing_pre_migrate(backup_dir: Path, from_v: int, to_v: int) -> Path | None:
+    """Newest usable ``pre-migrate-v<from>-to-v<to>-*`` copy (exists, non-empty, SQLite header).
+
+    A previous start that backed up but then failed to migrate left it; the data cannot have
+    changed since (nothing runs on an unmigrated DB), so it is reused instead of piling up a
+    new full copy on every restart."""
+    for p in sorted(Path(backup_dir).glob(f"{PRE_MIGRATE_PREFIX}v{from_v}-to-v{to_v}-*"))[::-1]:
+        if p.suffix == ".sqlite3" and p.is_file() and _looks_like_sqlite(p):
+            return p
+    return None
+
+
+def prune_pre_migrate_pair(backup_dir: Path, from_v: int, to_v: int, keep: Path) -> list[Path]:
+    """Keep only ``keep`` among the pre-migrate copies for this from/to pair."""
+    removed = []
+    for p in Path(backup_dir).glob(f"{PRE_MIGRATE_PREFIX}v{from_v}-to-v{to_v}-*.sqlite3"):
+        if p != keep:
+            with contextlib.suppress(OSError):
+                p.unlink()
+                removed.append(p)
     return removed
 
 

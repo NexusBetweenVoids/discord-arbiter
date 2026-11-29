@@ -16,6 +16,20 @@ import sys
 from arbiter import backup
 from arbiter.db import Database, default_backup_dir
 
+DEFAULT_BACKUP_KEEP = 7
+
+
+def backup_keep_from_env() -> int:
+    """$BACKUP_KEEP; empty (compose passes unset variables as "") means the default."""
+    raw = os.environ.get("BACKUP_KEEP", "").strip()
+    if not raw:
+        return DEFAULT_BACKUP_KEEP
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"Ignoring invalid BACKUP_KEEP={raw!r}; using {DEFAULT_BACKUP_KEEP}.")
+        return DEFAULT_BACKUP_KEEP
+
 
 async def _run(args: argparse.Namespace) -> int:
     db_path = args.db or os.environ.get("DB_PATH", "/data/arbiter.sqlite3")
@@ -43,7 +57,7 @@ async def _run(args: argparse.Namespace) -> int:
             await db.set_daily_cap(args.guild_id, cap)
             print(f"Daily cap for guild {args.guild_id}: {cap if cap is not None else 'default'}")
         elif args.cmd == "backup":
-            keep = args.keep if args.keep is not None else int(os.environ.get("BACKUP_KEEP", 7))
+            keep = args.keep if args.keep is not None else backup_keep_from_env()
             r = await backup.run_backup(db, bdir, keep)
             if not r.ok:
                 print(f"FAILED: {r.path}: {r.reason}")

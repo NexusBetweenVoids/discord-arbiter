@@ -168,7 +168,9 @@ a complete, verified, single-file database (no `-wal`/`-shm` needed).
   older than 24 h (missed night). Only the newest `BACKUP_KEEP` (7) are kept.
 - `pre-migrate-v<from>-to-v<to>-<UTC stamp>Z.sqlite3`: written before any schema migration of an
   existing database. If it cannot be written or verified the bot **refuses to start** (exit 5,
-  nothing migrated). These are **never pruned** automatically — delete old ones by hand.
+  nothing migrated). If the migration itself fails, the next start reuses that copy instead of
+  writing another (only the newest copy per from/to pair is kept). They are otherwise **never
+  pruned** — delete old ones by hand. Temp files left by a killed backup are swept after 1 h.
 - `/arbiter status` shows the last result (`✓ 12.3 MB` or `⚠ failed: reason`) and warns when the
   last successful backup is older than 36 h (also logged as WARNING). A stale backup does not
   make the container unhealthy.

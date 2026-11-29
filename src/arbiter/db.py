@@ -19,7 +19,13 @@ from typing import Any
 
 import aiosqlite
 
-from arbiter.backup import BackupError, pre_migrate_name, snapshot
+from arbiter.backup import (
+    BackupError,
+    existing_pre_migrate,
+    pre_migrate_name,
+    prune_pre_migrate_pair,
+    snapshot,
+)
 
 log = logging.getLogger(__name__)
 
@@ -349,30 +355,44 @@ class Database:
             if backup_dir is None:
                 raise BackupError("pending migrations but no backup directory configured")
             await self.conn.commit()
-            dest = backup_dir / pre_migrate_name(current, target)
-            log.info(
-                "Schema v%d -> v%d pending: writing pre-migration backup %s", current, target, dest
-            )
-            try:
-                size = await asyncio.to_thread(snapshot, self.path, dest)
-            except BackupError as exc:
-                log.error(
-                    "Pre-migration backup to %s FAILED (%s); refusing to migrate schema "
-                    "v%d -> v%d. Fix the backup directory (writable by the bot user, enough "
-                    "free space) and restart.",
-                    dest,
-                    exc,
-                    current,
-                    target,
-                )
-                raise BackupError(f"pre-migration backup failed, not migrating: {exc}") from exc
-            log.info("Pre-migration backup verified (%d bytes): %s", size, dest)
+            await self._pre_migrate_backup(backup_dir, current, target)
         for idx, script in enumerate(MIGRATIONS[current:], start=current + 1):
             log.info("Applying schema migration v%d", idx)
             await self.conn.executescript(
                 f"BEGIN;\n{script}\nINSERT INTO schema_version(version) VALUES ({idx});\nCOMMIT;"
             )
         await self.conn.commit()
+
+    async def _pre_migrate_backup(self, backup_dir: Path, current: int, target: int) -> None:
+        reuse = await asyncio.to_thread(existing_pre_migrate, backup_dir, current, target)
+        if reuse is not None:
+            # An earlier start backed up and then failed to migrate: don't pile up copies.
+            log.info(
+                "Schema v%d -> v%d pending: reusing existing pre-migration backup %s",
+                current,
+                target,
+                reuse,
+            )
+            return
+        dest = backup_dir / pre_migrate_name(current, target)
+        log.info(
+            "Schema v%d -> v%d pending: writing pre-migration backup %s", current, target, dest
+        )
+        try:
+            size = await asyncio.to_thread(snapshot, self.path, dest)
+        except BackupError as exc:
+            log.error(
+                "Pre-migration backup to %s FAILED (%s); refusing to migrate schema "
+                "v%d -> v%d. Fix the backup directory (writable by the bot user, enough "
+                "free space) and restart.",
+                dest,
+                exc,
+                current,
+                target,
+            )
+            raise BackupError(f"pre-migration backup failed, not migrating: {exc}") from exc
+        await asyncio.to_thread(prune_pre_migrate_pair, backup_dir, current, target, dest)
+        log.info("Pre-migration backup verified (%d bytes): %s", size, dest)
 
     # ------------------------------------------------------------------ meta (key/value)
     async def get_meta(self, key: str) -> str | None:
