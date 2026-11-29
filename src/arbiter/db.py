@@ -47,6 +47,7 @@ class WatchedChannel:
     active: bool
     verdicts_enabled: bool
     archived: bool
+    gone: str | None = None  # None | "deleted" | "inaccessible"
 
 
 @dataclass(slots=True)
@@ -252,6 +253,11 @@ MIGRATIONS: list[str] = [
     CREATE INDEX ix_messages_channel_id ON messages(channel_id, id);
     CREATE INDEX ix_messages_channel_author ON messages(channel_id, author_id);
     """,
+    # v3: channels/threads that vanished on Discord ('deleted') or that we can't read
+    # ('inaccessible'); stored messages are kept either way.
+    """
+    ALTER TABLE watched_channels ADD COLUMN gone TEXT;
+    """,
 ]
 
 
@@ -391,7 +397,7 @@ class Database:
             "INSERT INTO watched_channels(channel_id, guild_id, parent_id, kind, name, active, "
             "archived, watched_at, watched_by) VALUES (?,?,?,?,?,1,?,?,?) "
             "ON CONFLICT(channel_id) DO UPDATE SET active=1, name=excluded.name, "
-            "archived=excluded.archived",
+            "archived=excluded.archived, gone=NULL",
             (channel_id, guild_id, parent_id, kind, name, int(archived), time.time(), by),
         )
         return existing is None or not existing.active
@@ -403,6 +409,42 @@ class Database:
             (channel_id, channel_id),
         )
         return n > 0
+
+    async def mark_gone(self, channel_id: int, status: str) -> bool:
+        """'deleted': the channel/thread no longer exists on Discord; stop watching it (its
+        stored messages are kept). 'inaccessible': we lost access; skip it on startup until
+        the next /watch. Returns True if the row changed."""
+        if status == "deleted":
+            n = await self._write(
+                "UPDATE watched_channels SET active=0, gone='deleted' "
+                "WHERE channel_id=? AND (active=1 OR gone IS NOT 'deleted')",
+                (channel_id,),
+            )
+        elif status == "inaccessible":
+            n = await self._write(
+                "UPDATE watched_channels SET gone='inaccessible' "
+                "WHERE channel_id=? AND gone IS NULL",
+                (channel_id,),
+            )
+        else:
+            raise ValueError(status)
+        return n > 0
+
+    async def clear_inaccessible(self, channel_id: int) -> list[int]:
+        """Retry access for a channel and its threads (next /watch). Returns cleared ids."""
+        rows = await self._fetchall(
+            "SELECT channel_id FROM watched_channels WHERE (channel_id=? OR parent_id=?) "
+            "AND gone='inaccessible'",
+            (channel_id, channel_id),
+        )
+        ids = [r["channel_id"] for r in rows]
+        if ids:
+            await self._write(
+                "UPDATE watched_channels SET gone=NULL WHERE (channel_id=? OR parent_id=?) "
+                "AND gone='inaccessible'",
+                (channel_id, channel_id),
+            )
+        return ids
 
     async def set_archived(self, channel_id: int, archived: bool) -> None:
         await self._write(
@@ -1024,6 +1066,7 @@ def _row_to_watched(r: aiosqlite.Row) -> WatchedChannel:
         active=bool(r["active"]),
         verdicts_enabled=bool(r["verdicts_enabled"]),
         archived=bool(r["archived"]),
+        gone=r["gone"],
     )
 
 

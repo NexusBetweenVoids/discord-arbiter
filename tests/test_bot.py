@@ -463,3 +463,90 @@ def test_admin_purge_channel(tmp_path):
         return out
 
     assert asyncio.run(check()) == (0, 1, (False, 500))
+
+
+# ---------------------------------------------------------------- deleted / inaccessible threads
+async def test_raw_thread_delete_unwatches_but_keeps_messages(bot):
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.insert_message(msg("in thread", id=77, channel=THREAD_A))
+    await bot.on_raw_thread_delete(SimpleNamespace(thread_id=THREAD_A, parent_id=CHAN_A))
+    w = await bot.db.get_watched(THREAD_A)
+    assert w.gone == "deleted" and not w.active
+    assert THREAD_A not in [x.channel_id for x in await bot.db.list_watched()]
+    assert await bot.db.get_message(THREAD_A, 77) is not None  # retention: kept
+    await bot.on_raw_thread_delete(SimpleNamespace(thread_id=12345, parent_id=CHAN_A))  # unknown
+
+
+def _raising(exc):
+    async def fetch_after(cid, after):
+        raise exc
+        yield  # pragma: no cover
+
+    return fetch_after
+
+
+async def test_gap_fill_404_marks_thread_deleted(bot, caplog):
+    from arbiter.ingest import ChannelGoneError
+
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.advance_high_water(THREAD_A, 1)
+    bot._fetch_after = _raising(ChannelGoneError(str(THREAD_A)))  # noqa: SLF001
+    await bot.startup_sync()
+    assert (await bot.db.get_watched(THREAD_A)).gone == "deleted"
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    caplog.clear()
+    await bot.startup_sync()  # next restart: not even tried
+    assert not caplog.records or all("No access" not in r.getMessage() for r in caplog.records)
+
+
+async def test_gap_fill_403_warns_once_then_retried_on_watch(bot, caplog):
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.advance_high_water(THREAD_A, 1)
+    calls: list = []
+
+    async def forbidden(cid, after):
+        calls.append(cid)
+        if cid == THREAD_A:
+            raise PermissionError(str(cid))
+        return
+        yield  # pragma: no cover
+
+    bot._fetch_after = forbidden  # noqa: SLF001
+    await bot.startup_sync()
+    await bot.startup_sync()  # second restart: skipped silently
+    warns = [r for r in caplog.records if "No access" in r.getMessage()]
+    assert len(warns) == 1 and calls.count(THREAD_A) == 1
+    w = await bot.db.get_watched(THREAD_A)
+    assert w.gone == "inaccessible" and w.active
+    # /watch on the parent (already watched) retries the thread
+    assert not await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
+    await asyncio.gather(*list(bot._tasks), return_exceptions=True)  # noqa: SLF001
+    assert calls.count(THREAD_A) == 2
+
+
+async def test_rewatching_a_thread_clears_gone(bot):
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.mark_gone(THREAD_A, "inaccessible")
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    assert (await bot.db.get_watched(THREAD_A)).gone is None
+
+
+async def test_resolve_channel_maps_404_and_403(bot, monkeypatch):
+    import discord
+
+    from arbiter.ingest import ChannelGoneError
+
+    def raiser(cls, status):
+        async def fetch(cid):
+            raise cls(SimpleNamespace(status=status, reason="x"), {"code": 0, "message": "x"})
+
+        return fetch
+
+    monkeypatch.setattr(bot, "get_channel", lambda cid: None)
+    monkeypatch.setattr(bot, "fetch_channel", raiser(discord.NotFound, 404))
+    with pytest.raises(ChannelGoneError):
+        await bot._resolve_channel(THREAD_A)  # noqa: SLF001
+    monkeypatch.setattr(bot, "fetch_channel", raiser(discord.Forbidden, 403))
+    with pytest.raises(PermissionError) as e:
+        await bot._resolve_channel(THREAD_A)  # noqa: SLF001
+    assert not isinstance(e.value, ChannelGoneError)
