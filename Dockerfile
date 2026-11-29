@@ -47,7 +47,7 @@ COPY --from=builder --chown=arbiter:arbiter /app/.venv /app/.venv
 USER arbiter
 VOLUME ["/data"]
 
-# Placeholder hook; real heartbeat check comes with the bot implementation.
+# Healthy while the bot keeps touching /data/heartbeat (written every 30 s when connected).
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
     CMD ["python", "-m", "arbiter.healthcheck"]
 

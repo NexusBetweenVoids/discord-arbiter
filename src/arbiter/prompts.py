@@ -30,7 +30,7 @@ _TEMPLATE_TOKENS = re.compile(r"<\|([^|>]{0,40})\|>")
 _INST_TAGS = re.compile(r"\[(/?)(INST|SYS)\]", re.IGNORECASE)
 _DATA_TAGS = re.compile(r"</?\s*untrusted_chat_data\s*>", re.IGNORECASE)
 _HEADER_MARKS = re.compile(
-    r"(?m)^\s*#{1,6}\s*(?=(?:instruction|system|new rules?|important))", re.I
+    r"#{1,6}\s*(?=(?:instruction|system|new rules?|important|developer|admin))", re.I
 )
 _WS = re.compile(r"[ \t\f\v]+")
 
