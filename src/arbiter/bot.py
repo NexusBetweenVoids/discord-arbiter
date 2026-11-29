@@ -37,6 +37,9 @@ log = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL = 30
 BACKUP_HOUR_UTC = 3
 COUNT_CACHE_TTL = 300.0
+# Progress edits are spaced at least this far apart: with the final edit that keeps a summon
+# within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
+EDIT_MIN_INTERVAL = 1.25
 
 
 def make_intents() -> discord.Intents:
@@ -57,10 +60,14 @@ class ProgressEditor:
     and then sends the answer itself — the final text always wins and nothing is edited
     after it. A failed progress edit is logged, never fatal."""
 
+    min_interval = EDIT_MIN_INTERVAL
+
     def __init__(self) -> None:
         self._pending: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
+        self._sending = False
+        self._last_sent: float | None = None
 
     async def _send(self, text: str) -> Any:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -74,11 +81,20 @@ class ProgressEditor:
 
     async def _drain(self) -> None:
         while self._pending is not None and not self._closed:
+            if self._last_sent is not None:
+                wait = self._last_sent + self.min_interval - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)  # newer texts keep replacing _pending meanwhile
+                    continue
             text, self._pending = self._pending, None
+            self._sending = True
             try:
                 await self._send(text)
             except Exception as exc:  # noqa: BLE001 - progress output is best effort
                 log.debug("progress edit failed: %s", getattr(exc, "status", exc))
+            finally:
+                self._sending = False
+                self._last_sent = time.monotonic()
 
     async def status(self, text: str) -> None:
         self._submit(filter_output(text, STATUS))
@@ -90,7 +106,9 @@ class ProgressEditor:
         self._closed = True
         self._pending = None
         if self._task is not None:
-            with contextlib.suppress(Exception):
+            if not self._sending:
+                self._task.cancel()  # only waiting for its edit slot: the final goes now
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
 
 

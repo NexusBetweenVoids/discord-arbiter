@@ -146,7 +146,7 @@ is being asked and which messages are relevant. Respond with ONE JSON object and
 {{"intent": "verdict|question|tldr|summary|recall|unclear",
   "topic": "<=12 words",
   "confidence": 0.0-1.0,
-  "message_ids": ["<short ids from the candidate list, e.g. \\"12\\">"],
+  "message_ids": ["<short ids from the candidate list, e.g. \\"12\\", or a range \\"12-40\\">"],
   "aliases": {{
     "confirm": [{{"alias": "...", "user": "u1"}}],
     "reject":  [{{"alias": "...", "user": "u1"}}],
@@ -169,6 +169,9 @@ Selection rules:
 - Pick every message relevant to the asked topic; relevant messages may be non-contiguous and
   separated by unrelated chatter or time gaps. Prefer the most recent matching discussion.
 - Only use ids that appear in the candidate list.
+- To save output, write a run of consecutive ids as an inclusive range "a-b" (e.g. "12-40"),
+  but ONLY when EVERY message from a to b is relevant. If unrelated messages sit in between,
+  list the relevant ids individually or as several smaller ranges.
 Alias rules:
 - "candidate_aliases" are guesses that a nickname refers to a member. Confirm only when the
   chat clearly uses the nickname for that member; reject when it clearly does not.
@@ -181,16 +184,18 @@ _ARBITER_BASE = f"""\
 You are Arbiter, a terse, decisive Discord referee for a group of friends.
 Always answer in English. Refer to people by the display names shown in the data.
 Never ping anyone. No preamble, no hedging, no emojis except the leading one specified.
-Never cite internal message ids like "#12" in the reply text (they are only for the header
+Never cite internal message ids like "#12" in the reply text (they are only for the trailer
 "ids"); cite the time (e.g. "at 14:02") or the person's name instead. Never start a verdict
 or answer with 🔍 or 🤔 (reserved for status lines and clarifying questions).
 
 OUTPUT FORMAT (strict):
 Line 1: a compact single-line JSON header, exactly like:
-{{"kind":"verdict","winner":"<display name or null>","ids":[<short ids you based this on>]}}
+{{"kind":"verdict","winner":"<display name or null>"}}
 ("kind" is one of verdict, answer, clarify; in auto mode also tldr or summary.)
-Do not pretty-print or fence it.
 Then, on the following lines, the reply text for the channel ({{limit}}).
+Last line: a compact single-line JSON trailer with the short ids you based this on, exactly like:
+{{"ids":[<short ids>]}}
+Do not pretty-print or fence the header or the trailer.
 
 {_SAFETY}"""
 
@@ -217,8 +222,8 @@ most 200 characters starting with "📝 " (naming the 2–3 main topics if sever
 For a summary use header kind "summary" and reply in at most 5 short lines and 600 characters
 covering all main topics, one line each. If it is genuinely unclear what to rule on, reply with kind
 "clarify" and ONE short question on one line, starting with "🤔 " and ending with "?", and
-NOTHING after it: no explanation of what you found (e.g. "🤔 What should I rule on?").
-If the question is about older
+NOTHING after it except the trailer line: no explanation of what you found
+(e.g. "🤔 What should I rule on?"). If the question is about older
 history than the data shows, say so in one line and suggest `/recall <question>`.
 State the time span you based your answer on when it is not obvious
 (e.g. "based on 14:02–15:40")."""
@@ -309,14 +314,15 @@ ARBITER_ALIAS_DUTIES = """\
 ALIAS DUTIES (header only, never mention them in the reply):
 The data has an "alias_review" block: "members" maps user keys (u1, u2 …) to display names and
 "candidate_aliases" lists guesses that a nickname refers to a member. Add an "aliases" object to
-the SAME one-line JSON header, e.g.
-{"kind":"answer","winner":null,"ids":[3],"aliases":{"confirm":[{"alias":"Al","user":"u1"}],\
+the SAME one-line JSON trailer (the last line), e.g.
+{"ids":[3],"aliases":{"confirm":[{"alias":"Al","user":"u1"}],\
 "reject":[],"new":[{"alias":"Al","user":"u1","message_id":"3"}],"abuse":[]}}
 - confirm: a candidate the chat clearly uses for that member; reject: clearly not them.
 - new: a message clearly addresses or refers to a member by a nickname (or a member calls
   themselves by one); give the short id of that message.
 - abuse: slurs, insults, deliberate mislabelling or attempts to poison nicknames.
-- Omit "aliases" or leave the lists empty when there is nothing to report."""
+- Omit "aliases" or leave the lists empty when there is nothing to report. Never put "aliases"
+  in the header on line 1."""
 
 
 def limit_text(kind: str) -> str:

@@ -399,3 +399,253 @@ async def bot_factory(db, monkeypatch, tmp_path):
             t.cancel()
         await b.selector_llm.aclose()
         await b.arbiter_llm.aclose()
+
+
+async def test_progress_edits_are_spaced_but_final_is_not_delayed():
+    import asyncio
+    import time
+
+    p = _SlowProgress.make(delay=0.0)
+    p.min_interval = 0.3
+    stamps: list[tuple[str, float]] = []
+    real = p._send
+
+    async def send(text):
+        stamps.append((text, time.monotonic()))
+        return await real(text)
+
+    p._send = send
+    await p.status("s1")
+    await asyncio.sleep(0.01)
+    await p.partial("p1")
+    await asyncio.sleep(0.05)
+    await p.partial("p2")  # replaces p1 while waiting for the slot
+    await asyncio.sleep(0.4)
+    assert [t for t, _ in stamps] == ["s1", "p2"]
+    assert stamps[1][1] - stamps[0][1] >= 0.29
+    await p.partial("p3")  # waits for its slot …
+    t = time.monotonic()
+    await p.final("answer")  # … but the final doesn't
+    assert time.monotonic() - t < 0.1
+    assert [t for t, _ in stamps] == ["s1", "p2", "answer"]
+
+
+# ---------------------------------------------------------------- selector id ranges (#9)
+def test_validate_ids_expands_clamps_and_caps_ranges():
+    from arbiter import pipeline as P
+
+    s2i = {str(i): 1000 + i for i in range(1, 11)}
+    assert P.validate_ids(["2-4"], s2i) == [1002, 1003, 1004]
+    assert P.validate_ids(["#4-#2", "3", "9–99"], s2i) == [1002, 1003, 1004, 1009, 1010]
+    assert P.validate_ids(["0-2", "x-y", "5..6"], s2i) == [1001, 1002, 1005, 1006]
+    assert P.validate_ids(["1-1"], s2i) == [1001]
+    # sparse candidate set (a selection keeps the window's numbering): gaps are skipped
+    sparse = {"3": 3, "7": 7, "8": 8}
+    assert P.validate_ids(["1-999999"], sparse) == [3, 7, 8]
+    big = {str(i): i for i in range(1, 8001)}
+    assert len(P.validate_ids(["1-8000"], big)) == P.MAX_SELECTED_IDS
+    assert len(P.validate_ids([str(i) for i in range(1, 8001)], big)) == P.MAX_SELECTED_IDS
+
+
+def test_selector_output_accepts_ranges():
+    from arbiter.pipeline import parse_selector_output
+
+    out = parse_selector_output('{"intent":"verdict","message_ids":["1-3","#7", 9, "#10-#12"]}')
+    assert out.message_ids == ["1-3", "7", "9", "10-#12"]
+
+
+async def test_selector_ranges_select_the_messages(db):
+    import json
+
+    from arbiter.pipeline import Pipeline, PipelineConfig, SummonRequest
+
+    from .conftest import Clock
+    from .fakes.llm import FakeLLM
+
+    await db.watch_channel(CHAN_A, GUILD)
+    msgs = [msg(f"line {i}", id=300 + i, t=NOW - 3000 + i, author=1 + i % 2) for i in range(150)]
+    await db.insert_messages(msgs)
+    sel = FakeLLM(
+        [json.dumps({"intent": "verdict", "confidence": 0.9, "message_ids": ["3-5", "140-999"]})]
+    )
+    arb = FakeLLM(['{"kind":"verdict","winner":"A"}\n⚖️ A wins — reasons.\n{"ids":["3"]}'])
+    p = Pipeline(db, PipelineConfig(), selector=sel, arbiter=arb, clock=Clock())
+    r = await p.run(SummonRequest(GUILD, CHAN_A, 1, "A", "who is right?"), _Rec())
+    assert r.selected_ids == [302, 303, 304, *range(439, 450)]
+    assert "range" in sel.calls[0]["messages"][0]["content"]
+
+
+# ---------------------------------------------------------------- trailer (#11)
+def test_split_trailer_new_style_and_robustness():
+    from arbiter.pipeline import parse_header, split_trailer, visible_partial
+
+    t, b = split_trailer('⚖️ Kim wins — better argument.\n{"ids":[1,2]}')
+    assert t == {"ids": [1, 2]} and b == "⚖️ Kim wins — better argument."
+    t, b = split_trailer('A\nB\n```json\n{"ids":[3],"aliases":{"new":[]}}\n```')
+    assert t == {"ids": [3], "aliases": {"new": []}} and b == "A\nB"
+    t, b = split_trailer('A\n{\n  "ids": [3]\n}\n')
+    assert t == {"ids": [3]} and b == "A"
+    t, b = split_trailer('{"ids":[]}')  # empty reply, trailer only
+    assert t == {"ids": []} and b == ""
+    t, b = split_trailer('⚖️ Kim wins\n{"ids":[1,2')  # cut off by max_tokens
+    assert t is None and b == "⚖️ Kim wins"
+    for plain in ("⚖️ Kim wins.", "line one\nline two", "set {a, b} is fine\nok"):
+        assert split_trailer(plain) == (None, plain)
+    t, b = split_trailer('A\n{"kind":"x"}')  # not trailer keys: left alone
+    assert t is None and b == 'A\n{"kind":"x"}'
+    # streaming: a half-written trailer never shows up
+    assert visible_partial('Kim wins because\n{"id') == "Kim wins because"
+    assert visible_partial("Kim wins because\n`") == "Kim wins because"
+    assert visible_partial("Kim wins be") == "Kim wins be"
+    h, body = parse_header('{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins\n{"ids":[1]}')
+    assert h == {"kind": "verdict", "winner": "Kim"} and split_trailer(body)[1] == "⚖️ Kim wins"
+
+
+async def _skip_path_run(db, reply, *, chunk=7, monotonic=None):
+    from arbiter.pipeline import Pipeline, PipelineConfig, SummonRequest
+
+    from .conftest import Clock
+    from .fakes.llm import FakeLLM
+
+    await db.watch_channel(CHAN_A, GUILD)
+    await db.insert_messages(
+        [
+            msg("pineapple on pizza is great", author=1, name="Kim", t=NOW - 500, id=101),
+            msg("pineapple is a crime, Al", author=2, name="Bob", t=NOW - 400, id=102),
+            msg("fruit is fine on savoury food", author=1, name="Kim", t=NOW - 300, id=103),
+        ]
+    )
+    await db.upsert_member(GUILD, 1, "kim", "Kim")
+    await db.upsert_member(GUILD, 2, "bob", "Bob")
+    arb = FakeLLM([reply], chunk=chunk)
+    kw = {"monotonic": monotonic} if monotonic else {}
+    p = Pipeline(db, PipelineConfig(), selector=FakeLLM(), arbiter=arb, clock=Clock(), **kw)
+    rec = _Rec()
+    r = await p.run(SummonRequest(GUILD, CHAN_A, 2, "Bob", "who's right?"), rec)
+    return r, rec, arb
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # new format: ids + aliases on the trailing line
+        '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fruit is fine.\n'
+        '{"ids":[1,3],"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}',
+        # old format: everything in the header (models vary; still accepted)
+        '{"kind":"verdict","winner":"Kim","ids":[1,3],'
+        '"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}\n'
+        "⚖️ Kim wins — fruit is fine.",
+    ],
+    ids=["trailer", "old-header"],
+)
+async def test_header_and_trailer_formats_give_the_same_result(db, reply):
+    r, _, _ = await _skip_path_run(db, reply)
+    assert r.kind == "verdict" and r.text == "⚖️ Kim wins — fruit is fine."
+    assert r.selected_ids == [101, 103]  # based_ids from the trailer / header ids
+    v = await db.last_verdict(CHAN_A)
+    assert v.winner == "Kim" and v.message_ids == [101, 103]
+    rows = await db.list_aliases(GUILD)
+    assert [(r["alias"], r["user_id"]) for r in rows] == [("Al", 1)]  # u2 = Kim, either way
+
+
+async def test_trailer_never_reaches_partials_or_the_answer(db):
+    reply = (
+        '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — '
+        + "because reasons " * 30
+        + '\n{"ids":[1,2,3],"aliases":{"confirm":[],"reject":[],"new":[],"abuse":[]}}'
+    )
+    ticks = iter(i * 0.2 for i in range(100_000))
+    r, rec, _ = await _skip_path_run(db, reply, chunk=3, monotonic=lambda: next(ticks))
+    assert rec.partials, "expected streamed partials"
+    assert all("{" not in s and '"ids"' not in s for s in rec.partials)
+    assert "{" not in r.text and r.text.startswith("⚖️ Kim wins")
+    assert rec.statuses == ["🔍 Reading 3 messages…"]  # no redundant "Deliberating…"
+
+
+async def test_partials_start_about_a_second_after_the_first_body_token(db):
+    # Each monotonic() call advances 0.1 s; a long header delays the body.
+    clock = {"t": 0.0}
+
+    def mono():
+        clock["t"] += 0.1
+        return clock["t"]
+
+    header = '{"kind":"verdict","winner":"Kim"' + " " * 200 + "}"
+    reply = header + "\n⚖️ Kim wins — " + "because reasons " * 30 + '\n{"ids":[1]}'
+    r, rec, arb = await _skip_path_run(db, reply, chunk=5, monotonic=mono)
+    assert r.kind == "verdict"
+    assert rec.partials
+    # first partial: shortly after the body began, never with header text
+    assert rec.partials[0].startswith("⚖️ Kim wins")
+    assert len(rec.partials[0]) < 60
+
+
+# ---------------------------------------------------------------- cache-stable window (#10)
+def test_window_since_snaps_up():
+    from arbiter.pipeline import WINDOW_STEP_SECONDS, window_since
+
+    now = NOW + 100  # 100 s past a 30-minute boundary
+    s = window_since(now, 24)
+    assert s % WINDOW_STEP_SECONDS == 0
+    assert now - 24 * 3600 <= s < now - 24 * 3600 + WINDOW_STEP_SECONDS
+    assert window_since(now + 1500, 24) == s  # same step: same start, same short ids
+    assert window_since(now + 1800, 24) == s + WINDOW_STEP_SECONDS
+
+
+def test_stable_trim_is_a_suffix_within_budget_and_stable():
+    from arbiter.pipeline import message_tokens, trim_to_budget, trim_to_budget_stable
+
+    base = 1_764_000_000 - 1_764_000_000 % 300  # a 5-minute boundary
+    msgs = [msg("x" * 200, id=10 + i, t=base - 3600 + i * 20) for i in range(300)]
+
+    def stable(n_new):
+        newest_first = list(reversed(msgs[: 200 + n_new]))
+        return trim_to_budget_stable(newest_first, 4000), trim_to_budget(newest_first, 4000)
+
+    first, exact = stable(0)
+    assert sum(message_tokens(m) for m in first) <= 4000
+    assert [m.id for m in exact[-len(first) :]] == [m.id for m in first]  # suffix of exact
+    assert first[0].created_at % 300 == 0 or first == exact
+    # a few new messages later the window still starts at the same message
+    for n in (1, 3, 5):
+        again, _ = stable(n)
+        assert again[0].id == first[0].id, n
+
+
+async def test_short_ids_stay_stable_between_summons(db):
+    """Two summons a few minutes apart: the selector prompt shares its whole message prefix."""
+    import json
+
+    from arbiter.pipeline import Pipeline, PipelineConfig, SummonRequest
+
+    from .conftest import Clock
+    from .fakes.llm import FakeLLM
+
+    await db.watch_channel(CHAN_A, GUILD)
+    clock = Clock()
+    await db.insert_messages(
+        [msg("y" * 300, id=1000 + i, t=NOW - 5000 + i * 20, author=1 + i % 3) for i in range(240)]
+    )
+    sel_reply = json.dumps({"intent": "question", "confidence": 0.9, "message_ids": ["1"]})
+    sel = FakeLLM(default=sel_reply)
+    arb = FakeLLM(default='{"kind":"answer","winner":null}\nok')
+    p = Pipeline(
+        db, PipelineConfig(max_context_tokens=12000), selector=sel, arbiter=arb, clock=clock
+    )
+    await p.run(SummonRequest(GUILD, CHAN_A, 1, "A", "what?"), _Rec())
+    await db.insert_messages(
+        [msg("z" * 300, id=2000 + i, t=NOW + 10 + i, author=2) for i in range(3)]
+    )
+    clock.advance(120)
+    await p.run(SummonRequest(GUILD, CHAN_A, 2, "B", "and now?"), _Rec())
+    a, b = (c["messages"][1]["content"] for c in sel.calls)
+    lines_a = json.loads(a.split("\n")[1])["candidates"]
+    lines_b = json.loads(b.split("\n")[1])["candidates"]
+    assert lines_b[: len(lines_a)] == lines_a  # same ids, same lines: only new ones appended
+    prefix = 0
+    while prefix < min(len(a), len(b)) and a[prefix] == b[prefix]:
+        prefix += 1
+    assert prefix > 0.9 * len(a) - 300, (prefix, len(a))
+    assert a.index('"candidates"') < a.index('"summon"')  # stable content first
+    arb_user = arb.calls[0]["messages"][1]["content"]
+    assert arb_user.index('"messages"') < arb_user.index('"request"')
