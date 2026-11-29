@@ -245,6 +245,8 @@ class ArbiterBot(discord.Client):
         )
         self._tasks: set[asyncio.Task[Any]] = set()
         self._count_cache: dict[int, tuple[float, int]] = {}
+        # Roots of a /watch whose thread import jobs are still being created.
+        self._enumerating: set[int] = set()
         commands.register(self)
 
     # ------------------------------------------------------------------ tasks
@@ -390,6 +392,7 @@ class ArbiterBot(discord.Client):
     async def startup_sync(self) -> None:
         """After (re)connecting: discover threads created while offline, then gap-fill every
         watched channel from its high-water mark and mark it in sync."""
+        await self.announce_pending_imports()
         watched = await self.db.list_watched()
         for w in watched:
             if w.parent_id is None:
@@ -646,16 +649,21 @@ class ArbiterBot(discord.Client):
         progress: MessageProgress | InteractionProgress,
         ticket: Ticket | None,
     ) -> None:
-        delivered = True
+        delivered = False
         msg_id = None
         try:
             msg_id = await progress.final(result.text)
+            delivered = True
         except discord.HTTPException as exc:
             log.warning("could not deliver answer: %s", exc.status)
-            delivered = False
-        if ticket is not None:
-            # Only completed requests use quota; failures also hand the cooldown back.
-            await self.limiter.finish(ticket, ok=delivered and result.kind not in ("error", "info"))
+        except Exception as exc:  # noqa: BLE001 - e.g. a network error (aiohttp/OSError)
+            log.warning("could not deliver answer: %s", type(exc).__name__)
+        finally:
+            if ticket is not None:
+                # Only completed requests use quota; failures also hand the cooldown back.
+                await self.limiter.finish(
+                    ticket, ok=delivered and result.kind not in ("error", "info")
+                )
         if msg_id is None:
             return
         if result.kind == "verdict" and result.verdict_id is not None:
@@ -736,7 +744,11 @@ class ArbiterBot(discord.Client):
         if previous is None:
             self.spawn(self._enqueue_imports(target, notice_channel_id), f"enqueue-{target.id}")
         else:
-            # Re-watch after an /unwatch period: catch up from the newest stored message.
+            # Re-watch after an /unwatch period: /unwatch deactivated the threads too, so
+            # they are watched again (else they would never record anything again), then
+            # everything catches up from its newest stored message.
+            if not is_thread(target):
+                await self.db.reactivate_threads(target.id)
             self.spawn(self.catch_up(target), f"rewatch-{target.id}")
         return True
 
@@ -762,6 +774,40 @@ class ArbiterBot(discord.Client):
         self.ingestor.synced.discard(channel_id)
 
     async def _enqueue_imports(self, target: Any, notice_channel_id: int | None) -> None:
+        """Create the import jobs of a /watch (channel + all its threads). The importer starts
+        on the first job right away (recent context within seconds), but the "Imported …"
+        notice waits until every thread has its job: otherwise a root that finishes while
+        threads are still being listed is announced early, without them, and announced again
+        once the threads are done."""
+        root = target.id
+        self._enumerating.add(root)
+        cancelled = False
+        try:
+            await self._create_import_jobs(target, notice_channel_id)
+        except asyncio.CancelledError:
+            cancelled = True  # shutdown: the startup check announces after the restart
+            raise
+        finally:
+            self._enumerating.discard(root)
+            if not cancelled:
+                # Also when creating the jobs failed: announce what was enqueued, or the
+                # notice suppressed meanwhile would never be posted.
+                await self._announce_import_safely(root)
+
+    async def _announce_import_safely(self, root_id: int) -> None:
+        try:
+            await self._announce_import(root_id)
+        except Exception:
+            log.exception("import notice for root %s failed", root_id)
+
+    async def announce_pending_imports(self) -> None:
+        """Startup: post notices of /watch imports that finished but were never announced
+        (e.g. the bot restarted while the threads were being listed)."""
+        for root in await self.db.pending_notice_roots():
+            if root not in self._enumerating:
+                await self._announce_import_safely(root)
+
+    async def _create_import_jobs(self, target: Any, notice_channel_id: int | None) -> None:
         stop_before = self._stop_before()
         root = target.id
         guild_id = target.guild.id
@@ -837,16 +883,21 @@ class ArbiterBot(discord.Client):
             raise PermissionError(str(channel_id)) from exc
 
     async def _import_finished(self, job: ImportJob) -> None:
-        done, total, oldest = await root_import_finished(self.db, job.root_id)
+        if job.root_id in self._enumerating:
+            return  # announced by _enqueue_imports once all thread jobs exist
+        await self._announce_import(job.root_id)
+
+    async def _announce_import(self, root_id: int) -> None:
+        done, total, oldest = await root_import_finished(self.db, root_id)
         if not done:
             return
-        jobs = await self.db.list_import_jobs(root_id=job.root_id)
+        jobs = await self.db.list_import_jobs(root_id=root_id)
         notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
         if not notice_ids:
             return  # already announced, or a background (startup/thread) import
-        await self.db.clear_import_notice(job.root_id)  # persist: announce once
+        await self.db.clear_import_notice(root_id)  # persist: announce once
         text = import_notice(total, oldest, self.settings.tz)
-        log.info("Import finished for root %s: %d messages", job.root_id, total)
+        log.info("Import finished for root %s: %d messages", root_id, total)
         ch = self.get_channel(min(notice_ids))
         if ch is not None and hasattr(ch, "send"):
             with contextlib.suppress(discord.HTTPException):

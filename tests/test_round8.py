@@ -135,7 +135,7 @@ async def test_context_queries_seek_the_index(db):
 
 # ---------------------------------------------------------------- schema v5 (#14)
 async def test_v5_drops_unused_index_but_keeps_guild_index(db):
-    assert len(MIGRATIONS) == 5
+    assert len(MIGRATIONS) >= 5  # v6+ add columns, the index changes stay
     async with db.conn.execute("PRAGMA index_list(messages)") as cur:
         names = {r[1] for r in await cur.fetchall()}
     assert "ix_messages_channel_id" not in names

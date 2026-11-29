@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -121,6 +122,14 @@ class Settings(BaseSettings):
             raise ValueError("GUILD_DAILY_CAP_MAX must be >= 1")
         return v
 
+    @field_validator("trusted_bot_ids")
+    @classmethod
+    def _valid_trusted_ids(cls, v: str) -> str:
+        for part in v.split(","):
+            if part.strip() and not re.fullmatch(r"\d+", part.strip()):
+                raise ValueError("TRUSTED_BOT_IDS must be comma-separated numeric user ids")
+        return v
+
     @field_validator("display_timezone")
     @classmethod
     def _valid_tz(cls, v: str) -> str:
@@ -189,13 +198,11 @@ class Settings(BaseSettings):
 
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
-        return frozenset(int(x) for x in self.trusted_bot_ids.replace(" ", "").split(",") if x)
+        return frozenset(int(x) for x in self.trusted_bot_ids.split(",") if x.strip())
 
 
 def validate_instance(v: Any) -> str:
     """ARBITER_INSTANCE: a plain folder name (empty = "arbiter")."""
-    import re
-
     v = "" if v is None else str(v).strip()
     if not v:
         return "arbiter"

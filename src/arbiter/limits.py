@@ -87,8 +87,13 @@ class Limiter:
             return claimed
         self._inflight[guild_id] += 1
         if self.cfg.enabled:
-            cap = await self.daily_cap(guild_id)
-            used = await self.db.usage_today(guild_id, claimed.at)
+            try:
+                cap = await self.daily_cap(guild_id)
+                used = await self.db.usage_today(guild_id, claimed.at)
+            except BaseException:
+                # e.g. database busy: hand back the cooldown and the in-flight slot.
+                await self.finish(claimed, ok=False)
+                raise
             if used + self._inflight[guild_id] > cap:
                 await self.finish(claimed, ok=False)
                 return (

@@ -5,11 +5,13 @@ Everything here is Discord-free and testable with fake LLMs.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import re
 import time
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -364,6 +366,16 @@ def validate_ids(ids: Iterable[Any], short_to_id: Mapping[str, int]) -> list[int
                 break
             add(str(n))
     return out
+
+
+def trailer_id_list(raw: Any) -> list[str]:
+    """The model's trailer ``ids`` as a list of id strings: a list (its str/int items), or a
+    single id / range ("3", 3, "3-7"); anything else (float, bool, object) is ignored."""
+    if isinstance(raw, list):
+        return [str(i) for i in raw if isinstance(i, str | int) and not isinstance(i, bool)]
+    if isinstance(raw, str | int) and not isinstance(raw, bool):
+        return [str(raw)]
+    return []
 
 
 _FENCE_OPEN = re.compile(r"^```(?:json)?[ \t]*\n?")
@@ -800,6 +812,8 @@ class Pipeline:
         self.clock = clock
         self.monotonic = monotonic
         self.clarify = ClarifyRegistry(clock)
+        self._appeal_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._verdict_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     # ----------------------------------------------------------------- shared helpers
     async def load_window(self, channel_id: int) -> list[StoredMessage]:
@@ -1343,26 +1357,41 @@ class Pipeline:
         # Verdict: decide which messages it was based on and snapshot them.
         based_ids = [m.id for m in selected]
         if skip and header and header.get("ids"):
-            hdr_ids = validate_ids([str(i) for i in header["ids"]], sel_rendered.short_to_id)
+            hdr_ids = validate_ids(trailer_id_list(header["ids"]), sel_rendered.short_to_id)
             if hdr_ids:
                 based_ids = hdr_ids
         based = [m for m in selected if m.id in set(based_ids)]
-        verdict_id = await self.db.insert_verdict(
-            VerdictRecord(
-                id=0,
-                guild_id=req.guild_id,
-                channel_id=req.channel_id,
-                kind="verdict",
-                message_ids=based_ids,
-                question=req.text[:500],
-                answer=body,
-                winner=str(header.get("winner"))[:100] if header and header.get("winner") else None,
-                parties=sorted({m.author_id for m in based}),
-                snapshot=[_snapshot(m, names) for m in based],
-                created_at=self.clock(),
-                cache_key=message_set_key(cache_ids),
+        async with self._verdict_locks[req.channel_id]:
+            # A concurrent summon on the same message set may have ruled while this one was
+            # generating: return its verdict instead of a re-roll (SPEC §4.4, no re-rolls).
+            if not no_cache:
+                ruled = await self.find_cached_verdict(req.channel_id, cache_ids)
+                if ruled is not None:
+                    return PipelineResult(
+                        mark_already_ruled(ruled.answer),
+                        "cached",
+                        verdict_id=ruled.id,
+                        selected_ids=ruled.message_ids,
+                        selector_skipped=skip,
+                    )
+            verdict_id = await self.db.insert_verdict(
+                VerdictRecord(
+                    id=0,
+                    guild_id=req.guild_id,
+                    channel_id=req.channel_id,
+                    kind="verdict",
+                    message_ids=based_ids,
+                    question=req.text[:500],
+                    answer=body,
+                    winner=str(header.get("winner"))[:100]
+                    if header and header.get("winner")
+                    else None,
+                    parties=sorted({m.author_id for m in based}),
+                    snapshot=[_snapshot(m, names) for m in based],
+                    created_at=self.clock(),
+                    cache_key=message_set_key(cache_ids),
+                )
             )
-        )
         return PipelineResult(
             body, "verdict", verdict_id=verdict_id, selected_ids=based_ids, selector_skipped=skip
         )
@@ -1377,18 +1406,53 @@ class Pipeline:
         argument: str,
         progress: Progress,
     ) -> PipelineResult:
+        # One appeal at a time per channel: the first ruling is final, so a concurrent appeal
+        # by the other party must see it instead of producing a second, contradicting one.
+        async with self._appeal_locks[channel_id]:
+            return await self._appeal(guild_id, channel_id, user_id, user_name, argument, progress)
+
+    async def _appeal(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user_id: int,
+        user_name: str,
+        argument: str,
+        progress: Progress,
+    ) -> PipelineResult:
         watched = await self.db.get_watched(channel_id)
         if watched is not None and not watched.verdicts_enabled:
             return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
-        last = await self.db.last_verdict(channel_id)
+        # The newest original verdict (an appeal ruling written later must not hide a verdict
+        # made while that appeal was being judged).
+        last = await self.db.last_verdict(channel_id, kind="verdict")
         if last is None:
             return PipelineResult("There's no verdict to appeal in this channel.", "info")
-        if last.kind == "appeal" or last.final:
+        if last.final or await self.db.has_appeal_ruling(last.id):
             return PipelineResult("That ruling came from an appeal and is final.", "info")
         if user_id not in last.parties:
             return PipelineResult("Only a party in the last verdict can appeal it.", "info")
         if not await self.db.record_appeal(last.id, user_id):
             return PipelineResult("You already appealed this verdict.", "info")
+        try:
+            return await self._judge_appeal(
+                guild_id, channel_id, user_id, user_name, argument, progress, last
+            )
+        except BaseException:
+            # Unexpected error or cancellation (shutdown): the party keeps their one appeal.
+            await self.db.release_appeal(last.id, user_id)
+            raise
+
+    async def _judge_appeal(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user_id: int,
+        user_name: str,
+        argument: str,
+        progress: Progress,
+        last: VerdictRecord,
+    ) -> PipelineResult:
         try:
             existing = {
                 m.id for m in await self.db.get_messages_by_ids(channel_id, last.message_ids)
