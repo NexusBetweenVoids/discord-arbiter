@@ -56,6 +56,27 @@ async def test_exempt_skips_cooldown_but_not_cap(db, clock):
     assert "Daily limit" in await lim.acquire(GUILD, CHAN_A, 1, exempt=True)
 
 
+async def test_exempt_does_not_reset_cooldown_timers(db, clock):
+    lim = Limiter(db, LimitConfig(user_cooldown=20, channel_cooldown=5, guild_daily_cap=10), clock)
+    assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
+    clock.advance(19)
+    t = await lim.acquire(GUILD, CHAN_A, 1, exempt=True)  # follow-up just before cooldown ends
+    assert not isinstance(t, str)
+    await lim.finish(t, ok=True)
+    clock.advance(2)  # 21 s after the normal summon, 2 s after the exempt one
+    assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
+    assert await db.usage_today(GUILD, clock()) == 3  # exempt still counts toward the cap
+
+
+async def test_failed_exempt_leaves_cooldown_alone(db, clock):
+    lim = Limiter(db, LimitConfig(user_cooldown=20, channel_cooldown=5), clock)
+    assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
+    clock.advance(1)
+    t = await lim.acquire(GUILD, CHAN_A, 1, exempt=True)
+    await lim.finish(t, ok=False)
+    assert "Slow down" in await lim.check_and_record(GUILD, CHAN_A, 1)
+
+
 async def test_cooldown_claimed_before_any_await(db, clock):
     import asyncio
 

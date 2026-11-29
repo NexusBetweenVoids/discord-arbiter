@@ -95,6 +95,24 @@ def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) ->
     return n_messages <= cfg.selector_skip_messages or n_tokens <= cfg.selector_skip_tokens
 
 
+_TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")
+_SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
+
+
+def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
+    """Cheap local intent check on the summon text (no AI): "tldr"/"tl;dr" -> tldr,
+    "summarize"/"summarise"/"summary"/"recap" -> summary. tldr wins if both appear."""
+    if _TLDR_WORDS.search(text):
+        return "tldr"
+    if _SUMMARY_WORDS.search(text):
+        return "summary"
+    return None
+
+
+# Arbiter header kinds that pick tighter/other output caps in auto mode.
+HEADER_LIMIT_KINDS = ("tldr", "summary")
+
+
 def message_tokens(m: StoredMessage) -> int:
     return prompts.estimate_tokens(m.content) + 6
 
@@ -485,8 +503,13 @@ class Pipeline:
         names: Mapping[int, str],
         on_header: HeaderHook | None = None,
         max_tokens: int = 400,
+        honour_header_kind: bool = False,
+        internal_ids: Iterable[str] = (),
     ) -> tuple[dict[str, Any] | None, str, str | None]:
-        """Stream the arbiter. Returns (header, filtered body, early_result_from_hook)."""
+        """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
+
+        With ``honour_header_kind`` (auto mode), a header kind of tldr/summary switches the
+        output caps to that kind's limits (SPEC §3.3)."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         throttle = EditThrottle(
             self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
@@ -495,6 +518,16 @@ class Pipeline:
         header: dict[str, Any] | None = None
         header_done = False
         limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
+        internal_ids = set(internal_ids)
+
+        def effective(h: dict[str, Any] | None) -> str:
+            hk = (h or {}).get("kind")
+            if hk == "clarify":
+                return "clarify"
+            if honour_header_kind and hk in HEADER_LIMIT_KINDS:
+                return str(hk)
+            return limits_kind
+
         gen = self.arbiter.stream(messages, max_tokens=max_tokens)
         try:
             async for chunk in gen:
@@ -505,13 +538,21 @@ class Pipeline:
                         continue
                     header_done = True
                     header = parse_header(buf)[0] if state == "complete" else None
+                    limits = LIMITS_BY_KIND.get(effective(header), limits)
                     if header is not None and on_header is not None:
                         early = await on_header(header)
                         if early is not None:
                             return header, "", early
                 if throttle.ready(self.monotonic()):
                     _, body = parse_header(buf)
-                    partial = filter_output(body, limits, allowed_urls=allowed_urls, names=names)
+                    partial = filter_output(
+                        body,
+                        limits,
+                        allowed_urls=allowed_urls,
+                        names=names,
+                        internal_ids=internal_ids,
+                        final=True,
+                    )
                     if partial:
                         await progress.partial(partial + " ▌")
         finally:
@@ -523,9 +564,7 @@ class Pipeline:
             early = await on_header(header)
             if early is not None:
                 return header, "", early
-        kind = limits_kind
-        if header is not None and header.get("kind") == "clarify":
-            kind = "clarify"
+        kind = effective(header)
         return (
             header,
             filter_output(
@@ -533,6 +572,8 @@ class Pipeline:
                 LIMITS_BY_KIND.get(kind, limits),
                 allowed_urls=allowed_urls,
                 names=names,
+                internal_ids=internal_ids,
+                final=True,
             ),
             None,
         )
@@ -547,6 +588,52 @@ class Pipeline:
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    # ----------------------------------------------------------------- aliases
+    async def alias_context(
+        self, req: SummonRequest, window: Sequence[StoredMessage]
+    ) -> tuple[dict[int, str], list[dict[str, str]]]:
+        """User keys (u1, u2 …) for the summoner + window authors, and the candidate aliases
+        the AI should confirm or reject (SPEC §3.7)."""
+        user_ids = list(dict.fromkeys([req.user_id, *(m.author_id for m in window)]))
+        user_keys = {uid: f"u{i}" for i, uid in enumerate(user_ids, start=1)}
+        cands = await self.aliases.candidates_for(req.guild_id, user_ids)
+        return user_keys, [
+            {"alias": prompts.escape_name(r["alias"]), "user": user_keys[r["user_id"]]}
+            for r in cands
+            if r["user_id"] in user_keys
+        ]
+
+    async def apply_alias_feedback(
+        self,
+        req: SummonRequest,
+        raw: Any,
+        user_keys: Mapping[int, str],
+        short_to_id: Mapping[str, int],
+        window: Sequence[StoredMessage],
+        names: Mapping[int, str],
+    ) -> None:
+        """Lenient: malformed feedback is dropped, and failures never break a summon."""
+        try:
+            fb = raw if isinstance(raw, AliasFeedback) else parse_alias_feedback(raw)
+            if not (fb.confirm or fb.reject or fb.new or fb.abuse):
+                return
+            members = await self.db.get_members(req.guild_id, user_keys.keys())
+            known: dict[int, list[str]] = {uid: [u, d] for uid, (u, d) in members.items()}
+            for uid, n in names.items():
+                known.setdefault(uid, []).append(n)
+            stats = await self.aliases.apply_ai(
+                req.guild_id,
+                fb,
+                allowed_users={v: k for k, v in user_keys.items()},
+                allowed_messages=short_to_id,
+                message_authors={m.id: m.author_id for m in window},
+                known_names=known,
+            )
+            if any(stats.values()):
+                log.info("alias feedback applied: %s", stats)
+        except Exception:  # alias bookkeeping must never break a summon
+            log.exception("failed to apply alias feedback")
+
     # ----------------------------------------------------------------- selector
     async def run_selector(
         self,
@@ -556,10 +643,8 @@ class Pipeline:
         names: Mapping[int, str],
         replied: StoredMessage | None,
     ) -> tuple[SelectorOutput, list[int]]:
-        user_ids = list(dict.fromkeys([req.user_id, *(m.author_id for m in window)]))
-        user_keys = {uid: f"u{i}" for i, uid in enumerate(user_ids, start=1)}
-        confirmed = await self.aliases.injectable(req.guild_id, user_ids)
-        cands = await self.aliases.candidates_for(req.guild_id, user_ids)
+        user_keys, cand_aliases = await self.alias_context(req, window)
+        confirmed = await self.aliases.injectable(req.guild_id, user_keys.keys())
         all_names = dict(names)
         all_names.setdefault(req.user_id, req.user_name)
         payload = {
@@ -571,11 +656,7 @@ class Pipeline:
             },
             "replied_to": _replied_line(replied, rendered),
             "people": prompts.people_block(user_keys, all_names, confirmed),
-            "candidate_aliases": [
-                {"alias": prompts.escape_name(r["alias"]), "user": user_keys[r["user_id"]]}
-                for r in cands
-                if r["user_id"] in user_keys
-            ],
+            "candidate_aliases": cand_aliases,
             "nearby": [ln for ln in rendered.lines if ln.startswith("#")][-5:],
             "candidates": rendered.lines,
         }
@@ -586,18 +667,9 @@ class Pipeline:
         raw = await self.selector.complete(messages, json_mode=True, max_tokens=1500)
         out = parse_selector_output(raw)
         ids = validate_ids(out.message_ids, rendered.short_to_id)
-        try:
-            stats = await self.aliases.apply_ai(
-                req.guild_id,
-                out.aliases,
-                allowed_users={v: k for k, v in user_keys.items()},
-                allowed_messages=rendered.short_to_id,
-                message_authors={m.id: m.author_id for m in window},
-            )
-            if any(stats.values()):
-                log.info("alias feedback applied: %s", stats)
-        except Exception:  # alias bookkeeping must never break a summon
-            log.exception("failed to apply alias feedback")
+        await self.apply_alias_feedback(
+            req, out.aliases, user_keys, rendered.short_to_id, window, all_names
+        )
         return out, ids
 
     # ----------------------------------------------------------------- main entry
@@ -634,6 +706,11 @@ class Pipeline:
         skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
 
         mode = "auto" if req.mode == "ask" else req.mode
+        # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
+        # in the skip path this is the only intent signal before the arbiter call.
+        kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
+        if skip and kw_mode is not None:
+            mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
         if not skip:
@@ -645,6 +722,8 @@ class Pipeline:
                 )
                 sel, ids = None, []
                 selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+                if kw_mode is not None:
+                    mode = kw_mode
             if sel is not None:
                 topic = topic or sel.topic or None
                 if ids:
@@ -653,9 +732,11 @@ class Pipeline:
                 else:
                     selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
                 if req.mode == "ask":
-                    if (
-                        sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
-                    ) and not req.clarified:
+                    unsure = sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
+                    if unsure and kw_mode is not None:
+                        # The words said tldr/summary even if the selector wasn't sure.
+                        sel.intent, unsure = kw_mode, False
+                    if unsure and not req.clarified:
                         return PipelineResult(CLARIFY_DEFAULT, "clarify", selector_skipped=False)
                     if sel.intent == "recall":
                         return await self.recall(req, progress, query=req.text)
@@ -719,7 +800,22 @@ class Pipeline:
             payload["messages"] = []
             payload["note"] = f"No stored messages in the last {int(self.cfg.window_hours)} h."
 
+        # Selector skipped: the arbiter carries the selector's alias duties in its header
+        # (SPEC §3.7, no extra AI call).
+        alias_keys: dict[int, str] = {}
+        if skip:
+            alias_keys, cand_aliases = await self.alias_context(req, window)
+            payload["alias_review"] = {
+                "members": [
+                    f"{k}: {prompts.escape_name(names.get(uid, 'unknown'))}"
+                    for uid, k in alias_keys.items()
+                ],
+                "candidate_aliases": cand_aliases,
+            }
+
         system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled)
+        if skip:
+            system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -751,8 +847,14 @@ class Pipeline:
             allowed_urls=allowed_urls,
             names=names,
             on_header=on_header,
-            max_tokens=500 if mode == "summary" else 350,
+            max_tokens=(500 if mode == "summary" else 350) + (200 if skip else 0),
+            honour_header_kind=mode == "auto",
+            internal_ids=rendered.short_to_id.keys(),
         )
+        if skip and header is not None and "aliases" in header:
+            await self.apply_alias_feedback(
+                req, header.get("aliases"), alias_keys, rendered.short_to_id, window, names
+            )
         if early is not None:
             v = cache_hit["v"]
             return PipelineResult(
@@ -760,6 +862,8 @@ class Pipeline:
             )
 
         kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
+        if kind in HEADER_LIMIT_KINDS:
+            kind = "answer"
         if kind == "clarify":
             if req.clarified:
                 kind = "answer"
@@ -859,6 +963,7 @@ class Pipeline:
             LIMITS_BY_KIND["verdict"],
             allowed_urls=extract_urls(s["text"] for s in snap),
             names=names,
+            final=True,
         )
         rid = await self.db.insert_verdict(
             VerdictRecord(
@@ -996,6 +1101,7 @@ class Pipeline:
             limits_kind="recall",
             allowed_urls=extract_urls(m.content for m in found),
             names=names,
+            internal_ids=rendered.short_to_id.keys(),
         )
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
@@ -1047,6 +1153,7 @@ __all__ = [
     "SummonRequest",
     "build_fts_query",
     "import_notice",
+    "keyword_intent",
     "parse_header",
     "parse_selector_output",
     "should_skip_selector",

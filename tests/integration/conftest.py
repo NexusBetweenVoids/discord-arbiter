@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from tests.integration.cleanup import run_cleanup
 from tests.integration.driver import BotDB, Driver
 
 REQUIRED = (
@@ -33,6 +34,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if "integration" in item.keywords:
             item.add_marker(skip)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def discord_cleanup():
+    """Clean the test channels after the session, also when scenarios fail (cleanup.py).
+    Autouse fixtures don't run for skipped tests, so unconfigured runs never get here.
+    Set ARBITER_TEST_NO_CLEANUP=1 to keep the messages for inspection."""
+    yield
+    if _configured() and not os.environ.get("ARBITER_TEST_NO_CLEANUP"):
+        run_cleanup(os.environ["ARBITER_TEST_TOKEN"], bot_id=int(os.environ["ARBITER_TEST_BOT_ID"]))
 
 
 @pytest.fixture(scope="session")

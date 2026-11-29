@@ -5,7 +5,9 @@ from __future__ import annotations
 import pytest
 
 from arbiter.output import (
+    ANSWER,
     NO_MENTIONS,
+    STATUS,
     SUMMARY,
     TLDR,
     VERDICT,
@@ -71,3 +73,43 @@ def test_line_and_char_caps():
 
 def test_zero_width_tricks_removed():
     assert filter_output("@​everyone", VERDICT) == "everyone"
+
+
+# ---------------------------------------------------------------- internal ids / status emoji
+IDS = {"1", "2", "3", "4", "12"}
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("⚖️ Kim wins — she cited a source (#2).", "⚖️ Kim wins — she cited a source."),
+        ("⚖️ Kim wins: Bob in #2 and #4 conceded.", "⚖️ Kim wins: Bob conceded."),
+        ("Kim (#2–#4) wins", "Kim wins"),
+        ("See msgs #3, #12 for the source.", "for the source."),
+        ("Kim said it at #3, Bob agreed.", "Kim said it, Bob agreed."),
+        ("Unknown #99 stays, so does #ff0 and C#.", "Unknown #99 stays, so does #ff0 and C#."),
+    ],
+)
+def test_internal_ids_stripped(raw, expected):
+    assert filter_output(raw, ANSWER, internal_ids=IDS) == expected
+
+
+def test_internal_ids_untouched_without_ids():
+    assert filter_output("Kim wins (#2).", ANSWER) == "Kim wins (#2)."
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("🔍 Kim wins — better source.", "Kim wins — better source."),
+        ("🔎 It's 42.", "It's 42."),
+        ("⚖️ Kim wins.", "⚖️ Kim wins."),
+        ("📝 Pizza debate.", "📝 Pizza debate."),
+    ],
+)
+def test_final_answer_never_starts_with_status_emoji(raw, expected):
+    assert filter_output(raw, ANSWER, final=True) == expected
+
+
+def test_status_lines_keep_their_emoji():
+    assert filter_output("🔍 Reading 12 messages…", STATUS) == "🔍 Reading 12 messages…"

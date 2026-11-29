@@ -70,8 +70,11 @@ class Limiter:
             if prev_chan is not None and now - prev_chan < self.cfg.channel_cooldown:
                 wait = math.ceil(self.cfg.channel_cooldown - (now - prev_chan))
                 return f"⏳ Still on cooldown in this channel, try again in {wait}s."
-        self._user_last[ukey] = now
-        self._channel_last[channel_id] = now
+        if not exempt:
+            # Exempt summons (clarify replies, verdict follow-ups, appeals) continue an earlier
+            # summon: they neither check nor reset the cooldown timers.
+            self._user_last[ukey] = now
+            self._channel_last[channel_id] = now
         return Ticket(guild_id, channel_id, user_id, now, prev_user, prev_chan, exempt)
 
     async def acquire(
@@ -101,6 +104,8 @@ class Limiter:
         if ok:
             await self.db.increment_usage(ticket.guild_id, ticket.at)
             return
+        if ticket.exempt:
+            return  # exempt tickets never claimed the cooldown slots
         # Give the cooldown back unless a newer request has claimed it since.
         ukey = (ticket.guild_id, ticket.user_id)
         if self._user_last.get(ukey) == ticket.at:

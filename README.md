@@ -187,8 +187,8 @@ unless these are set, so normal CI is unaffected:
 | `ARBITER_TEST_REPORT` | optional: JSON-lines file that receives every bot reply |
 
 Setup: the tester bot needs the **Message Content** intent (else replies read as empty) and must be
-in the guild with View/Send/Read History/Create Public Threads in
-both channels, and its id must be in Arbiter's `TRUSTED_BOT_IDS` (otherwise Arbiter ignores
+in the guild with View/Send/Read History/Create Public Threads (plus Manage Messages and
+Manage Threads for cleanup) in both channels, and its id must be in Arbiter's `TRUSTED_BOT_IDS` (otherwise Arbiter ignores
 bots). Bots can't invoke slash commands, so only @mention/reply flows are covered; check
 `/appeal`, `/tldr-private`, `/summarize-private`, `/recall` etc. by hand.
 
@@ -210,6 +210,18 @@ A run takes ~10 minutes and makes ~14 summons (real model calls): the driver res
 user cooldown instead of disabling limits. Each run uses a unique marker in its messages and
 creates a few public threads under channel A for clean contexts. Every message in channel A
 stays in the 24 h window, so run at most a few times a day or results drift.
+
+**Cleanup.** At the end of every integration session (also when scenarios fail)
+`tests/integration/cleanup.py` deletes the `arbiter-it…` threads the tester bot created (active
+and archived) and the tester bot's and Arbiter's messages in the two test channels; Arbiter's
+watch notice is always kept. Run it by hand with
+`python -m tests.integration.cleanup [--dry-run] [--all]` (`--all` deletes every message in the two
+channels except the watch notice); set `ARBITER_TEST_NO_CLEANUP=1` to keep a run's messages for
+inspection. The channel allowlist is hard-coded in `cleanup.py` and any other channel is refused.
+The tester bot needs **Manage Messages** and **Manage Threads** in those two channels only; if
+either is missing, cleanup prints which one and skips without failing the run. Messages under 14
+days old are bulk-deleted, older ones one by one; only counts are logged. Arbiter mirrors
+deletes, so the cleaned-up messages also leave its database (intended).
 
 ## License
 

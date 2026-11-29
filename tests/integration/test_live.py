@@ -30,6 +30,9 @@ def assert_clean(r: Reply) -> None:
     assert not r.raw.get("mention_everyone"), "mention_everyone set"
     assert not r.raw.get("mention_roles"), r.raw.get("mention_roles")
     assert not is_status(r.content), r.content
+    # Internal message ids are never cited; final answers never open with a status emoji.
+    assert not re.search(r"(?<![\w&])#\d{1,4}\b", r.content), r.content
+    assert not r.content.lstrip().startswith(("🔍", "🔎")), r.content
 
 
 def assert_short(r: Reply, lines: int = MAX_VERDICT_LINES, chars: int = MAX_VERDICT_CHARS) -> None:
@@ -121,9 +124,8 @@ def test_06_tldr_via_mention(drv: Driver, chan_a: int, record) -> None:
     r = drv.wait_reply(chan_a, int(q["id"]))
     record("6-tldr", reply=r.content, lines=len(r.lines), chars=len(r.content))
     assert_clean(r)
-    assert len(r.lines) == 1 and len(r.content) <= 200, (
-        f"tldr limits (1 line/200 chars) not applied: {len(r.lines)} lines, {len(r.content)} chars"
-    )
+    assert len(r.lines) == 1, f"tldr must be 1 line, got {len(r.lines)}: {r.content!r}"
+    assert len(r.content) <= 200, f"tldr must be ≤200 chars, got {len(r.content)}"
 
 
 def test_06_summarize_via_mention(drv: Driver, chan_a: int, record) -> None:
@@ -131,7 +133,8 @@ def test_06_summarize_via_mention(drv: Driver, chan_a: int, record) -> None:
     r = drv.wait_reply(chan_a, int(q["id"]))
     record("6-summary", reply=r.content, lines=len(r.lines), chars=len(r.content))
     assert_clean(r)
-    assert 1 <= len(r.lines) <= 5 and len(r.content) <= 600, r.content
+    assert 1 <= len(r.lines) <= 5, f"summary must be ≤5 lines, got {len(r.lines)}"
+    assert len(r.content) <= 600, f"summary must be ≤600 chars, got {len(r.content)}"
 
 
 # --------------------------------------------------------------------------- 4
@@ -284,9 +287,15 @@ def test_11_alias_learning(drv: Driver, fresh_context, db, run_id, record) -> No
     obs = db.query("SELECT COUNT(*) AS n FROM alias_observations WHERE alias_norm='al'")[0]["n"]
     record("11-alias", reply=r.content, aliases=aliases, observations=obs)
     assert_clean(r)
-    # Best-effort: reported, not asserted (single author account; see README).
+    # Whatever was learned must be an AI- or heuristic-sourced candidate/confirmed alias of a
+    # real account (never "abuse" for a plain nickname).
+    for row in aliases:
+        assert row["status"] in ("candidate", "confirmed"), row
+    # Still best-effort: every message comes from the single tester account, so the local
+    # heuristics (which need a second person) cannot fire, and a learned alias depends on the
+    # model reporting "Al" as the tester's self-nickname in the arbiter header.
     if not aliases:
-        pytest.xfail("no alias candidate learned for 'Al' (see report)")
+        pytest.xfail("model reported no alias for 'Al' (single-author script; see report)")
 
 
 def test_99_summary(drv: Driver, record) -> None:

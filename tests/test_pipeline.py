@@ -4,6 +4,7 @@ verdicts-off mode, follow-ups on verdicts, streaming throttle. LLM mocked."""
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -17,6 +18,7 @@ from arbiter.pipeline import (
     SelectorError,
     SummonRequest,
     header_state,
+    keyword_intent,
     parse_header,
     parse_selector_output,
     should_skip_selector,
@@ -607,3 +609,197 @@ async def test_alias_slip_keeps_selector_result(db, clock):
         r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("x"), Rec())
         assert r.selected_ids == [101, 102] and r.selector_skipped is False
         clock.advance(3600)
+
+
+# ---------------------------------------------------------------- tldr/summary caps (intent)
+LONG = "📝 " + "Kim and Bob argue about pineapple on pizza, " * 8
+
+
+def _long_lines(n=8):
+    return "\n".join(f"line {i}: " + "x" * 120 for i in range(n))
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("tldr", "tldr"),
+        ("TL;DR please", "tldr"),
+        ("give me a tl;dr of the pizza thing", "tldr"),
+        ("summarize", "summary"),
+        ("summarise this", "summary"),
+        ("quick summary?", "summary"),
+        ("recap pls", "summary"),
+        ("who's right?", None),
+        ("tldrx", None),
+    ],
+)
+def test_keyword_intent(text, expected):
+    assert keyword_intent(text) == expected
+
+
+async def test_skip_path_tldr_mention_gets_tldr_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(LONG + "\nsecond line")])
+    r = await make(db, clock, arbiter=arb).run(req("tldr"), Rec())
+    assert r.selector_skipped is True and r.kind == "answer"
+    assert "\n" not in r.text and len(r.text) <= 200
+    assert "ONE-line" in arb.calls[0]["messages"][0]["content"]
+
+
+async def test_skip_path_summarize_mention_gets_summary_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, arbiter=arb).run(req("summarize"), Rec())
+    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+    assert "at most 5 short" in arb.calls[0]["messages"][0]["content"]
+
+
+async def test_auto_mode_honours_header_kind_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(LONG + "\nmore", kind="tldr")])
+    r = await make(db, clock, arbiter=arb).run(req("what's going on here, in short?"), Rec())
+    assert r.kind == "answer" and "\n" not in r.text and len(r.text) <= 200
+    assert await db.last_verdict(CHAN_A) is None
+
+
+async def test_header_kind_cannot_loosen_verdict_caps(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="verdict")])
+    arb = FakeLLM([answer_reply(_long_lines(), kind="summary")])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    assert r.text.count("\n") <= 2 and len(r.text) <= 450
+
+
+@pytest.mark.parametrize("intent", ["tldr", "summary"])
+async def test_selector_path_intent_caps(db, clock, intent):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent=intent)])
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("so?"), Rec())
+    lines, chars = (1, 200) if intent == "tldr" else (5, 600)
+    assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
+
+
+async def test_selector_unsure_but_keyword_says_tldr(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="unclear", confidence=0.1)])
+    arb = FakeLLM([answer_reply(LONG)])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("tldr"), Rec())
+    assert r.kind == "answer" and len(r.text) <= 200
+
+
+async def test_selector_failure_falls_back_to_keyword_mode(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM(["not json"])
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("summarize"), Rec())
+    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+
+
+@pytest.mark.parametrize("mode,lines,chars", [("tldr", 1, 200), ("summary", 5, 600)])
+@pytest.mark.parametrize("header_kind", ["answer", "verdict", "summary", "tldr"])
+async def test_slash_commands_enforce_caps(db, clock, mode, lines, chars, header_kind):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(_long_lines(), kind=header_kind)])
+    r = await make(db, clock, arbiter=arb).run(req("", mode=mode), Rec())
+    assert r.kind == "answer"
+    assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
+    assert await db.last_verdict(CHAN_A) is None
+
+
+async def test_reply_never_cites_internal_ids_or_starts_with_status_emoji(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(text="🔍 ⚖️ Kim wins — her link (#3) beat Bob's #2.")])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "verdict"
+    assert not re.search(r"#\d", r.text) and not r.text.startswith("🔍")
+    assert r.text.startswith("⚖️ Kim wins")
+    assert "cite the time" in arb.calls[0]["messages"][0]["content"]
+
+
+# ---------------------------------------------------------------- alias duties in skip path
+def header_reply(header, text):
+    return json.dumps(header) + "\n" + text
+
+
+async def test_skip_path_sends_alias_review_and_applies_header_feedback(db, clock):
+    from arbiter.aliases import AliasStore, Candidate
+
+    await seed_dispute(db)
+    await db.upsert_member(GUILD, 1, "kim", "Kim")
+    await db.upsert_member(GUILD, 2, "bob", "Bob")
+    store = AliasStore(db)
+    await store.observe(GUILD, Candidate("Kimmy", 1, 102, 2))
+    header = {
+        "kind": "verdict",
+        "winner": "Kim",
+        "ids": [1, 2],
+        "aliases": {
+            "confirm": [{"alias": "Kimmy", "user": "u2"}],  # u2 = Kim (u1 is the summoner)
+            "new": [{"alias": "Bobster", "user": "u1", "message_id": 1}],
+            "abuse": [{"alias": "Stinky", "user": "u1", "reason": "mocking"}],
+        },
+    }
+    arb = FakeLLM([header_reply(header, "⚖️ Kim wins — better argument.")])
+    r = await make(db, clock, arbiter=arb).run(req(), Rec())
+    assert r.kind == "verdict" and r.selector_skipped is True
+    system, user = (m["content"] for m in arb.calls[0]["messages"])
+    assert "ALIAS DUTIES" in system
+    assert '"alias_review"' in user and "Kimmy" in user and "u2: Kim" in user
+    assert (await db.get_alias(GUILD, "kimmy", 1))["status"] == "confirmed"
+    assert (await db.get_alias(GUILD, "bobster", 2))["status"] == "candidate"
+    assert (await db.get_alias(GUILD, "stinky", 2))["status"] == "abuse"
+    assert "aliases" not in r.text and "Kimmy" not in r.text
+
+
+async def test_skip_path_malformed_alias_header_is_ignored(db, clock):
+    await seed_dispute(db)
+    for bad in ("nonsense", [1, 2], {"new": "x", "confirm": [{"alias": 5}]}, None):
+        header = {"kind": "answer", "winner": None, "ids": [], "aliases": bad}
+        arb = FakeLLM([header_reply(header, "It's 42.")])
+        r = await make(db, clock, arbiter=arb).run(req("what is it?"), Rec())
+        assert r.kind == "answer" and r.text == "It's 42."
+    assert await db.list_aliases(GUILD, ["candidate", "confirmed", "abuse"]) == []
+
+
+async def test_single_author_window_yields_ai_confirmable_candidate(db, clock):
+    """Integration limitation: every message comes from one account (incl. the summon).
+    The header path still records an AI-observed nickname as a candidate."""
+    from arbiter.aliases import AliasStore
+
+    await db.watch_channel(CHAN_A, GUILD)
+    await db.upsert_member(GUILD, 2, "testbot", "Testbot")
+    await db.insert_messages(
+        [
+            msg("Alice: Python is the best first language", author=2, name="Testbot", id=301),
+            msg("Al, you're wrong, JS runs everywhere", author=2, name="Testbot", id=302),
+            msg("Al: I'm right, beginners need readable code", author=2, name="Testbot", id=303),
+        ]
+    )
+    header = {
+        "kind": "verdict",
+        "winner": "Testbot",
+        "ids": [1, 2, 3],
+        "aliases": {"new": [{"alias": "Al", "user": "u1", "message_id": "3"}]},
+    }
+    arb = FakeLLM(
+        [
+            header_reply(header, "⚖️ Testbot wins — readable code matters."),
+            header_reply(
+                {
+                    "kind": "answer",
+                    "ids": [],
+                    "aliases": {"confirm": [{"alias": "Al", "user": "u1"}]},
+                },
+                "Still Python.",
+            ),
+        ]
+    )
+    p = make(db, clock, arbiter=arb)
+    await p.run(req("who's right, Al or Bob?"), Rec())
+    row = await db.get_alias(GUILD, "al", 2)
+    assert row["status"] == "candidate" and row["source"] == "ai"
+    clock.advance(3600)
+    await p.run(req("and now?"), Rec())
+    assert await AliasStore(db).injectable(GUILD, [2]) == {2: ["Al"]}
+    assert "Al" in arb.calls[1]["messages"][1]["content"]

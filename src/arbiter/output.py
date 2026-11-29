@@ -25,6 +25,19 @@ _ZERO_WIDTH = re.compile(r"[​-‏⁠﻿]")
 
 TRAILING_PUNCT = ".,;:!?'\")]}"
 
+# Internal short message ids ("#12", "msgs #2 and #4", "(#3–#5)") must never reach the channel.
+_ID = r"#\d{1,6}\b"
+_ID_REF = re.compile(
+    r"(?i)(?:\b(?:in|at|see|per|from|by)\s+)?(?:\b(?:msgs?|messages?)\s+)?"
+    rf"{_ID}(?:\s*(?:,|&|and|to|–|—|-)\s*{_ID})*"
+)
+_ID_NUM = re.compile(r"#(\d{1,6})")
+_EMPTY_PARENS = re.compile(r"\s*[\(\[]\s*(?:[,;:&–—-]|and|see|in|at)?\s*[\)\]]")
+_SPACE_BEFORE_PUNCT = re.compile(r"[ \t]+([,.;:!?)\]])")
+_MULTISPACE = re.compile(r"[ \t]{2,}")
+# Status/clarify emojis are reserved for progress lines; a final answer never starts with them.
+_LEADING_STATUS = re.compile(r"^\s*(?:🔍|🔎)\ufe0f?\s*")
+
 
 @dataclass(frozen=True, slots=True)
 class Limits:
@@ -67,8 +80,13 @@ def filter_output(
     *,
     allowed_urls: Iterable[str] = (),
     names: Mapping[int, str] | None = None,
+    internal_ids: Iterable[str] = (),
+    final: bool = False,
 ) -> str:
-    """Strip mentions and foreign URLs, then enforce line/char caps."""
+    """Strip mentions, foreign URLs and internal message ids, then enforce line/char caps.
+
+    ``internal_ids`` are the short ids of the candidate window; ``#<id>`` references to them
+    are removed. ``final`` marks a final answer, which never starts with a status emoji."""
     allowed = {_norm_url(u) for u in allowed_urls}
     names = names or {}
     t = _ZERO_WIDTH.sub("", text).replace("\r", "")
@@ -97,6 +115,11 @@ def filter_output(
     t = _MASS.sub(lambda m: m.group(1), t)
     t = _AT_NAME.sub("", t)
     t = _HEADING.sub("", t)
+    ids = {str(i).lstrip("#") for i in internal_ids}
+    if ids:
+        t = strip_internal_ids(t, ids)
+    if final:
+        t = _LEADING_STATUS.sub("", t, count=1)
 
     lines = [ln.rstrip() for ln in t.split("\n")]
     lines = [ln for ln in lines if ln.strip()]
@@ -105,6 +128,22 @@ def filter_output(
     if len(out) > limits.max_chars:
         out = out[: limits.max_chars - 1].rstrip() + "…"
     return out
+
+
+def strip_internal_ids(text: str, ids: set[str]) -> str:
+    """Remove ``#<digits>`` references (and "msg #2 and #4" style lists) to known short ids."""
+
+    def _ref(m: re.Match[str]) -> str:
+        nums = _ID_NUM.findall(m.group(0))
+        return "" if nums and all(n in ids for n in nums) else m.group(0)
+
+    t = _ID_REF.sub(_ref, text)
+    if t == text:
+        return text
+    t = _EMPTY_PARENS.sub("", t)
+    t = _SPACE_BEFORE_PUNCT.sub(r"\1", t)
+    t = _MULTISPACE.sub(" ", t)
+    return "\n".join(ln.strip() for ln in t.split("\n"))
 
 
 def one_line(text: str, max_chars: int = 200) -> str:

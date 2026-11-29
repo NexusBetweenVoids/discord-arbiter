@@ -83,6 +83,31 @@ class Candidate:
     observer_id: int
 
 
+_MENTION = re.compile(r"<@!?(\d{5,25})>")
+
+
+def mentioned_user_ids(text: str) -> list[int]:
+    """User ids explicitly @mentioned in raw message text, in order, de-duplicated."""
+    return list(dict.fromkeys(int(m) for m in _MENTION.findall(text)))
+
+
+def has_vocative(text: str) -> bool:
+    """Cheap pre-check: does the message address someone by a capitalised token?"""
+    t = _MENTION.sub("", text).strip()
+    return bool(_VOCATIVE_START.search(t) or _VOCATIVE_END.search(t))
+
+
+def _is_short_form(token_norm: str, names: Iterable[str]) -> bool:
+    """ "al" for "alice", "kimmy" for "kim": shares a 2+ char prefix with one of the names."""
+    if len(token_norm) < 2 or " " in token_norm:
+        return False
+    for n in names:
+        first = n.split()[0] if n.split() else ""
+        if first and first != token_norm and first[:2] == token_norm[:2]:
+            return True
+    return False
+
+
 def extract_candidates(
     *,
     text: str,
@@ -91,13 +116,35 @@ def extract_candidates(
     reply_to_author_id: int | None,
     known_names: Mapping[int, Iterable[str]],
     ignored: Iterable[str] = (),
+    mentioned_ids: Iterable[int] = (),
+    active_others: Iterable[int] = (),
 ) -> list[Candidate]:
-    """Passive heuristic (no AI): a reply to X that addresses X by a token that isn't one of
-    X's known names is a candidate alias for X. Examples: "Al, you're wrong", "nah, Al."."""
-    if reply_to_author_id is None or reply_to_author_id == author_id:
+    """Passive heuristics (no AI); every result is only a *candidate* the AI must confirm.
+
+    1. A reply to X that addresses X by a token that isn't one of X's known names is a
+       candidate alias for X ("Al, you're wrong", "nah, Al.").
+    2. Without a reply, a vocative ("Al, …") in a message that @mentions exactly one other
+       member, or in a conversation where exactly one other member is active, is a candidate
+       for that member, but only when the token looks like a short form of one of their names
+       ("Al" for Alice). This is deliberately conservative."""
+    target: int | None = None
+    strict = False
+    if reply_to_author_id is not None:
+        if reply_to_author_id == author_id:
+            return []
+        target = reply_to_author_id
+    else:
+        mentioned = [u for u in dict.fromkeys(mentioned_ids) if u != author_id]
+        others = [u for u in dict.fromkeys(active_others) if u != author_id]
+        if len(mentioned) == 1:
+            target, strict = mentioned[0], True
+        elif not mentioned and len(others) == 1:
+            target, strict = others[0], True
+    if target is None:
         return []
+    text = _MENTION.sub("", text).strip()
     ignored_set = set(ignored)
-    target_names = {normalize(n) for n in known_names.get(reply_to_author_id, ())}
+    target_names = {normalize(n) for n in known_names.get(target, ())}
     # Tokens that are anyone's real name are not new aliases.
     all_names = {normalize(n) for names in known_names.values() for n in names}
     out: list[Candidate] = []
@@ -112,9 +159,11 @@ def extract_candidates(
             continue
         if norm in STOPWORDS or norm in target_names or norm in all_names:
             continue
+        if strict and not _is_short_form(norm, target_names):
+            continue
         if validate_alias(token, ignored_set) is not None:
             continue
-        out.append(Candidate(token, reply_to_author_id, message_id, author_id))
+        out.append(Candidate(token, target, message_id, author_id))
     # De-duplicate
     seen: set[str] = set()
     uniq = []
@@ -174,11 +223,19 @@ class AliasStore:
         allowed_users: Mapping[str, int],
         allowed_messages: Mapping[str, int],
         message_authors: Mapping[int, int],
+        known_names: Mapping[int, Iterable[str]] | None = None,
     ) -> dict[str, int]:
-        """Apply selector alias feedback. User/message refs are resolved through the short-key
-        maps given to the model; anything unknown is ignored. Returns counters for logging."""
+        """Apply AI alias feedback (selector JSON or the arbiter's header). User/message refs
+        are resolved through the short-key maps given to the model; anything unknown is ignored.
+
+        A "new" observation may name the message's own author (people introduce or sign
+        themselves with nicknames; members may set their own aliases anyway) but never a token
+        that is another member's real name. Returns counters for logging."""
         stats = {"confirmed": 0, "rejected": 0, "new": 0, "abuse": 0}
         ignored = await self.db.ignored_words(guild_id)
+        names_of = {
+            uid: {normalize(n) for n in names if n} for uid, names in (known_names or {}).items()
+        }
 
         async def _status(alias: str, ukey: str) -> tuple[str, int, object] | None:
             uid = allowed_users.get(ukey)
@@ -225,7 +282,10 @@ class AliasStore:
             if uid is None or mid is None:
                 continue
             observer = message_authors.get(mid)
-            if observer is None or observer == uid:
+            if observer is None:
+                continue
+            norm = normalize(item.alias)
+            if any(norm in ns for other, ns in names_of.items() if other != uid):
                 continue
             if validate_alias(item.alias, ignored) is not None:
                 continue

@@ -84,7 +84,7 @@ Not intended for public distribution.
 ### 3.7 Nickname / alias learning
 Per guild, stored in SQLite, viewable via `/aliases list`:
 1. **Passive heuristics (no AI):** e.g. a reply to X addressing X by a non-username token → *candidate* alias. Display names/server nicknames are known automatically.
-2. **AI-validated, piggybacked:** on every summon the selector already runs; it receives the relevant candidate aliases and (a) confirms/rejects them, (b) reports new alias observations, and (c) **flags alias abuse** (slurs, deliberate poisoning, jokes meant to mislabel someone). Only AI-confirmed or manual aliases are injected into prompts. No extra AI calls.
+2. **AI-validated, piggybacked:** on every summon the selector already runs; it receives the relevant candidate aliases and (a) confirms/rejects them, (b) reports new alias observations, and (c) **flags alias abuse** (slurs, deliberate poisoning, jokes meant to mislabel someone). When the selector is skipped (small windows), the arbiter call carries the same duties in its one-line JSON header. Only AI-confirmed or manual aliases are injected into prompts. No extra AI calls.
 3. **Manual:** `/alias set|remove|ignore`. Manual entries always win.
 - Alias length cap 32 chars. Verdicts use display names; aliases are only for resolving who's who.
 
@@ -98,7 +98,7 @@ summon ─► local candidate window ─► [CALL 1: selector] ─► CALL 2: ar
 Stored messages in this channel/thread within the window (default last 24 h), newest first, up to `MAX_CONTEXT_TOKENS`. Rendered compactly: `#<short-id> HH:MM <name>: <text>`.
 
 ### 4.2 Call 1 — Selector (skipped for small windows)
-- **Skipped** when the window is ≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10k) tokens; the arbiter then receives the whole window and does intent inference itself.
+- **Skipped** when the window is ≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10k) tokens; the arbiter then receives the whole window and does intent inference itself. A local keyword check ("tldr", "tl;dr", "summarize", "summary", "recap") picks the tldr/summary mode and caps before the call; in auto mode the arbiter may also answer with header kind `tldr`/`summary`, whose caps are then applied.
 - Otherwise: input = summon text, nearby messages, compact candidate list, candidate aliases. Output (strict JSON, schema-validated):
   - `intent`: verdict | question | tldr | summary | recall | unclear
   - `topic`, `confidence`
