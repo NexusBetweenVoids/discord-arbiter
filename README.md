@@ -186,7 +186,8 @@ unless these are set, so normal CI is unaffected:
 | `ARBITER_TEST_DB_DIR` | optional: read-only mount of the bot's `/data` (DB assertions; copied, never opened in place) |
 | `ARBITER_TEST_REPORT` | optional: JSON-lines file that receives every bot reply |
 
-Setup: the tester bot must be in the guild with View/Send/Read History/Create Public Threads in
+Setup: the tester bot needs the **Message Content** intent (else replies read as empty) and must be
+in the guild with View/Send/Read History/Create Public Threads in
 both channels, and its id must be in Arbiter's `TRUSTED_BOT_IDS` (otherwise Arbiter ignores
 bots). Bots can't invoke slash commands, so only @mention/reply flows are covered; check
 `/appeal`, `/tldr-private`, `/summarize-private`, `/recall` etc. by hand.
