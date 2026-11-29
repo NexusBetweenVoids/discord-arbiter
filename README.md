@@ -71,6 +71,7 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` (also when empty) — sent as OpenRouter's `provider` routing object; set `{}` for non-OpenRouter endpoints |
 | `LLM_REASONING` | `off` — OpenRouter `reasoning` control for both calls: `off` sends `{"effort":"none"}`; `minimal`/`low`/`medium`/`high` send that effort (reasoning text excluded); a number caps reasoning tokens (`{"max_tokens":N}`); `default` sends nothing (model default). Reasoning tokens count against each call's `max_tokens`, which is what cut answers short; an empty or `finish_reason=length` reply is retried once with reasoning off and twice the budget. Models whose reasoning is mandatory reject `effort: none`; use `minimal` or a small cap for those |
 | `CONTEXT_WINDOW_HOURS` | 24 |
+| `SUMMARY_GAP_MINUTES` | 45 — `/tldr`, `/summarize` (and @mention tldr/summary) cover the current/most recent conversation: from the newest message back to the first quiet gap longer than this, at least the last 30 messages, at most `MAX_CONTEXT_TOKENS`; all topics within it. With a `topic`, the selector searches the whole window |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
 
 **Selector skip rule.** The selector call is *skipped* when the candidate window has

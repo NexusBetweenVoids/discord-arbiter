@@ -51,6 +51,8 @@ class PipelineConfig:
     verdict_cache_minutes: float = 10
     recall_max_tokens: int = 15000
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
+    summary_gap_minutes: float = 45
+    summary_min_messages: int = 30
     stream_after_seconds: float = 2.0
     stream_interval_seconds: float = 1.5
 
@@ -125,6 +127,23 @@ def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
 
 # Arbiter header kinds that pick tighter/other output caps in auto mode.
 HEADER_LIMIT_KINDS = ("tldr", "summary")
+
+
+def latest_bursts(
+    window: Sequence[StoredMessage], *, gap_seconds: float, min_messages: int
+) -> list[StoredMessage]:
+    """Chronological ``window`` -> its most recent conversation burst(s): newest messages back
+    to the first gap > ``gap_seconds`` once at least ``min_messages`` are collected."""
+    msgs = list(window)
+    if not msgs:
+        return []
+    start = len(msgs) - 1
+    while start > 0:
+        gap = msgs[start].created_at - msgs[start - 1].created_at
+        if gap > gap_seconds and len(msgs) - start >= min_messages:
+            break
+        start -= 1
+    return msgs[start:]
 
 
 def message_tokens(m: StoredMessage) -> int:
@@ -731,6 +750,16 @@ class Pipeline:
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    def latest_conversation(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
+        """The current / most recent discussion for tldr & summary (SPEC §3.3): walk back from
+        the newest message and stop at a quiet gap longer than ``summary_gap_minutes``, but
+        always keep at least ``summary_min_messages`` (the window is already token-capped)."""
+        return latest_bursts(
+            window,
+            gap_seconds=self.cfg.summary_gap_minutes * 60,
+            min_messages=self.cfg.summary_min_messages,
+        )
+
     # ----------------------------------------------------------------- recall routing
     async def should_recall(self, req: SummonRequest, window: Sequence[StoredMessage]) -> bool:
         """Skip path (no selector): route a question about the past to recall (SPEC §4.6)
@@ -907,15 +936,18 @@ class Pipeline:
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
         # in the skip path this is the only intent signal before the arbiter call.
         kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
-        # A tldr/summary without a topic covers ALL active topics: it gets the whole window
-        # (already capped at MAX_CONTEXT_TOKENS), so the selector, which picks one topic, is
-        # not needed (its alias duties move to the arbiter header as in the skip path).
+        # A tldr/summary without a topic covers ALL topics of the most recent conversation
+        # (latest_conversation: back to a quiet gap, capped at MAX_CONTEXT_TOKENS), so the
+        # selector, which picks one topic, is not needed (its alias duties move to the arbiter
+        # header as in the skip path). With a topic, the selector narrows the full window.
         if (req.mode in ("tldr", "summary") or kw_mode is not None) and not req.topic:
             skip = True
         if skip and kw_mode is not None:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
+        if mode in ("tldr", "summary") and not req.topic:
+            selected = self.latest_conversation(window)
         if skip and mode == "auto" and await self.should_recall(req, window):
             return await self.recall(req, progress, query=req.text)
         if not skip:
@@ -955,7 +987,8 @@ class Pipeline:
                         "summary": "summary",
                     }.get(sel.intent, "auto")
                     if mode in ("tldr", "summary") and not req.topic:
-                        selected, topic = list(window), None  # every topic, not just one
+                        # every topic of the latest conversation, not just one
+                        selected, topic = self.latest_conversation(window), None
                     if mode == "verdict" and not verdicts_enabled:
                         return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
                     if mode == "verdict" and not no_cache:

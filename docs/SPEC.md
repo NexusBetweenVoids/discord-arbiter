@@ -54,7 +54,7 @@ Not intended for public distribution.
 | `/appeal [argument]` | a party in the last verdict | Re-judges the last verdict in this channel; **max 1 appeal per party per verdict**; result labelled final |
 | `/tldr` | anyone | Public 1-line gist (≤200 chars) of the current/most recent discussion (naming the 2–3 main topics when several are active); optional `topic` |
 | `/tldr-private` | anyone | Same, ephemeral (only the requester sees it) |
-| `/summarize` | anyone | Public summary, ≤5 lines / ≤600 chars, covering all active topics in the window (whole window, not the selector's pick); optional `topic` narrows it |
+| `/summarize` | anyone | Public summary, ≤5 lines / ≤600 chars, covering all topics of the current/most recent conversation (back to a quiet gap > `SUMMARY_GAP_MINUTES`, min. last 30 messages; not the selector's single-topic pick); optional `topic` narrows the whole window via the selector |
 | `/summarize-private` | anyone | Same, ephemeral |
 | `/recall <query>` | anyone | Answers questions about old history in this channel (e.g. "what did we argue about in 2019?", "when did Bob first mention Elden Ring?"), 2–3 lines with dates; see §4.6 |
 | `/aliases list` | anyone | Known nickname → member mappings for this guild |
@@ -155,6 +155,7 @@ Two AI calls in total; still channel-isolated.
 | `MAX_CONTEXT_TOKENS` | Cap on candidate window | 30000 |
 | `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Skip call 1 when the window is at or below **either** (so it runs only above both) | 100 / 10000 |
 | `VERDICT_CACHE_MINUTES` | Re-ask returns cached verdict | 10 |
+| `SUMMARY_GAP_MINUTES` | tldr/summary cover the latest conversation: back to the first quiet gap longer than this (min. last 30 messages) | 45 |
 | `LIMITS_ENABLED` | Toggle all usage limits | true |
 | `USER_COOLDOWN_SECONDS` | Per-user cooldown | 20 |
 | `CHANNEL_COOLDOWN_SECONDS` | Per-channel cooldown | 5 |

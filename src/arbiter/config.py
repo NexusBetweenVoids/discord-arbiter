@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
     verdict_cache_minutes: int = 10
+    # tldr/summary cover the most recent conversation: back from the newest message to the
+    # first quiet gap longer than this (at least the last 30 messages, at most the window).
+    summary_gap_minutes: int = 45
 
     limits_enabled: bool = True
     user_cooldown_seconds: int = 20

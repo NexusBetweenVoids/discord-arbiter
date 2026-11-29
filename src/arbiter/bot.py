@@ -148,6 +148,7 @@ class ArbiterBot(discord.Client):
                 selector_skip_messages=settings.selector_skip_messages,
                 selector_skip_tokens=settings.selector_skip_tokens,
                 verdict_cache_minutes=settings.verdict_cache_minutes,
+                summary_gap_minutes=settings.summary_gap_minutes,
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
             ),

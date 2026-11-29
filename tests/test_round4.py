@@ -160,3 +160,68 @@ async def test_recall_payload_has_now_timezone_and_timed_excerpts(db, clock):
     assert '"timezone": "Europe/Amsterdam"' in user and '"now": ' in user
     assert "today 16:" in user  # excerpts carry HH:MM, today spelled out
     assert r.kind == "answer"
+
+
+# ---------------------------------------------------------------- 4. summary = latest conversation
+from arbiter.pipeline import latest_bursts  # noqa: E402
+
+MORNING = "morning coffee chatter about the commute"
+
+
+async def _seed_with_morning(db):
+    msgs = await lf.seed(db)
+    start = msgs[0].created_at - 9 * 3600  # 07:xx, ~9 h before the evening discussion
+    morning = [
+        msg(f"{MORNING} #{i}", author=1000 + i % 8, name="x", t=start + i * 60, id=400_000 + i)
+        for i in range(150)
+    ]
+    await db.insert_messages(morning)
+    return msgs, morning
+
+
+def _m(t, i):
+    return msg("x", t=t, id=i)
+
+
+def test_latest_bursts_gap_and_minimum():
+    t0 = NOW - 10_000
+    early = [_m(t0 + i, i) for i in range(5)]
+    late = [_m(t0 + 5000 + i * 60, 100 + i) for i in range(40)]
+    out = latest_bursts(early + late, gap_seconds=45 * 60, min_messages=30)
+    assert out == late
+    # a small last burst is topped up to the minimum across the gap
+    out = latest_bursts(early + late[:3], gap_seconds=45 * 60, min_messages=30)
+    assert out == early + late[:3]
+    # two recent bursts with a short gap stay together
+    mid = [_m(t0 + 3000 + i, 50 + i) for i in range(20)]  # 2000 s before `late`: < 45 min
+    assert latest_bursts(early + mid + late, gap_seconds=45 * 60, min_messages=30) == mid + late
+    assert latest_bursts([], gap_seconds=1, min_messages=1) == []
+
+
+@pytest.mark.parametrize("text,mode", [("summarize", "ask"), ("", "summary"), ("tldr", "ask")])
+async def test_summary_ignores_morning_filler(db, clock, text, mode):
+    msgs, morning = await _seed_with_morning(db)
+    arb = FakeLLM([answer_reply("📝 GPU: Priya won; LAN: hall booked; Elden Ring: Sol won.")])
+    sel = FakeLLM()
+    r = await make(db, clock, sel, arb).run(req(text, mode=mode), Rec())
+    user = arb.calls[0]["messages"][1]["content"]
+    assert MORNING not in user and "9070 XT" in user and "Messmer" in user
+    assert set(r.selected_ids) == {m.id for m in msgs} and sel.calls == []
+
+
+async def test_selector_summary_intent_uses_latest_conversation(db, clock):
+    msgs, morning = await _seed_with_morning(db)
+    sel = FakeLLM([_sel(["1", "2"], intent="summary")])
+    arb = FakeLLM([answer_reply("GPU, LAN and Elden Ring.")])
+    r = await make(db, clock, sel, arb).run(req("what did I miss?"), Rec())
+    assert MORNING not in arb.calls[0]["messages"][1]["content"]
+    assert set(r.selected_ids) == {m.id for m in msgs}
+
+
+async def test_summary_with_topic_searches_full_window(db, clock):
+    msgs, morning = await _seed_with_morning(db)
+    sel = FakeLLM([_sel(["1", "2", "3"], intent="summary")])  # morning ids are 1..150
+    arb = FakeLLM([answer_reply("Commute: all agreed it was bad.")])
+    r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="commute"), Rec())
+    assert MORNING in sel.calls[0]["messages"][1]["content"]  # selector saw the morning
+    assert set(r.selected_ids) == {m.id for m in morning[:3]}
