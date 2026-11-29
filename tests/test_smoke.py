@@ -127,6 +127,7 @@ def test_bot_constructs_and_registers_all_commands(env):
         "watch",
         "unwatch",
         "arbiter status",
+        "arbiter cap",
         "arbiter pause",
         "arbiter resume",
         "arbiter verdicts",
