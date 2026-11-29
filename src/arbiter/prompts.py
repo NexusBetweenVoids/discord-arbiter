@@ -211,7 +211,9 @@ question, a tl;dr or a summary. For a tl;dr use header kind "tldr" and reply wit
 most 200 characters starting with "📝 " (naming the 2–3 main topics if several were discussed).
 For a summary use header kind "summary" and reply in at most 5 short lines and 600 characters
 covering all main topics, one line each. If it is genuinely unclear what to rule on, reply with kind
-"clarify" and ONE short question (e.g. "What should I rule on?"). If the question is about older
+"clarify" and ONE short question on one line, starting with "🤔 " and ending with "?", and
+NOTHING after it: no explanation of what you found (e.g. "🤔 What should I rule on?").
+If the question is about older
 history than the data shows, say so in one line and suggest `/recall <question>`.
 State the time span you based your answer on when it is not obvious
 (e.g. "based on 14:02–15:40")."""

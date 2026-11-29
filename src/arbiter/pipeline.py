@@ -342,6 +342,20 @@ def trim_to_sentence(text: str) -> str:
     return t.rstrip(" ,;:—–-") + "…"
 
 
+def clarify_question(text: str) -> str:
+    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep everything up
+    to and including the first '?', or fall back to the fixed question."""
+    t = " ".join(text.split())
+    q = t.find("?")
+    if q < 0:
+        return CLARIFY_DEFAULT
+    question = t[: q + 1].strip()
+    question = re.sub(r"^(?:🤔\ufe0f?\s*)+", "", question).strip()
+    if len(question) < 3 or len(question) > 190:
+        return CLARIFY_DEFAULT
+    return f"🤔 {question}"
+
+
 def mark_already_ruled(text: str) -> str:
     lines = text.split("\n")
     if ALREADY_RULED.strip() not in lines[0]:
@@ -1038,7 +1052,7 @@ class Pipeline:
             if req.clarified:
                 kind = "answer"
             else:
-                return PipelineResult(body or CLARIFY_DEFAULT, "clarify", selector_skipped=skip)
+                return PipelineResult(clarify_question(body), "clarify", selector_skipped=skip)
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
 
@@ -1324,6 +1338,7 @@ __all__ = [
     "SelectorOutput",
     "SummonRequest",
     "build_fts_query",
+    "clarify_question",
     "import_notice",
     "keyword_intent",
     "recall_hint",

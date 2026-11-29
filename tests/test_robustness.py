@@ -315,3 +315,35 @@ async def test_selector_recall_intent_on_long_window(db, clock):
     arb = FakeLLM([answer_reply("12 Oct 2025 — Dex first suggested his uncle's barn.")])
     r = await make(db, clock, sel, arb).run(req(FIRST_Q), Rec())
     assert r.kind == "answer" and len(sel.calls) == 2
+
+
+# ---------------------------------------------------------------- 5. one-line clarify
+from arbiter.pipeline import CLARIFY_DEFAULT, clarify_question  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (lf.data()["replies"]["clarify_with_trailing_text"], "🤔 What should I rule on?"),
+        ("🤔 Rule on what — pizza or the movie?", "🤔 Rule on what — pizza or the movie?"),
+        (
+            "Which argument, GPUs or the LAN venue? Both look settled.",
+            "🤔 Which argument, GPUs or the LAN venue?",
+        ),
+        ("🤔 What should I\nrule on? extra", "🤔 What should I rule on?"),
+        ("I'm not sure what you want.", CLARIFY_DEFAULT),
+        ("", CLARIFY_DEFAULT),
+        ("?", CLARIFY_DEFAULT),
+    ],
+)
+def test_clarify_question(raw, expected):
+    assert clarify_question(raw) == expected
+
+
+async def test_arbiter_clarify_is_just_the_question(db, clock):
+    await seed_dispute(db)
+    live = lf.data()["replies"]["clarify_with_trailing_text"]
+    arb = FakeLLM([answer_reply(live, kind="clarify")])
+    r = await make(db, clock, arbiter=arb).run(req(""), Rec())
+    assert r.kind == "clarify" and r.text == "🤔 What should I rule on?"
+    assert "NOTHING after it" in arb.calls[0]["messages"][0]["content"]
