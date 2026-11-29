@@ -105,10 +105,14 @@ def req(text="who's right?", **kw):
 @pytest.mark.parametrize(
     "n,tokens,skip",
     [
-        (100, 50_000, True),
-        (101, 10_000, True),
+        (100, 10_000, True),  # at both limits -> skipped
+        (100, 50_000, False),  # token limit exceeded -> selector runs
+        (101, 10_000, False),  # message limit exceeded -> selector runs
         (101, 10_001, False),
-        (5000, 9_000, True),
+        (5000, 9_000, False),
+        (150, 150 * 15, False),  # 150 short messages -> selector runs
+        (50, 12_000, False),  # 50 long messages (>10k tokens) -> selector runs
+        (50, 50 * 15, True),  # 50 short messages -> skipped
         (0, 0, True),
     ],
 )

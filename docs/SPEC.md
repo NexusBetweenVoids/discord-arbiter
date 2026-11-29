@@ -98,7 +98,7 @@ summon ─► local candidate window ─► [CALL 1: selector] ─► CALL 2: ar
 Stored messages in this channel/thread within the window (default last 24 h), newest first, up to `MAX_CONTEXT_TOKENS`. Rendered compactly: `#<short-id> HH:MM <name>: <text>`.
 
 ### 4.2 Call 1 — Selector (skipped for small windows)
-- **Skipped** when the window is ≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10k) tokens; the arbiter then receives the whole window and does intent inference itself. A local keyword check ("tldr", "tl;dr", "summarize", "summary", "recap") picks the tldr/summary mode and caps before the call; in auto mode the arbiter may also answer with header kind `tldr`/`summary`, whose caps are then applied.
+- **Skipped** only when the window is ≤ `SELECTOR_SKIP_MESSAGES` (100) messages **and** ≤ `SELECTOR_SKIP_TOKENS` (10k) tokens (it runs as soon as either limit is exceeded); the arbiter then receives the whole window and does intent inference itself. A local keyword check ("tldr", "tl;dr", "summarize", "summary", "recap") picks the tldr/summary mode and caps before the call; in auto mode the arbiter may also answer with header kind `tldr`/`summary`, whose caps are then applied.
 - Otherwise: input = summon text, nearby messages, compact candidate list, candidate aliases. Output (strict JSON, schema-validated):
   - `intent`: verdict | question | tldr | summary | recall | unclear
   - `topic`, `confidence`
@@ -153,7 +153,7 @@ Two AI calls in total; still channel-isolated.
 | `IMPORT_FULL_HISTORY` | Import whole history on `/watch` | true |
 | `RECALL_MAX_TOKENS` | Cap on recall context | 15000 |
 | `MAX_CONTEXT_TOKENS` | Cap on candidate window | 30000 |
-| `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Skip call 1 when the window is at or below **either** (so it runs only above both) | 100 / 10000 |
+| `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Run call 1 when the window exceeds **either**; skip it only when at or below both | 100 / 10000 |
 | `VERDICT_CACHE_MINUTES` | Re-ask returns cached verdict | 10 |
 | `SUMMARY_GAP_MINUTES` | tldr/summary cover the latest conversation: back to the first quiet gap longer than this (min. last 30 messages) | 45 |
 | `LIMITS_ENABLED` | Toggle all usage limits | true |

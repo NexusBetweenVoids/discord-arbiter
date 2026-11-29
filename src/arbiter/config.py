@@ -43,9 +43,9 @@ class Settings(BaseSettings):
     import_full_history: bool = True
     recall_max_tokens: int = 15000
     max_context_tokens: int = 30000
-    # The selector (call 1) is SKIPPED when the window has <= SELECTOR_SKIP_MESSAGES messages
-    # OR <= SELECTOR_SKIP_TOKENS tokens (pipeline.should_skip_selector). It therefore only runs
-    # when BOTH limits are exceeded (> 100 messages AND > 10k tokens with the defaults).
+    # The selector (call 1) RUNS when the window exceeds SELECTOR_SKIP_MESSAGES messages OR
+    # SELECTOR_SKIP_TOKENS tokens (pipeline.should_skip_selector); it is skipped only when the
+    # window is within both limits (<= 100 messages AND <= 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
     verdict_cache_minutes: int = 10
