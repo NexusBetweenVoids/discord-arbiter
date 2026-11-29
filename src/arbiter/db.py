@@ -337,7 +337,16 @@ class Database:
         return db
 
     async def close(self) -> None:
+        # Cheap planner-statistics refresh recommended by SQLite on close (bounded ANALYZE).
+        try:
+            await asyncio.wait_for(self._optimize_on_close(), timeout=5)
+        except Exception as exc:  # noqa: BLE001 - never block or fail a shutdown on this
+            log.debug("PRAGMA optimize on close skipped: %s", exc)
         await self.conn.close()
+
+    async def _optimize_on_close(self) -> None:
+        await self.conn.execute("PRAGMA analysis_limit=400")
+        await self.conn.execute("PRAGMA optimize")
 
     async def schema_version(self) -> int:
         await self.conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)")
@@ -773,6 +782,10 @@ class Database:
     async def newest_message_id(self, channel_id: int) -> int | None:
         row = await self._fetchone("SELECT MAX(id) FROM messages WHERE channel_id=?", (channel_id,))
         return row[0] if row and row[0] is not None else None
+
+    async def count_guild_messages(self, guild_id: int) -> int:
+        row = await self._fetchone("SELECT COUNT(*) FROM messages WHERE guild_id=?", (guild_id,))
+        return int(row[0]) if row else 0
 
     async def count_messages(self, channel_id: int) -> int:
         row = await self._fetchone(

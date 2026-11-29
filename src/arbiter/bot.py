@@ -14,7 +14,7 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands
+from arbiter import backup, commands, maintenance
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info
 from arbiter.db import Database, ImportJob
@@ -220,6 +220,9 @@ class ArbiterBot(discord.Client):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         await super().close()
+        # A clean stop removes the heartbeat so `admin restore` can run right away.
+        with contextlib.suppress(OSError):
+            self.settings.effective_heartbeat_path.unlink()
         await self.selector_llm.aclose()
         if self.arbiter_llm is not self.selector_llm:
             await self.arbiter_llm.aclose()
@@ -270,7 +273,10 @@ class ArbiterBot(discord.Client):
 
     async def backup_now(self) -> backup.BackupResult:
         result = await backup.run_backup(
-            self.db, self.settings.backup_dir, self.settings.backup_keep
+            self.db,
+            self.settings.backup_dir,
+            self.settings.backup_keep,
+            self.settings.backup_copy_path,
         )
         _, last_ok = await backup.backup_state(self.db)
         if backup.is_stale(last_ok, time.time()):
@@ -302,6 +308,10 @@ class ArbiterBot(discord.Client):
                 await self.backup_now()
             except Exception:
                 log.exception("Nightly backup failed")
+            try:
+                await maintenance.run_maintenance(self.db)
+            except Exception:
+                log.exception("Nightly maintenance failed")
 
     # ------------------------------------------------------------------ startup sync
     async def startup_sync(self) -> None:
@@ -787,5 +797,15 @@ class ArbiterBot(discord.Client):
             selector_model=self.settings.effective_selector_model,
             channels=rows,
             tz=self.settings.tz,
-            backup_line=backup.status_line(*await backup.backup_state(self.db), time.time()),
+            backup_line=backup.status_line(
+                *await backup.backup_state(self.db),
+                time.time(),
+                await backup.copy_state(self.db) if self.settings.backup_copy_dir else None,
+            ),
+            storage_line=maintenance.storage_line(
+                await asyncio.to_thread(maintenance.storage_stats, self.db.path),
+                await self.db.count_guild_messages(guild.id),
+            )
+            if self.db.path != ":memory:"
+            else "",
         )

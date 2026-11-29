@@ -6,7 +6,7 @@ import contextlib
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 from zoneinfo import ZoneInfo
 
 import discord
@@ -82,6 +82,7 @@ def status_text(
     tz: ZoneInfo,
     max_channels: int = 15,
     backup_line: str = "",
+    storage_line: str = "",
 ) -> str:
     lines = [
         f"**Arbiter status** · {'⏸️ paused' if paused else '▶️ active'} · "
@@ -91,6 +92,8 @@ def status_text(
     ]
     if backup_line:
         lines.append(backup_line)
+    if storage_line:
+        lines.append(storage_line)
     tops = [c for c in channels if c[0].parent_id is None]
     threads = [c for c in channels if c[0].parent_id is not None]
     if not channels:
@@ -106,6 +109,20 @@ def status_text(
         extra = f", {importing} importing" if importing else ""
         lines.append(f"• {len(threads)} threads/posts: {t_msgs:,} msgs{extra}")
     return "\n".join(lines)[:1900]
+
+
+def cap_text(*, override: int | None, default: int, used: int, limits_enabled: bool) -> str:
+    """/arbiter cap (view)."""
+    cap = override if override is not None else default
+    src = f"server override; default {default}" if override is not None else "bot default"
+    off = " · ⚠ limits are disabled (LIMITS_ENABLED=false)" if not limits_enabled else ""
+    return f"Daily summon cap: **{cap}** ({src}) · used today {used}{off}"
+
+
+def cap_set_text(*, old: int, new: int | None, default: int) -> str:
+    if new is None:
+        return f"✅ Daily summon cap reset to the bot default ({default}; was {old})."
+    return f"✅ Daily summon cap set to {new} (was {old}). Resets at 00:00 UTC."
 
 
 def channel_label(ch: Any) -> str:
@@ -415,6 +432,48 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             if on
             else "⚖️ Verdicts are off in this channel (answers and tl;dr still work)."
         )
+
+    cap_max = bot.settings.guild_daily_cap_max
+
+    async def cap(
+        interaction: discord.Interaction,
+        value: int | None = None,
+        reset: bool = False,
+    ):
+        if not await require_admin(interaction):
+            return
+        assert interaction.guild_id is not None  # noqa: S101
+        gid = interaction.guild_id
+        default = bot.settings.guild_daily_request_cap
+        _, override = await bot.db.get_guild_settings(gid)
+        old = override if override is not None else default
+        if value is not None and reset:
+            text = "Give either a value or reset, not both."
+        elif value is not None and not 1 <= value <= cap_max:
+            text = f"The cap must be between 1 and {cap_max}."
+        elif value is not None or reset:
+            # Same storage as `python -m arbiter.admin set-cap` (guild_settings.daily_cap).
+            await bot.db.set_daily_cap(gid, None if reset else value)
+            log.info("guild %s daily cap set to %s by %s", gid, value, interaction.user.id)
+            text = cap_set_text(old=old, new=None if reset else value, default=default)
+        else:
+            text = cap_text(
+                override=override,
+                default=default,
+                used=await bot.db.usage_today(gid),
+                limits_enabled=bot.settings.limits_enabled,
+            )
+        await interaction.response.send_message(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
+
+    # The upper bound is configurable, so the Range annotation is built at runtime (string
+    # annotations from `from __future__ import annotations` cannot see a local variable).
+    cap.__annotations__["value"] = Optional[app_commands.Range[int, 1, cap_max]]  # noqa: UP045
+    admin.command(name="cap", description="View or set this server's daily summon cap")(
+        app_commands.describe(
+            value=f"New daily cap (1–{cap_max}); omit to view the current one",
+            reset="Clear the server override and use the bot default",
+        )(cap)
+    )
 
     tree.add_command(admin)
 

@@ -10,6 +10,12 @@ therefore always is a complete, verified database.
 Retention: only regular ``arbiter-*.sqlite3`` files are pruned (newest ``BACKUP_KEEP`` kept).
 ``pre-migrate-v<a>-to-v<b>-*.sqlite3`` files are never deleted by age; only one (the newest) is
 kept per from/to pair, and an existing one is reused if a migration is retried.
+``pre-restore-*.sqlite3`` (the live database as it was right before ``admin restore``) are
+never pruned either.
+
+Optional second copy: when ``BACKUP_COPY_DIR`` is set, every successful regular backup is also
+copied there (atomically, verified, same retention). A failed copy is logged and shown in
+``/arbiter status`` but never fails the backup itself.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import time
 from dataclasses import asdict, dataclass
@@ -38,6 +45,8 @@ CATCHUP_AFTER_SECONDS = 24 * 3600
 STALE_AFTER_SECONDS = 36 * 3600
 META_LAST = "backup.last"
 META_LAST_OK = "backup.last_ok"
+META_COPY_LAST = "backup.copy_last"
+PRE_RESTORE_PREFIX = "pre-restore-"
 
 
 class BackupError(RuntimeError):
@@ -82,6 +91,10 @@ def regular_backup_name(now: float | None = None) -> str:
 
 def pre_migrate_name(from_v: int, to_v: int, now: float | None = None) -> str:
     return f"{PRE_MIGRATE_PREFIX}v{from_v}-to-v{to_v}-{stamp(now)}Z.sqlite3"
+
+
+def pre_restore_name(now: float | None = None) -> str:
+    return f"{PRE_RESTORE_PREFIX}{stamp(now)}Z.sqlite3"
 
 
 # ---------------------------------------------------------------------------
@@ -300,13 +313,179 @@ def verify_backup(path: str | Path) -> VerifyResult:
     return VerifyResult(True, "ok", int(version or 0), int(count))
 
 
+def copy_to_dir(src: str | Path, copy_dir: str | Path, keep: int) -> Path:
+    """Copy a verified backup file into ``copy_dir`` (``BACKUP_COPY_DIR``) atomically and prune
+    that directory to the newest ``keep`` regular backups. Returns the destination.
+
+    ``copy_dir`` must already exist: it is meant to be a separate bind mount (NAS, another
+    disk), and silently creating it inside the container would hide a missing mount. Raises
+    :class:`BackupError` on any failure; the temp file is removed."""
+    src, copy_dir = Path(src), Path(copy_dir)
+    if not copy_dir.is_dir():
+        raise BackupError(f"copy dir {copy_dir} does not exist (is the volume mounted?)")
+    dest = copy_dir / src.name
+    tmp = copy_dir / f".{src.name}.tmp"
+    try:
+        sweep_stale_temps(copy_dir)
+        _cleanup(tmp)
+        shutil.copyfile(src, tmp)
+        if tmp.stat().st_size != src.stat().st_size:
+            raise BackupError("size mismatch after copying")
+        result = integrity_check(tmp)
+        if result != "ok":
+            raise BackupError(f"integrity_check failed on the copy: {result}")
+        _fsync_path(tmp)
+        os.replace(tmp, dest)
+        _fsync_path(copy_dir, directory=True)
+    except BackupError:
+        _cleanup(tmp)
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        _cleanup(tmp)
+        raise BackupError(f"{type(exc).__name__}: {exc}") from exc
+    prune_backups(copy_dir, keep)
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Restore (admin CLI, bot stopped)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class RestoreResult:
+    restored_from: Path
+    db_path: Path
+    schema_version: int
+    messages: int
+    size: int
+    pre_restore: Path | None  # snapshot of the replaced database (None: there was none)
+    pre_restore_raw: bool = False  # True: raw file copy (the old DB could not be snapshotted)
+
+
+def _raw_copy(db: Path, dest: Path) -> None:
+    """Byte copy of a database and its -wal/-shm (used only when a verified snapshot of a
+    damaged database is impossible and the operator forced the restore)."""
+    for suffix in ("", "-wal", "-shm"):
+        part = Path(f"{db}{suffix}")
+        if part.exists():
+            shutil.copyfile(part, Path(f"{dest}{suffix}"))
+
+
+def restore(
+    src: str | Path,
+    db_path: str | Path,
+    backup_dir: str | Path,
+    *,
+    max_schema: int,
+    force: bool = False,
+    now: float | None = None,
+) -> RestoreResult:
+    """Replace the database at ``db_path`` with the backup ``src``. The bot must be stopped.
+
+    1. ``src`` is verified (integrity, readable schema version not newer than ``max_schema``).
+    2. The current database (if any) is snapshotted to ``backup_dir/pre-restore-<UTC>Z.sqlite3``
+       (verified, never pruned). If that is impossible (damaged DB), the restore is refused
+       unless ``force``, in which case the raw files are copied there instead.
+    3. ``src`` is copied next to the database, checked again, fsynced, the old ``-wal``/``-shm``
+       are removed and the copy is renamed over the database (atomic).
+
+    Raises :class:`BackupError` with an operator-readable reason; the live DB is untouched then.
+    """
+    src, db, bdir = Path(src), Path(db_path), Path(backup_dir)
+    if db.exists() and src.resolve() == db.resolve():
+        raise BackupError("the backup file is the live database itself")
+    v = verify_backup(src)
+    if not v.ok:
+        raise BackupError(f"backup failed verification: {v.integrity}")
+    assert v.schema_version is not None and v.messages is not None  # noqa: S101
+    if v.schema_version < 1:
+        raise BackupError("backup has no schema version: not an Arbiter database")
+    if v.schema_version > max_schema:
+        raise BackupError(
+            f"backup is schema v{v.schema_version} but this version of Arbiter only knows "
+            f"v{max_schema}: restore it with a newer image"
+        )
+
+    pre: Path | None = None
+    raw = False
+    if db.exists():
+        pre = bdir / pre_restore_name(now)
+        try:
+            snapshot(str(db), pre)
+        except BackupError as exc:
+            if not force:
+                raise BackupError(
+                    f"could not snapshot the current database first ({exc}); nothing was "
+                    "changed. Re-run with --force to restore anyway (its raw files are then "
+                    f"copied to {pre})"
+                ) from exc
+            try:
+                bdir.mkdir(parents=True, exist_ok=True)
+                _raw_copy(db, pre)
+            except OSError as raw_exc:
+                raise BackupError(f"could not copy the current database: {raw_exc}") from raw_exc
+            raw = True
+
+    db.parent.mkdir(parents=True, exist_ok=True)
+    tmp = db.with_name(f".{db.name}.restore.tmp")
+    try:
+        _cleanup(tmp)
+        shutil.copyfile(src, tmp)
+        result = integrity_check(tmp)
+        for suffix in ("-wal", "-shm"):  # a read-only check of a WAL-mode copy may leave these
+            with contextlib.suppress(OSError):
+                Path(f"{tmp}{suffix}").unlink()
+        if result != "ok":
+            raise BackupError(f"integrity_check failed on the copied file: {result}")
+        if db.exists() and os.geteuid() == 0:  # pragma: no cover - keep the bot's ownership
+            st = db.stat()
+            os.chown(tmp, st.st_uid, st.st_gid)
+        _fsync_path(tmp)
+        # Stale WAL frames of the old database must never be replayed into the restored one.
+        for suffix in ("-wal", "-shm", "-journal"):
+            with contextlib.suppress(FileNotFoundError):
+                Path(f"{db}{suffix}").unlink()
+        os.replace(tmp, db)
+        _fsync_path(db.parent, directory=True)
+    except BackupError:
+        _cleanup(tmp)
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        _cleanup(tmp)
+        raise BackupError(f"{type(exc).__name__}: {exc}") from exc
+    return RestoreResult(src, db, v.schema_version, v.messages, db.stat().st_size, pre, raw)
+
+
+@dataclass(frozen=True, slots=True)
+class CopyResult:
+    at: float
+    path: str
+    ok: bool
+    reason: str = ""
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> CopyResult | None:
+        if not raw:
+            return None
+        try:
+            d = json.loads(raw)
+            return cls(float(d["at"]), str(d["path"]), bool(d["ok"]), str(d.get("reason", "")))
+        except (ValueError, KeyError, TypeError):
+            return None
+
+
 # ---------------------------------------------------------------------------
 # High level (async, records the outcome in the database)
 # ---------------------------------------------------------------------------
-async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> BackupResult:
+async def run_backup(
+    db: Database, backup_dir: Path, keep: int = 7, copy_dir: Path | None = None
+) -> BackupResult:
     """Regular backup: verified snapshot to ``backup_dir/arbiter-<UTC stamp>.sqlite3``, prune to
-    ``keep`` regular files, and record the outcome. Never raises for backup problems: check
-    ``result.ok``."""
+    ``keep`` regular files, and record the outcome. With ``copy_dir`` the verified file is also
+    copied there (failures are logged and recorded, never fail the backup). Never raises for
+    backup problems: check ``result.ok``."""
     now = time.time()
     dest = Path(backup_dir) / regular_backup_name(now)
     if db.path == ":memory:":
@@ -323,6 +502,8 @@ async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> BackupRes
         except OSError as exc:  # pragma: no cover - pruning is best effort
             log.warning("could not prune old backups in %s: %s", backup_dir, exc)
         log.info("Backup written to %s (%s)", result.path, format_size(result.size))
+        if copy_dir is not None:
+            await _copy_backup(db, Path(result.path), Path(copy_dir), keep)
     else:
         log.error("Backup to %s FAILED: %s", result.path, result.reason)
     try:
@@ -332,6 +513,25 @@ async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> BackupRes
     except Exception:  # noqa: BLE001 - recording the outcome must not mask the result
         log.exception("could not record backup result")
     return result
+
+
+async def _copy_backup(db: Database, src: Path, copy_dir: Path, keep: int) -> CopyResult:
+    try:
+        dest = await asyncio.to_thread(copy_to_dir, src, copy_dir, keep)
+        copy = CopyResult(time.time(), str(dest), True)
+        log.info("Backup copied to %s", dest)
+    except (BackupError, OSError) as exc:
+        copy = CopyResult(time.time(), str(copy_dir / src.name), False, str(exc))
+        log.warning("Could not copy backup to BACKUP_COPY_DIR %s: %s", copy_dir, exc)
+    try:
+        await db.set_meta(META_COPY_LAST, copy.to_json())
+    except Exception:  # noqa: BLE001
+        log.exception("could not record backup copy result")
+    return copy
+
+
+async def copy_state(db: Database) -> CopyResult | None:
+    return CopyResult.from_json(await db.get_meta(META_COPY_LAST))
 
 
 async def backup_state(db: Database) -> tuple[BackupResult | None, BackupResult | None]:
@@ -366,8 +566,14 @@ def format_age(seconds: float) -> str:
     return f"{seconds / 86400:.1f} days"
 
 
-def status_line(last: BackupResult | None, last_ok: BackupResult | None, now: float) -> str:
-    """One line for /arbiter status."""
+def status_line(
+    last: BackupResult | None,
+    last_ok: BackupResult | None,
+    now: float,
+    copy: CopyResult | None = None,
+) -> str:
+    """One line for /arbiter status. ``copy``: last BACKUP_COPY_DIR result (only passed when a
+    copy dir is configured)."""
 
     def when(r: BackupResult) -> str:
         return datetime.fromtimestamp(r.at, UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -387,4 +593,6 @@ def status_line(last: BackupResult | None, last_ok: BackupResult | None, now: fl
             line += " · ⚠ no successful backup yet"
         else:
             line += f" · ⚠ last successful backup is {format_age(now - last_ok.at)} old"
+    if copy is not None:
+        line += " · copy ✓" if copy.ok else f" · ⚠ copy failed: {copy.reason[:120]}"
     return line

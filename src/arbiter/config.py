@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     # tester bot). Empty in production.
     trusted_bot_ids: str = ""
     backup_keep: int = 7
+    # Optional second copy of every verified nightly backup (e.g. a NAS bind mount). Must exist.
+    backup_copy_dir: str | None = None
+    # Upper bound for `/arbiter cap <value>` (per-guild daily summon cap).
+    guild_daily_cap_max: int = 1000
 
     @field_validator(
         "dev_guild_id",
@@ -77,6 +81,7 @@ class Settings(BaseSettings):
         "selector_api_key",
         "selector_model",
         "heartbeat_path",
+        "backup_copy_dir",
         mode="before",
     )
     @classmethod
@@ -90,6 +95,20 @@ class Settings(BaseSettings):
     def _empty_keep_is_default(cls, v: Any) -> Any:
         if isinstance(v, str) and not v.strip():
             return 7
+        return v
+
+    @field_validator("guild_daily_cap_max", mode="before")
+    @classmethod
+    def _empty_cap_max_is_default(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return 1000
+        return v
+
+    @field_validator("guild_daily_cap_max")
+    @classmethod
+    def _positive_cap_max(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("GUILD_DAILY_CAP_MAX must be >= 1")
         return v
 
     @field_validator("display_timezone")
@@ -153,6 +172,10 @@ class Settings(BaseSettings):
     @property
     def backup_dir(self) -> Path:
         return Path(self.db_path).parent / "backups"
+
+    @property
+    def backup_copy_path(self) -> Path | None:
+        return Path(self.backup_copy_dir) if self.backup_copy_dir else None
 
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
