@@ -95,6 +95,24 @@ def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) ->
     return n_messages <= cfg.selector_skip_messages or n_tokens <= cfg.selector_skip_tokens
 
 
+_TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")
+_SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
+
+
+def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
+    """Cheap local intent check on the summon text (no AI): "tldr"/"tl;dr" -> tldr,
+    "summarize"/"summarise"/"summary"/"recap" -> summary. tldr wins if both appear."""
+    if _TLDR_WORDS.search(text):
+        return "tldr"
+    if _SUMMARY_WORDS.search(text):
+        return "summary"
+    return None
+
+
+# Arbiter header kinds that pick tighter/other output caps in auto mode.
+HEADER_LIMIT_KINDS = ("tldr", "summary")
+
+
 def message_tokens(m: StoredMessage) -> int:
     return prompts.estimate_tokens(m.content) + 6
 
@@ -485,8 +503,12 @@ class Pipeline:
         names: Mapping[int, str],
         on_header: HeaderHook | None = None,
         max_tokens: int = 400,
+        honour_header_kind: bool = False,
     ) -> tuple[dict[str, Any] | None, str, str | None]:
-        """Stream the arbiter. Returns (header, filtered body, early_result_from_hook)."""
+        """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
+
+        With ``honour_header_kind`` (auto mode), a header kind of tldr/summary switches the
+        output caps to that kind's limits (SPEC §3.3)."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         throttle = EditThrottle(
             self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
@@ -495,6 +517,15 @@ class Pipeline:
         header: dict[str, Any] | None = None
         header_done = False
         limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
+
+        def effective(h: dict[str, Any] | None) -> str:
+            hk = (h or {}).get("kind")
+            if hk == "clarify":
+                return "clarify"
+            if honour_header_kind and hk in HEADER_LIMIT_KINDS:
+                return str(hk)
+            return limits_kind
+
         gen = self.arbiter.stream(messages, max_tokens=max_tokens)
         try:
             async for chunk in gen:
@@ -505,6 +536,7 @@ class Pipeline:
                         continue
                     header_done = True
                     header = parse_header(buf)[0] if state == "complete" else None
+                    limits = LIMITS_BY_KIND.get(effective(header), limits)
                     if header is not None and on_header is not None:
                         early = await on_header(header)
                         if early is not None:
@@ -523,9 +555,7 @@ class Pipeline:
             early = await on_header(header)
             if early is not None:
                 return header, "", early
-        kind = limits_kind
-        if header is not None and header.get("kind") == "clarify":
-            kind = "clarify"
+        kind = effective(header)
         return (
             header,
             filter_output(
@@ -634,6 +664,11 @@ class Pipeline:
         skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
 
         mode = "auto" if req.mode == "ask" else req.mode
+        # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
+        # in the skip path this is the only intent signal before the arbiter call.
+        kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
+        if skip and kw_mode is not None:
+            mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
         if not skip:
@@ -645,6 +680,8 @@ class Pipeline:
                 )
                 sel, ids = None, []
                 selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+                if kw_mode is not None:
+                    mode = kw_mode
             if sel is not None:
                 topic = topic or sel.topic or None
                 if ids:
@@ -653,9 +690,11 @@ class Pipeline:
                 else:
                     selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
                 if req.mode == "ask":
-                    if (
-                        sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
-                    ) and not req.clarified:
+                    unsure = sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
+                    if unsure and kw_mode is not None:
+                        # The words said tldr/summary even if the selector wasn't sure.
+                        sel.intent, unsure = kw_mode, False
+                    if unsure and not req.clarified:
                         return PipelineResult(CLARIFY_DEFAULT, "clarify", selector_skipped=False)
                     if sel.intent == "recall":
                         return await self.recall(req, progress, query=req.text)
@@ -752,6 +791,7 @@ class Pipeline:
             names=names,
             on_header=on_header,
             max_tokens=500 if mode == "summary" else 350,
+            honour_header_kind=mode == "auto",
         )
         if early is not None:
             v = cache_hit["v"]
@@ -760,6 +800,8 @@ class Pipeline:
             )
 
         kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
+        if kind in HEADER_LIMIT_KINDS:
+            kind = "answer"
         if kind == "clarify":
             if req.clarified:
                 kind = "answer"
@@ -1047,6 +1089,7 @@ __all__ = [
     "SummonRequest",
     "build_fts_query",
     "import_notice",
+    "keyword_intent",
     "parse_header",
     "parse_selector_output",
     "should_skip_selector",

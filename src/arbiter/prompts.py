@@ -175,7 +175,8 @@ Never ping anyone. No preamble, no hedging, no emojis except the leading one spe
 OUTPUT FORMAT (strict):
 Line 1: a compact single-line JSON header, exactly like:
 {{"kind":"verdict","winner":"<display name or null>","ids":[<short ids you based this on>]}}
-("kind" is one of verdict, answer, clarify.) Do not pretty-print or fence it.
+("kind" is one of verdict, answer, clarify; in auto mode also tldr or summary.)
+Do not pretty-print or fence it.
 Then, on the following lines, the reply text for the channel ({{limit}}).
 
 {_SAFETY}"""
@@ -198,7 +199,9 @@ ARBITER_AUTO = (
     + """
 
 TASK: Infer what the summoner wants from their request and the chat: a verdict, an answer to a
-question, a tl;dr or a summary. If it is genuinely unclear what to rule on, reply with kind
+question, a tl;dr or a summary. For a tl;dr use header kind "tldr" and reply with ONE line of at
+most 200 characters starting with "📝 ". For a summary use header kind "summary" and reply in at
+most 5 short lines and 600 characters. If it is genuinely unclear what to rule on, reply with kind
 "clarify" and ONE short question (e.g. "What should I rule on?"). If the question is about older
 history than the data shows, say so in one line and suggest `/recall <question>`.
 State the time span you based your answer on when it is not obvious

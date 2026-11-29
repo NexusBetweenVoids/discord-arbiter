@@ -17,6 +17,7 @@ from arbiter.pipeline import (
     SelectorError,
     SummonRequest,
     header_state,
+    keyword_intent,
     parse_header,
     parse_selector_output,
     should_skip_selector,
@@ -607,3 +608,99 @@ async def test_alias_slip_keeps_selector_result(db, clock):
         r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("x"), Rec())
         assert r.selected_ids == [101, 102] and r.selector_skipped is False
         clock.advance(3600)
+
+
+# ---------------------------------------------------------------- tldr/summary caps (intent)
+LONG = "📝 " + "Kim and Bob argue about pineapple on pizza, " * 8
+
+
+def _long_lines(n=8):
+    return "\n".join(f"line {i}: " + "x" * 120 for i in range(n))
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("tldr", "tldr"),
+        ("TL;DR please", "tldr"),
+        ("give me a tl;dr of the pizza thing", "tldr"),
+        ("summarize", "summary"),
+        ("summarise this", "summary"),
+        ("quick summary?", "summary"),
+        ("recap pls", "summary"),
+        ("who's right?", None),
+        ("tldrx", None),
+    ],
+)
+def test_keyword_intent(text, expected):
+    assert keyword_intent(text) == expected
+
+
+async def test_skip_path_tldr_mention_gets_tldr_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(LONG + "\nsecond line")])
+    r = await make(db, clock, arbiter=arb).run(req("tldr"), Rec())
+    assert r.selector_skipped is True and r.kind == "answer"
+    assert "\n" not in r.text and len(r.text) <= 200
+    assert "ONE-line" in arb.calls[0]["messages"][0]["content"]
+
+
+async def test_skip_path_summarize_mention_gets_summary_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, arbiter=arb).run(req("summarize"), Rec())
+    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+    assert "at most 5 short" in arb.calls[0]["messages"][0]["content"]
+
+
+async def test_auto_mode_honours_header_kind_caps(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(LONG + "\nmore", kind="tldr")])
+    r = await make(db, clock, arbiter=arb).run(req("what's going on here, in short?"), Rec())
+    assert r.kind == "answer" and "\n" not in r.text and len(r.text) <= 200
+    assert await db.last_verdict(CHAN_A) is None
+
+
+async def test_header_kind_cannot_loosen_verdict_caps(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="verdict")])
+    arb = FakeLLM([answer_reply(_long_lines(), kind="summary")])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    assert r.text.count("\n") <= 2 and len(r.text) <= 450
+
+
+@pytest.mark.parametrize("intent", ["tldr", "summary"])
+async def test_selector_path_intent_caps(db, clock, intent):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent=intent)])
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("so?"), Rec())
+    lines, chars = (1, 200) if intent == "tldr" else (5, 600)
+    assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
+
+
+async def test_selector_unsure_but_keyword_says_tldr(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(intent="unclear", confidence=0.1)])
+    arb = FakeLLM([answer_reply(LONG)])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("tldr"), Rec())
+    assert r.kind == "answer" and len(r.text) <= 200
+
+
+async def test_selector_failure_falls_back_to_keyword_mode(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM(["not json"])
+    arb = FakeLLM([answer_reply(_long_lines())])
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("summarize"), Rec())
+    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+
+
+@pytest.mark.parametrize("mode,lines,chars", [("tldr", 1, 200), ("summary", 5, 600)])
+@pytest.mark.parametrize("header_kind", ["answer", "verdict", "summary", "tldr"])
+async def test_slash_commands_enforce_caps(db, clock, mode, lines, chars, header_kind):
+    await seed_dispute(db)
+    arb = FakeLLM([answer_reply(_long_lines(), kind=header_kind)])
+    r = await make(db, clock, arbiter=arb).run(req("", mode=mode), Rec())
+    assert r.kind == "answer"
+    assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
+    assert await db.last_verdict(CHAN_A) is None
