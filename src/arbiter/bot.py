@@ -119,6 +119,7 @@ class ArbiterBot(discord.Client):
             model=settings.effective_selector_model,
             timeout=settings.llm_timeout_seconds,
             provider_prefs=settings.provider_prefs,
+            reasoning=settings.reasoning,
         )
         same = (
             settings.effective_selector_base_url == settings.llm_base_url
@@ -135,6 +136,7 @@ class ArbiterBot(discord.Client):
                 model=settings.llm_model,
                 timeout=settings.llm_timeout_seconds,
                 provider_prefs=settings.provider_prefs,
+                reasoning=settings.reasoning,
             )
         )
         self.pipeline = Pipeline(

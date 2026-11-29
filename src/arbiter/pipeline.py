@@ -20,12 +20,20 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from arbiter import prompts
 from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
-from arbiter.llm import ChatModel, LLMError
+from arbiter.llm import CallInfo, ChatModel, LLMError
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 
 log = logging.getLogger(__name__)
 
 CLARIFY_TTL_SECONDS = 300
+# Model budgets. Our output filter enforces the visible length (≤600 chars), so these only need
+# to be generous enough that reasoning tokens / a JSON header never truncate an answer.
+ARBITER_MAX_TOKENS = 1200
+SUMMARY_MAX_TOKENS = 1600
+ALIAS_HEADER_TOKENS = 300
+SELECTOR_MAX_TOKENS = 4000
+RECALL_PLANNER_MAX_TOKENS = 800
+RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
 CLARIFY_DEFAULT = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
@@ -280,6 +288,21 @@ def header_state(buf: str) -> str:
     return "complete"
 
 
+_SENTENCE_END = re.compile(r"[.!?…](?:[\"'”’)\]]*)(?=\s|$)")
+
+
+def trim_to_sentence(text: str) -> str:
+    """Cut a length-truncated reply back to its last complete sentence (never post a
+    fragment). Without any sentence end, mark the cut with an ellipsis instead."""
+    t = text.rstrip()
+    if not t:
+        return t
+    ends = list(_SENTENCE_END.finditer(t))
+    if ends:
+        return t[: ends[-1].end()].rstrip()
+    return t.rstrip(" ,;:—–-") + "…"
+
+
 def mark_already_ruled(text: str) -> str:
     lines = text.split("\n")
     if ALREADY_RULED.strip() not in lines[0]:
@@ -502,23 +525,19 @@ class Pipeline:
         allowed_urls: set[str],
         names: Mapping[int, str],
         on_header: HeaderHook | None = None,
-        max_tokens: int = 400,
+        max_tokens: int = ARBITER_MAX_TOKENS,
         honour_header_kind: bool = False,
         internal_ids: Iterable[str] = (),
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
 
         With ``honour_header_kind`` (auto mode), a header kind of tldr/summary switches the
-        output caps to that kind's limits (SPEC §3.3)."""
+        output caps to that kind's limits (SPEC §3.3). An empty or length-truncated reply is
+        retried once with reasoning off and twice the budget; a reply that is still cut off
+        is trimmed back to its last complete sentence."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        throttle = EditThrottle(
-            self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
-        )
-        buf = ""
-        header: dict[str, Any] | None = None
-        header_done = False
-        limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
         internal_ids = set(internal_ids)
+        base_limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
 
         def effective(h: dict[str, Any] | None) -> str:
             hk = (h or {}).get("kind")
@@ -528,55 +547,82 @@ class Pipeline:
                 return str(hk)
             return limits_kind
 
-        gen = self.arbiter.stream(messages, max_tokens=max_tokens)
-        try:
-            async for chunk in gen:
-                buf += chunk
-                if not header_done:
-                    state = header_state(buf)
-                    if state == "pending":
-                        continue
-                    header_done = True
-                    header = parse_header(buf)[0] if state == "complete" else None
-                    limits = LIMITS_BY_KIND.get(effective(header), limits)
-                    if header is not None and on_header is not None:
-                        early = await on_header(header)
-                        if early is not None:
-                            return header, "", early
-                if throttle.ready(self.monotonic()):
-                    _, body = parse_header(buf)
-                    partial = filter_output(
-                        body,
-                        limits,
-                        allowed_urls=allowed_urls,
-                        names=names,
-                        internal_ids=internal_ids,
-                        final=True,
-                    )
-                    if partial:
-                        await progress.partial(partial + " ▌")
-        finally:
-            aclose = getattr(gen, "aclose", None)
-            if aclose is not None:
-                await aclose()
-        header, body = parse_header(buf)
-        if header is not None and not header_done and on_header is not None:
-            early = await on_header(header)
-            if early is not None:
-                return header, "", early
-        kind = effective(header)
-        return (
-            header,
-            filter_output(
+        def finish(body: str, h: dict[str, Any] | None) -> str:
+            return filter_output(
                 body,
-                LIMITS_BY_KIND.get(kind, limits),
+                LIMITS_BY_KIND.get(effective(h), base_limits),
                 allowed_urls=allowed_urls,
                 names=names,
                 internal_ids=internal_ids,
                 final=True,
-            ),
-            None,
-        )
+            )
+
+        async def attempt(
+            budget: int, reasoning_off: bool
+        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo]:
+            info = CallInfo()
+            throttle = EditThrottle(
+                self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
+            )
+            buf = ""
+            header: dict[str, Any] | None = None
+            header_done = False
+            limits = base_limits
+            gen = self.arbiter.stream(
+                messages, max_tokens=budget, reasoning_off=reasoning_off, info=info
+            )
+            try:
+                async for chunk in gen:
+                    buf += chunk
+                    if not header_done:
+                        state = header_state(buf)
+                        if state == "pending":
+                            continue
+                        header_done = True
+                        header = parse_header(buf)[0] if state == "complete" else None
+                        limits = LIMITS_BY_KIND.get(effective(header), limits)
+                        if header is not None and on_header is not None:
+                            early = await on_header(header)
+                            if early is not None:
+                                return header, "", early, info
+                    if throttle.ready(self.monotonic()):
+                        _, body = parse_header(buf)
+                        partial = filter_output(
+                            body,
+                            limits,
+                            allowed_urls=allowed_urls,
+                            names=names,
+                            internal_ids=internal_ids,
+                            final=True,
+                        )
+                        if partial:
+                            await progress.partial(partial + " ▌")
+            finally:
+                aclose = getattr(gen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+            header, body = parse_header(buf)
+            if header is not None and not header_done and on_header is not None:
+                early = await on_header(header)
+                if early is not None:
+                    return header, "", early, info
+            return header, body, None, info
+
+        header, body, early, info = await attempt(max_tokens, False)
+        if early is not None:
+            return header, "", early
+        if info.truncated or not finish(body, header):
+            log.warning(
+                "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
+                "truncated" if info.truncated else "empty",
+                info.reasoning_tokens,
+            )
+            header, body, early, info = await attempt(max_tokens * RETRY_BUDGET_FACTOR, True)
+            if early is not None:
+                return header, "", early
+        if info.truncated:
+            body = trim_to_sentence(body)
+        return header, finish(body, header), None
 
     async def find_cached_verdict(
         self, channel_id: int, ids: Iterable[int]
@@ -847,7 +893,8 @@ class Pipeline:
             allowed_urls=allowed_urls,
             names=names,
             on_header=on_header,
-            max_tokens=(500 if mode == "summary" else 350) + (200 if skip else 0),
+            max_tokens=(SUMMARY_MAX_TOKENS if mode == "summary" else ARBITER_MAX_TOKENS)
+            + (ALIAS_HEADER_TOKENS if skip else 0),
             honour_header_kind=mode == "auto",
             internal_ids=rendered.short_to_id.keys(),
         )
@@ -1009,7 +1056,9 @@ class Pipeline:
             {"role": "user", "content": prompts.data_block(payload)},
         ]
         try:
-            raw = await self.selector.complete(messages, json_mode=True, max_tokens=400)
+            raw = await self.selector.complete(
+                messages, json_mode=True, max_tokens=RECALL_PLANNER_MAX_TOKENS
+            )
             return RecallPlan.model_validate(extract_json_object(raw))
         except (SelectorError, ValidationError) as exc:
             log.warning(

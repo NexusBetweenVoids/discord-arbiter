@@ -29,6 +29,7 @@ services:
       # empty = default {"data_collection": "deny"}; "{}" = send no provider prefs
       OPENROUTER_PROVIDER_PREFS: ${OPENROUTER_PROVIDER_PREFS:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      LLM_REASONING: ${LLM_REASONING:-off}
       CONTEXT_WINDOW_HOURS: ${CONTEXT_WINDOW_HOURS:-24}
       IMPORT_FULL_HISTORY: ${IMPORT_FULL_HISTORY:-true}
       RECALL_MAX_TOKENS: ${RECALL_MAX_TOKENS:-15000}

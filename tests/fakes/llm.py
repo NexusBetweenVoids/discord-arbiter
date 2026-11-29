@@ -7,7 +7,17 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from arbiter.llm import LLMError
+from arbiter.llm import CallInfo, LLMError
+
+
+@dataclass
+class Resp:
+    """A scripted response with an explicit finish reason (e.g. "length" = cut off)."""
+
+    text: str
+    finish_reason: str = "stop"
+    reasoning_tokens: int | None = None
+
 
 Responder = Callable[[list[dict[str, str]]], str]
 
@@ -25,7 +35,7 @@ class FakeLLM:
     # Re-emit a leading JSON header pretty-printed over several lines (as real models may).
     multiline_headers: bool = False
 
-    def _next(self, messages: list[dict[str, str]]) -> str:
+    def _next(self, messages: list[dict[str, str]], info: CallInfo | None = None) -> str:
         if self.responses:
             r = self.responses.pop(0)
         elif self.default is not None:
@@ -35,20 +45,54 @@ class FakeLLM:
         if isinstance(r, BaseException):
             raise r
         out = r(messages) if callable(r) else r
+        finish, reasoning = "stop", None
+        if isinstance(out, Resp):
+            out, finish, reasoning = out.text, out.finish_reason, out.reasoning_tokens
+        if info is not None:
+            info.finish_reason = finish
+            info.reasoning_tokens = reasoning
         if self.multiline_headers and out.lstrip().startswith("{"):
             obj, end = json.JSONDecoder().raw_decode(out.lstrip())
             out = json.dumps(obj, indent=2) + out.lstrip()[end:]
         return out
 
     async def complete(
-        self, messages: Any, *, json_mode: bool = False, max_tokens: int = 400
+        self,
+        messages: Any,
+        *,
+        json_mode: bool = False,
+        max_tokens: int = 400,
+        reasoning_off: bool = False,
+        info: CallInfo | None = None,
     ) -> str:
-        self.calls.append({"kind": "complete", "messages": list(messages), "json": json_mode})
-        return self._next(list(messages))
+        self.calls.append(
+            {
+                "kind": "complete",
+                "messages": list(messages),
+                "json": json_mode,
+                "max_tokens": max_tokens,
+                "reasoning_off": reasoning_off,
+            }
+        )
+        return self._next(list(messages), info)
 
-    async def stream(self, messages: Any, *, max_tokens: int = 400) -> AsyncIterator[str]:
-        self.calls.append({"kind": "stream", "messages": list(messages)})
-        text = self._next(list(messages))
+    async def stream(
+        self,
+        messages: Any,
+        *,
+        max_tokens: int = 400,
+        reasoning_off: bool = False,
+        info: CallInfo | None = None,
+    ) -> AsyncIterator[str]:
+        self.calls.append(
+            {
+                "kind": "stream",
+                "messages": list(messages),
+                "max_tokens": max_tokens,
+                "reasoning_off": reasoning_off,
+            }
+        )
+        text = self._next(list(messages), info)
         for i in range(0, len(text), self.chunk):
             yield text[i : i + self.chunk]
 

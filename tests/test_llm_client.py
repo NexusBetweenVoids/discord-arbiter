@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
-from arbiter.llm import LLMClient, LLMError
+from arbiter.llm import CallInfo, LLMClient, LLMError, reasoning_param
 
 from .fakes.openai_server import FakeOpenAIServer
 
@@ -138,4 +140,79 @@ async def test_pipeline_end_to_end_over_http(db, clock):
     assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins")
     assert srv.requests[-1]["stream"] is True and srv.requests[-1]["temperature"] == 0
     await llm.aclose()
+    await srv.stop()
+
+
+# ---------------------------------------------------------------- reasoning control / usage
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("off", {"effort": "none"}),
+        ("", {"effort": "none"}),
+        ("minimal", {"effort": "minimal", "exclude": True}),
+        ("LOW", {"effort": "low", "exclude": True}),
+        ("256", {"max_tokens": 256, "exclude": True}),
+        ("default", None),
+    ],
+)
+def test_reasoning_param(value, expected):
+    assert reasoning_param(value) == expected
+
+
+def test_reasoning_param_rejects_garbage():
+    with pytest.raises(ValueError):
+        reasoning_param("lots")
+
+
+async def test_reasoning_is_sent_and_can_be_forced_off(server):
+    c = client(server.url, reasoning={"effort": "low", "exclude": True})
+    await c.complete([{"role": "user", "content": "a"}])
+    assert server.requests[-1]["reasoning"] == {"effort": "low", "exclude": True}
+    await c.complete([{"role": "user", "content": "a"}], reasoning_off=True)
+    assert server.requests[-1]["reasoning"] == {"effort": "none"}
+    _ = [x async for x in c.stream([{"role": "user", "content": "a"}], reasoning_off=True)]
+    assert server.requests[-1]["reasoning"] == {"effort": "none"}
+    assert server.requests[-1]["stream_options"] == {"include_usage": True}
+    await c.aclose()
+    d = client(server.url, reasoning=None)
+    await d.complete([{"role": "user", "content": "a"}])
+    assert "reasoning" not in server.requests[-1]
+    await d.aclose()
+
+
+LENGTH_USAGE = {
+    "prompt_tokens": 9000,
+    "completion_tokens": 350,
+    "total_tokens": 9350,
+    "completion_tokens_details": {"reasoning_tokens": 330},
+}
+
+
+async def test_finish_reason_and_usage_reported_and_logged(caplog):
+    srv = FakeOpenAIServer(
+        [
+            {
+                "response": "Sol's strongest point was",
+                "finish_reason": "length",
+                "usage": LENGTH_USAGE,
+            }
+        ]
+    )
+    url = await srv.start()
+    c = client(url)
+    caplog.set_level(logging.DEBUG, logger="arbiter.llm")
+    info = CallInfo()
+    await c.complete([{"role": "user", "content": "x"}], info=info)
+    assert info.finish_reason == "length" and info.truncated
+    assert (info.prompt_tokens, info.completion_tokens, info.reasoning_tokens) == (9000, 350, 330)
+    sinfo = CallInfo()
+    text = "".join([x async for x in c.stream([{"role": "user", "content": "x"}], info=sinfo)])
+    assert text == "Sol's strongest point was"
+    assert sinfo.finish_reason == "length" and sinfo.reasoning_tokens == 330
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2 and all("finish_reason=length" in r.getMessage() for r in warnings)
+    assert any("reasoning=330" in r.getMessage() for r in caplog.records if r.levelno == 10)
+    # never any message content in these log lines
+    assert not any("strongest" in r.getMessage() for r in caplog.records)
+    await c.aclose()
     await srv.stop()
