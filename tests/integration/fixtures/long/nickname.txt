@@ -1,0 +1,43 @@
+# Scenario (f): planning a game night; everyone calls Bobby "Bobs" or "B". Bobby himself says he
+# will bring the projector, four controllers and his chili. Kenji gets it wrong once (snacks) and
+# Bobby corrects him, so a careful answer needs Bobby's own words.
+# Format: <tag>|<Speaker>: <text>.
+nick|Wren: game night at mine on Friday, who's bringing what? I've got the couch, the TV and enough chairs for six
+nick|Bobby: I'll bring the projector so we can do Mario Kart on the big wall, plus four controllers, and I'm making my chili
+nick|Mara: Bobs the chili is the only reason I'm coming, no offence to the games
+nick|Kenji: wait is B bringing the switch dock too or just the controllers
+nick|Bobby: just the controllers, Wren has a dock
+nick|Tash: Bobs your chili last time was so spicy that Priya cried, can you do a mild pot as well
+nick|Bobby: no promises, the chili is an artistic vision
+nick|Priya: I did not cry, my eyes were watering, it's different
+nick|Sol: lol Bobs and the artistic vision. B, how many people does the chili feed
+nick|Bobby: like eight, it's a big pot. I'll bring bowls too because Wren never has enough bowls
+nick|Wren: I have plenty of bowls! I have four bowls
+nick|Mara: four bowls for six people Wren
+nick|Tash: what games are we doing besides Mario Kart? I vote Jackbox, everyone can play on their phones
+nick|Kenji: Mario Party! it's the best friendship-ending game ever made
+nick|Bobby: honestly Jackbox is better than Mario Party, Mario Party is just a dice game with extra steps, fight me
+nick|Kenji: B you are so wrong, Mario Party is skill. mostly. sometimes
+nick|Sol: it's 90% luck Kenji, Bobs is right about this one
+nick|Priya: Jackbox is better for six people, Mario Party only takes four players anyway
+nick|Kenji: fine, Jackbox first, Mario Party if B loses at Jackbox and wants revenge
+nick|Mara: Bobs never loses at Quiplash, he's way too funny, it's unfair
+nick|Wren: what time is everyone getting there? I'm thinking 7
+nick|Tash: 7 is fine, I'll bring drinks and a bag of ice
+nick|Kenji: so Bobs is bringing snacks right? I'm not bringing anything then
+nick|Bobby: Kenji I literally said projector, controllers and chili. I'm not doing snacks. bring snacks
+nick|Kenji: ugh fine, I'll get chips and the good dip
+nick|Priya: I'll bring dessert, maybe a cheesecake if the bakery has one
+nick|Sol: I'll bring the HDMI cable for the projector, B's cable is the one that only works if you hold it at an angle
+nick|Bobby: my cable works perfectly as long as nobody breathes near it
+nick|Mara: the Bobs cable experience, we all remember the last movie night
+nick|Wren: so the list: Bobs has projector, 4 controllers, chili and bowls. Tash drinks and ice. Kenji chips and dip. Priya dessert. Sol the HDMI cable. Mara?
+nick|Mara: I'll bring the cat. kidding. I'll bring a salad so there's one vegetable in the building
+nick|Tash: Mara bringing the only vegetable, a hero
+nick|Kenji: chili has beans, beans are vegetables
+nick|Priya: beans are legumes Kenji
+nick|Kenji: legumes are vegetables with ambition
+nick|Bobby: I'm also going to set up the projector early, like 6:30, so Wren don't move the couch until I get there
+nick|Wren: noted, the couch stays exactly where it is until B arrives
+nick|Sol: Bobs in charge of interior design now
+nick|Bobby: someone has to be

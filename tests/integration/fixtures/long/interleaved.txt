@@ -1,0 +1,154 @@
+# Scenario (a): one evening in a gaming group chat, three overlapping arguments plus banter.
+# Format: <tag>|<Speaker>: <text>. Tags: gpu, elden, lan, misc. Lines starting with # are comments.
+# The tag is never posted; the test uses it to check which messages a verdict was based on.
+lan|Wren: ok weekend LAN planning, where are we doing it this time? last time at Kenji's apartment the breaker tripped twice and we lost the whole AoE2 match
+misc|Tash: lmao the breaker. I still have flashbacks of that 50 minute Age of Empires game just vanishing mid-castle-age
+lan|Bobby: my garage. it's free, there are two separate circuits out there since my dad wired up the workshop, and there's parking on the driveway for like four cars
+elden|Kenji: unrelated but I FINALLY beat Messmer last night after 60-something tries and I'm still mad about it. that DLC is just not fair, the second phase is pure visual noise
+misc|Sol: 60 tries is crazy, did you at least get a clip of the kill
+elden|Kenji: no because obs crashed at the exact moment he died, the universe hates me
+lan|Wren: Bobby's garage has no heating though. it's going to be like 4 degrees on saturday night, we'd be gaming in gloves
+lan|Bobby: I have two space heaters, it was fine in October
+lan|Wren: in October it was 15 degrees outside lol
+misc|Mara: who's ordering food tonight, I'm starving and I refuse to cook after this week
+misc|Tash: thai place on 5th? the green curry there slaps and they're fast
+misc|Mara: thai works, put me down for pad see ew
+elden|Sol: Kenji the Messmer fight is completely fair once you stop rolling into the fire swings. you're supposed to roll toward him, not away, every single delayed attack has a tell
+elden|Kenji: "completely fair" says the guy who summoned Ansbach and the mimic tear for every boss
+elden|Sol: spirit ashes are a game mechanic, not cheating. the game literally gives them to you
+misc|Dex: lol here we go again with the spirit ash discourse
+lan|Mara: what about my place? no wait, my landlord would kill me if eight people showed up with towers at 9pm
+lan|Wren: honestly I think we should just rent the room at the Eastside community hall. it's 60 bucks for the whole Saturday, split eight ways that's 7.50 each, it has proper heating, a kitchen, tables, and a dedicated 32 amp circuit because they do events there
+lan|Bobby: 60 bucks to sit in a room with fluorescent lights and a mandatory 11pm closing time? hard pass
+lan|Wren: is it 11? I thought they said midnight
+gpu|Dex: ok separate question because my 2070 Super is finally dying, the fans are making a noise like a dentist drill. what's the best card for 1440p right now, I'm thinking 5070 Ti
+gpu|Priya: 9070 XT, not even close for the money. same 16GB of VRAM, basically the same raster performance at 1440p, and it's like 150 cheaper where I live
+gpu|Dex: but DLSS 4 though. the transformer model is genuinely better than FSR, and multi frame gen is huge for the high refresh monitor I have
+gpu|Tash: Dex has been saying "my card is dying" for two years and it's still alive
+gpu|Dex: it's REALLY dying this time, it artifacts in Cyberpunk now, green squares everywhere
+gpu|Priya: FSR 4 closed most of that gap, Digital Foundry put it somewhere between DLSS 3 and DLSS 4 in quality. and you don't need frame gen at 1440p with either card, both do 100+ fps native in most games
+gpu|Mara: wait is the 9070 XT the one that had the melting connector stuff
+gpu|Priya: no that's the 5090 with the 12VHPWR thing, most 9070 XT models just use normal 8-pin connectors
+elden|Kenji: the problem isn't the tells, it's that the DLC scaling went insane. you have to collect scadutree fragments just so bosses don't two-shot you. that's not difficulty, that's a hidden level requirement
+elden|Sol: it's literally the same thing as leveling up in the base game, just a separate number. you find fragments by exploring, which is the whole point of the map
+misc|Bobby: did anyone else see that the new Deadlock patch removed the hero I mained, I'm devastated
+misc|Dex: rip Bobby's main, 2026-2026
+lan|Wren: just checked, the hall closes at midnight on Saturdays, and we can get in at 10am. that's 14 hours of gaming with heating and a real network jack from the building
+lan|Bobby: the network in public buildings is always locked down though, half the ports will be blocked and we can't host anything
+lan|Wren: we bring our own switch anyway, we just need power and tables. nobody is playing over the building wifi
+gpu|Dex: I play a lot of Cyberpunk and Alan Wake 2 though, path tracing on AMD is still way worse. on the 9070 XT path tracing is like 40% slower than the 5070 Ti
+gpu|Priya: sure, path tracing is the one place Nvidia still wins clearly. but you're paying 150 extra for a feature you'll use in two games, and you'll turn it off anyway because 45 fps with path tracing feels awful on a 165Hz monitor
+gpu|Dex: I will NOT turn it off, path tracing in Cyberpunk is the best looking thing in gaming right now
+gpu|Sol: Dex buying a GPU for exactly one game he's already finished three times
+gpu|Dex: four times actually, I'm doing a netrunner build now
+elden|Tash: I'm with Kenji honestly, the DLC is hard in a way the base game wasn't. I bounced off Rellana like 30 times before I found out there was a fragment cave I'd skipped
+elden|Sol: that's an exploration problem not a difficulty problem
+elden|Kenji: "you didn't explore enough so the game punishes you with an impossible boss" is a design problem, Sol
+misc|Mara: food order is in, 40 min, Tash you owe me 14 for the curry
+misc|Tash: sending it now, thank you queen
+gpu|Priya: here are the numbers from the review I keep linking, 1440p ultra, average of 25 games: 9070 XT 112 fps, 5070 Ti 116 fps. that's a 3.5% difference for about 20% more money. ray tracing average across their RT suite: 9070 XT 71 fps, 5070 Ti 79 fps
+gpu|Mara: that's really not much of a difference? I thought Nvidia was way ahead
+gpu|Priya: they were last generation. RDNA 4 fixed a lot, the RT cores are way better than on the 7000 series
+gpu|Dex: averages hide stuff though. look at the 1% lows in Alan Wake and Black Myth Wukong, nvidia is way smoother there
+gpu|Priya: the 1% lows are within 5% in that same review, I literally checked before typing this
+gpu|Dex: ok but resale value. nvidia cards hold their value way better, I sold my 1080 for 200 bucks after five years
+gpu|Priya: you're arguing about resale value of a card you said you'd use for five years. that 150 now is worth more than maybe 50 more when you sell it in 2031
+gpu|Kenji: Priya out here doing GPU financial planning
+lan|Mara: whatever we pick, can we please not do it at Tash's place again, the stairs to that basement are a death trap when you carry a 20kg tower
+lan|Tash: hey my basement is cozy. also free. also has a fridge
+lan|Wren: Tash your basement has exactly one outlet and it's behind the washing machine
+lan|Tash: power strips exist Wren
+lan|Wren: eight gaming PCs and four monitors on one 16A outlet through power strips is how houses burn down
+misc|Bobby: lol Wren the electrician has entered the chat
+elden|Sol: like be honest, how many of you actually used the scadutree blessing system properly before complaining. it's +5% damage and damage negation per level, by level 10 the bosses are reasonable
+elden|Kenji: I was at blessing 12 for Messmer and he still took 70% of my health with one combo
+elden|Sol: what armor were you wearing though
+elden|Kenji: ...the raging wolf set
+elden|Sol: so you were wearing a medium-light armor with like 30% physical negation and complaining that fire damage hurt. Messmer is fire, wear the fire resistance talisman and some heavier stuff and he's way more manageable
+elden|Tash: ok Sol has a point about the armor though Kenji
+elden|Kenji: I'm not going to switch my drip for a boss fight, I have standards
+misc|Dex: Kenji's drip over survival, respect
+gpu|Dex: what about drivers? AMD drivers have been a mess for years, I remember the 5700 XT black screen saga
+gpu|Priya: that was 2019, Dex. Adrenalin has been stable for ages now, and Nvidia had their own broken driver run this year with the black screen issues on the 50 series
+gpu|Mara: I had a 6800 XT for three years and literally never had a driver problem fwiw
+gpu|Dex: one anecdote isn't data, Mara
+gpu|Mara: your 5700 XT story is also one anecdote lmao
+misc|Sol: get rekt Dex
+gpu|Dex: fine but the 5070 Ti is also way more efficient, 300W vs 304W board power or whatever, and the coolers are quieter
+gpu|Priya: you just said 300 vs 304, that's the same number. and noise depends on the specific card model, not the chip. the Sapphire Pulse 9070 XT is one of the quietest cards this generation
+lan|Bobby: real question about the hall, can we bring our own food and drinks? and is there wifi for people who want to download updates the day of, because someone ALWAYS has a 40GB update
+lan|Wren: yes to food, they have a kitchen with a fridge and a microwave. no alcohol though, it's a council building
+lan|Bobby: no alcohol at a LAN party. absolutely not, that's the whole reason we do it at someone's house
+lan|Wren: you drank one beer the entire last LAN Bobby, you spent the whole night drinking energy drinks
+lan|Bobby: it's about the principle
+misc|Tash: Bobby defending his constitutional right to one beer
+elden|Kenji: also can we talk about Radahn's second phase in the final fight. the holy light explosions cover the entire screen, you literally can't see his sword half the time
+elden|Sol: that one I'll give you, the final boss phase two is overtuned and the visual noise is real. even FromSoft nerfed it in a patch
+elden|Kenji: THANK YOU. so you admit the DLC is too hard
+elden|Sol: I admit one phase of one boss is overtuned. that doesn't make the whole DLC too hard. Bayle, Rellana, Midra, Romina, those are all fair fights
+elden|Tash: Romina is fair? the rot clouds stack up forever
+elden|Sol: Romina is fair if you don't stand in the rot clouds Tash, that's kind of the point of the rot clouds
+misc|Mara: lol Sol is just going "get good" in a fancier way
+elden|Sol: I'm going "learn the boss" which is literally what every souls game is about
+gpu|Dex: ok what about the people who say 12GB is enough and you don't need 16. could I get a 5070 instead and save even more?
+gpu|Priya: no, 12GB is already limiting at 1440p with ultra textures in some games. Indiana Jones and the Great Circle eats more than 12GB with path tracing on. both the cards we're arguing about have 16, which is the right amount
+gpu|Mara: the 5070 has 12? that's sad for that price
+gpu|Priya: yes, that's why it's a bad buy, and the 9070 non-XT with 16GB is the better card at that price point too
+gpu|Dex: ok so it's between the 9070 XT at 649 and the 5070 Ti at 799 here
+gpu|Priya: 150 difference. and the 9070 XT matches it in raster, loses by ~10% in RT, and you said you mostly play at 1440p high refresh, which is a raster scenario for 95% of games
+lan|Mara: can we just vote? Bobby's garage, Wren's hall, Tash's death basement
+lan|Tash: please stop calling it the death basement
+lan|Kenji: I vote hall honestly, after last time I don't trust any residential wiring with eight gaming PCs
+lan|Bobby: traitor
+lan|Sol: hall. heating and a kitchen beats free
+lan|Bobby: I'll put the space heaters on their own circuit, I'll even run an extension from the house
+lan|Wren: Bobby you just described a fire hazard as a selling point
+misc|Dex: lmao
+misc|Tash: Wren with the fire safety facts tonight
+gpu|Dex: what about the warranty and coil whine though, I've read that some 9070 XT cards have terrible coil whine
+gpu|Priya: coil whine is a lottery on literally every card brand. the 5070 Ti Founders Edition is known for coil whine too. not an argument for either
+gpu|Dex: ok fine. what about DLSS being in more games than FSR 4
+gpu|Priya: that's true, and it's the strongest point you've made. DLSS is in way more games. but OptiScaler can swap FSR 4 into most DLSS games now, and AMD is adding FSR 4 to more titles every month
+gpu|Dex: OptiScaler is a mod, I don't want to mess with mods for every game
+gpu|Mara: Dex has 400 mods in Skyrim but suddenly modding is too much effort
+gpu|Dex: SKYRIM IS DIFFERENT
+misc|Sol: food's here I think, I heard the door
+misc|Mara: it's mine, the pad see ew has arrived, brb
+elden|Tash: has anyone actually done the full DLC on a first character without spirit ashes and without the mimic tear? because I tried and I gave up at Bayle
+elden|Kenji: that's my whole point, the DLC is balanced around using every crutch the game offers. if the intended experience requires summons, that's a design choice that makes it too hard for people who want to solo
+elden|Sol: it's not balanced around summons, it's balanced around the blessing level. people solo it at blessing 15+ all the time, no summons. the challenge runners do it at blessing 0 even
+elden|Kenji: challenge runners are not normal people Sol
+elden|Sol: neither are people who die 60 times to Messmer in the wrong armor and then blame the game
+misc|Bobby: ooooof
+misc|Dex: Sol choosing violence today
+gpu|Dex: I've been looking at the Steam hardware survey and like 75% of people are on Nvidia. that many people can't all be wrong
+gpu|Priya: that's market share and prebuilts, not proof it's the better buy. most of those are laptops and prebuilt PCs with whatever the OEM picked. it says nothing about price to performance at 650 vs 800
+gpu|Mara: yeah that's kind of an appeal to popularity Dex
+gpu|Dex: ok ok. honestly if I'm being real I mostly play Apex and Deadlock at 165 fps, path tracing is like two games I already finished
+gpu|Priya: so 95% of your gaming is high refresh esports raster, where the 9070 XT matches the 5070 Ti, and you'd save 150 bucks that you could put toward a better monitor or the LAN
+gpu|Dex: fine. you win on value, I'll admit the 9070 XT makes more sense for what I actually play. I still think DLSS is better and I'll be sad every time I boot Cyberpunk
+gpu|Priya: you can still play Cyberpunk with FSR 4 and RT on, it looks great. just not path tracing at 120 fps
+gpu|Kenji: Dex getting talked out of Nvidia by Priya, never thought I'd see the day
+gpu|Mara: wait so which one do I get if I'm upgrading from a 1660 Super and only play Valorant and Stardew lol
+gpu|Priya: Mara you need a 9060 XT or a used 6700 XT, you're fine with way less
+lan|Wren: ok tally: hall has Kenji, Sol, me, and probably Mara because she hates stairs. Bobby's garage has Bobby. Tash's basement has Tash
+lan|Mara: yes hall, I am not carrying a tower down those stairs ever again
+lan|Bobby: fine, hall. but I'm bringing the projector and we're doing Mario Kart on the big wall at midnight before they kick us out
+lan|Wren: deal, I'll book it tomorrow morning, I'll pay and you all Venmo me 7.50
+lan|Tash: I'll bring the 16-port switch and the long cables
+misc|Sol: I'll bring snacks, but not the weird Korean chips this time, Dex
+misc|Dex: those chips were elite and you know it
+elden|Kenji: final word on the DLC: it's too hard for a normal player who doesn't want to farm fragments, I stand by it
+elden|Sol: final word: it's hard, not too hard. the blessing system, the armor, and learning the tells exist for a reason. one overtuned final boss phase doesn't make the whole thing unfair
+elden|Tash: honestly I agree with Sol more than I'd like to admit, I went back after finding fragments and Rellana was way more manageable
+elden|Kenji: Tash you were on my side twenty minutes ago
+elden|Tash: I am a free agent, I follow the arguments
+misc|Mara: pad see ew is gone, it was perfect, ten out of ten
+misc|Bobby: I'm going to queue some Deadlock, anyone in? even though they deleted my main
+gpu|Dex: I'm in for a couple, then I need to go price check the 9070 XT models
+gpu|Priya: get the Sapphire Pulse or the Hellhound, both are quiet and cheap. avoid the overpriced triple-fan ones with RGB that cost almost as much as the 5070 Ti
+misc|Kenji: I'm in for Deadlock too, need to forget about Messmer
+misc|Wren: LAN booking is confirmed for Saturday 10 to midnight, I'll send the address in the group chat tomorrow
+misc|Tash: let's gooo
+misc|Sol: see you all in Deadlock, try not to feed, Bobby
+misc|Bobby: no promises

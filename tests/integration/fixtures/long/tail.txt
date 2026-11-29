@@ -1,0 +1,10 @@
+# Scenario (h): fresh, aimless chat after the long evening in scenario (a); then a bare @mention.
+# Format: <tag>|<Speaker>: <text>.
+misc|Kenji: gg everyone, that last Deadlock game was a disaster but a fun disaster
+misc|Bobby: I fed so hard, I'm sorry, the new hero with the hook kept pulling me into their base
+misc|Sol: told you not to feed Bobby. it's ok, the hook guy is broken anyway
+misc|Mara: I'm going to bed soon, the cat is already asleep on my keyboard and I don't have the heart to move her
+misc|Tash: night Mara, tell Mochi she's a good girl
+misc|Dex: I found a Pulse 9070 XT for 629 so I'm going to sleep on it and probably order tomorrow
+misc|Wren: I'll send the LAN address tomorrow morning, don't forget the Venmo
+misc|Priya: night all, this was a good one
