@@ -245,7 +245,7 @@ async def test_large_window_runs_selector_and_sends_only_selected(db, clock):
 
 async def test_invalid_selector_output_falls_back(db, clock):
     await seed_dispute(db, n_filler=150)
-    sel = FakeLLM(['{"message_ids": "all of them"}'])
+    sel = FakeLLM(['{"message_ids": "all of them"}'] * 2)
     arb = FakeLLM([verdict_reply()])
     r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
     assert r.kind == "verdict"
@@ -690,7 +690,7 @@ async def test_selector_unsure_but_keyword_says_tldr(db, clock):
 
 async def test_selector_failure_falls_back_to_keyword_mode(db, clock):
     await seed_dispute(db, n_filler=150)
-    sel = FakeLLM(["not json"])
+    sel = FakeLLM(["not json"] * 2)
     arb = FakeLLM([answer_reply(_long_lines())])
     r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("summarize"), Rec())
     assert r.text.count("\n") <= 4 and len(r.text) <= 600

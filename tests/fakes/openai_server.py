@@ -18,7 +18,9 @@ Run standalone:
   GET  /_requests            -> JSON list of received request bodies
   POST /_script              -> replace the rules (JSON body as above)
   POST /_reset               -> clear recorded requests
-Supports ``stream: true`` (SSE) and optional ``delay`` (seconds) per rule.
+Supports ``stream: true`` (SSE) and optional ``delay`` (seconds), ``finish_reason`` (e.g.
+"length") and ``usage`` (a usage object, also sent as a final chunk when the request asks
+for ``stream_options.include_usage``) per rule.
 """
 
 from __future__ import annotations
@@ -92,6 +94,8 @@ class FakeOpenAIServer:
         if rule.get("delay"):
             await asyncio.sleep(float(rule["delay"]))
         content = str(rule.get("response", DEFAULT_RESPONSE))
+        finish = str(rule.get("finish_reason", "stop"))
+        usage = rule.get("usage") or {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
         model = body.get("model", "fake/model")
         created = int(time.time())
         if not body.get("stream"):
@@ -105,10 +109,10 @@ class FakeOpenAIServer:
                         {
                             "index": 0,
                             "message": {"role": "assistant", "content": content},
-                            "finish_reason": "stop",
+                            "finish_reason": finish,
                         }
                     ],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    "usage": usage,
                 }
             )
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -132,9 +136,12 @@ class FakeOpenAIServer:
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
         }
         await resp.write(f"data: {json.dumps(final)}\n\n".encode())
+        if (body.get("stream_options") or {}).get("include_usage"):
+            tail = {**final, "choices": [], "usage": usage}
+            await resp.write(f"data: {json.dumps(tail)}\n\n".encode())
         await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()
         return resp

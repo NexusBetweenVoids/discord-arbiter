@@ -1,0 +1,2321 @@
+{
+"source": "live run of sha-8da6d02 (scenario d-summary; synthetic chat written for the test)",
+"messages": [
+{
+"dt": 0.0,
+"tag": "misc",
+"author": "Wren",
+"text": "D&D recap from Thursday for the people who missed it: we finally got into the sunken library, Kenji's rogue tried to pickpocket a lich (rolled a 2), the lich turned him into a newt for \"the duration of the conversation\", and then Sol's paladin tried to negotiate with the lich using only the history of his own family crest. somehow that worked. we got the map, Kenji is still a newt, and the DM says the newt thing has \"consequences\" next session which I don't like the sound of"
+},
+{
+"dt": 1.4,
+"tag": "misc",
+"author": "Kenji",
+"text": "for the record the newt situation is temporary and I have a plan. the plan is to stay in Sol's pocket and let the paladin do the talking until someone casts remove curse. it's not a heroic plan but it's a plan, and honestly being a newt has been very relaxing, nobody expects anything from a newt"
+},
+{
+"dt": 2.7,
+"tag": "misc",
+"author": "Sol",
+"text": "my paladin's family crest speech was eleven minutes long and the DM said it was the most boring thing a player has ever said at his table, which is why the lich gave up. I'm counting that as a persuasion win. the crest has a heron on it holding a key, and the key represents the duty to open doors for those in need. the lich did not care. the lich just wanted me to stop talking"
+},
+{
+"dt": 4.1,
+"tag": "misc",
+"author": "Mara",
+"text": "the apartment hunt update nobody asked for: I saw four places today. the first one had a \"cozy\" kitchen which means you can touch both walls while standing at the stove. the second one was great but the landlord said no pets and Mochi is non-negotiable. the third one smelled like soup, everywhere, even in the bathroom, and the agent kept saying \"it's the neighbours\". the fourth one was actually perfect but there were eleven other people at the viewing so I'm not getting it"
+},
+{
+"dt": 5.4,
+"tag": "misc",
+"author": "Priya",
+"text": "Mara the soup apartment is a red flag, that smell is in the walls now, it's part of the building's soul. also put an application in for the fourth one anyway, half of those eleven people won't apply and the other half won't have their documents ready. have your payslips and references in one PDF on your phone and send it the same evening, that's how I got mine"
+},
+{
+"dt": 6.8,
+"tag": "misc",
+"author": "Mara",
+"text": "that's actually really good advice, I'm doing the PDF thing tonight. if I get the fourth one I'm naming a plant after you"
+},
+{
+"dt": 8.5,
+"tag": "misc",
+"author": "Tash",
+"text": "work drama update: the new manager sent an email to the entire floor about \"kitchen etiquette\" because someone keeps leaving fish in the microwave. it was 600 words long. it had bullet points. it had a section called \"the fish incident\". then at 3pm the manager himself microwaved salmon and the entire floor smelled like a harbour for the rest of the day. nobody said anything. everybody knew. it was the most powerful silence I have ever experienced in an office"
+},
+{
+"dt": 9.8,
+"tag": "misc",
+"author": "Bobby",
+"text": "the Deadlock patch notes are out and they're enormous, here's the bit that matters for us: \"Map: the mid boss now spawns at 12:00 instead of 10:00. Souls from denies reduced by 15%. Zipline speed increased slightly. Several items reworked: the shield item now scales with spirit power, the mobility item cooldown went from 25 to 32 seconds.\" also there's a whole new hero with a grappling hook and the clips of it already look completely broken, the subreddit is calling it the worst balance patch of the year and also everyone is playing it"
+},
+{
+"dt": 11.2,
+"tag": "misc",
+"author": "Dex",
+"text": "the grappling hook guy is going to be banned in every lobby by the weekend, I give it two hotfixes before they gut him. also the mobility nerf is going to hurt the hero I play the most so I'm in mourning. 32 seconds is forever in that game, you're basically a sitting duck for half a fight"
+},
+{
+"dt": 12.8,
+"tag": "misc",
+"author": "Wren",
+"text": "travel plan for the spring, tell me if this is insane: fly into Lisbon, three days there, train down to the Algarve for four days of beaches, then a night bus to Seville for two days, then fly home from there. total around 9 days. my partner thinks the night bus is a terrible idea because last time we took a night bus I didn't sleep and was a zombie for the entire first day in Prague"
+},
+{
+"dt": 14.1,
+"tag": "misc",
+"author": "Sol",
+"text": "the night bus is a terrible idea, Wren, it's not 2014, you're not 22 anymore. there's a morning bus that takes about the same time and you'll actually see the countryside, and you won't be a zombie for a whole day in one of the best cities in Spain. also Lisbon deserves four days minimum, the food alone needs a full extra day"
+},
+{
+"dt": 15.5,
+"tag": "misc",
+"author": "Wren",
+"text": "ok you and my partner are right, morning bus it is. adding a day to Lisbon. Sol you should be a travel agent"
+},
+{
+"dt": 16.8,
+"tag": "misc",
+"author": "Priya",
+"text": "recipe someone asked for last week, the lentil curry: one onion, three garlic cloves, a thumb of ginger, all chopped and fried in oil until soft. then two teaspoons of curry powder, one of cumin, one of turmeric, fry for a minute. add a cup of red lentils, a can of coconut milk, a can of chopped tomatoes, and a cup of water. simmer 25 minutes until the lentils fall apart, stirring so it doesn't stick. finish with lime juice and fresh coriander. serves four or one Kenji"
+},
+{
+"dt": 18.4,
+"tag": "misc",
+"author": "Kenji",
+"text": "I am offended and also yes that's accurate. I made it on Tuesday and ate it for three days straight, and it got better every day. adding spinach at the end is also great if you want to pretend you're healthy"
+},
+{
+"dt": 19.9,
+"tag": "misc",
+"author": "Tash",
+"text": "rewatched the first season of that space show everyone recommended and I have notes. the first three episodes are slow, I almost quit twice, but episode four is where it gets good and then it doesn't stop. the cast is great, the ship feels like a real place, and the political stuff is way more interesting than I expected. my only complaint is that the lead keeps making the worst decision possible in every situation and somehow it always works out"
+},
+{
+"dt": 21.5,
+"tag": "misc",
+"author": "Mara",
+"text": "that's every lead in every show Tash, they're contractually obligated to make the worst decision possible or there's no episode. if they were sensible it would just be forty minutes of people doing paperwork on a spaceship"
+},
+{
+"dt": 24.1,
+"tag": "misc",
+"author": "Tash",
+"text": "honestly I'd watch forty minutes of spaceship paperwork, that sounds relaxing"
+},
+{
+"dt": 25.7,
+"tag": "misc",
+"author": "Dex",
+"text": "long story but my grandma has discovered voice messages. she sends me four-minute voice notes now. the first one was about the neighbour's hedge and how it is \"growing toward her house on purpose\". the second one was a recipe for a cake that she then said I should not make because I would ruin it. the third one was just the sound of her looking for her glasses for two minutes while describing every room she was checking. I listened to all of them. they're the best part of my week"
+},
+{
+"dt": 27.0,
+"tag": "misc",
+"author": "Wren",
+"text": "Dex this is the most wholesome thing you've ever posted. please share the hedge updates, I need to know if the hedge wins"
+},
+{
+"dt": 28.4,
+"tag": "misc",
+"author": "Dex",
+"text": "the hedge is winning. she's considering legal action. I've told her the hedge doesn't have a lawyer and she said that's exactly why she'll win"
+},
+{
+"dt": 29.8,
+"tag": "misc",
+"author": "Bobby",
+"text": "dog update because people asked: the vet says he's healthy but \"slightly round\" and needs fewer treats. he weighs 14kg and should be 12. the vet gave me a list of treats that are low calorie and the dog looked at the list, looked at me, and lay down on the floor in protest. I've switched him to carrot sticks. he eats them but he makes eye contact the whole time like he's filing a complaint with management"
+},
+{
+"dt": 31.3,
+"tag": "misc",
+"author": "Kenji",
+"text": "the dog filing a complaint with management is the most relatable thing I've read all week. I also would be eating carrot sticks with resentment"
+},
+{
+"dt": 32.7,
+"tag": "misc",
+"author": "Priya",
+"text": "question for everyone, I'm thinking about switching phone plans because mine went up by 8 a month for \"network improvements\" and I haven't noticed any improvements. the options are staying (28 a month, unlimited data), the budget one my sister uses (15 a month, 40GB, apparently fine in the city but nothing in the countryside), or the one with the bundle (35 a month, unlimited, includes a streaming service I'd use). anyone have experience with the budget one outside the city?"
+},
+{
+"dt": 34.2,
+"tag": "misc",
+"author": "Sol",
+"text": "I had the budget one for a year, it's great in town and useless on the train and anywhere near my parents' place. if you go hiking or visit family in the countryside, don't. if you're basically always in the city, it's the best deal by far and 40GB is a lot unless you stream on mobile data"
+},
+{
+"dt": 36.4,
+"tag": "misc",
+"author": "Priya",
+"text": "I'm in the city 95% of the time, and I mostly use wifi. budget one it is, 13 a month saved is 156 a year, that's basically a whole new game"
+},
+{
+"dt": 37.8,
+"tag": "misc",
+"author": "Mara",
+"text": "the climbing gym intro session report: I fell off the easy wall eleven times. Wren was very patient. the instructor said I have \"good instincts but no grip strength\", which is the nicest way anyone has ever said I'm weak. by the end I finished two of the green routes and my arms felt like cooked spaghetti. I'm going again next week. I think I'm addicted already"
+},
+{
+"dt": 39.2,
+"tag": "misc",
+"author": "Wren",
+"text": "Mara was great! the green routes are not trivial for a first session. the falling is part of it, everyone falls, the trick is that you learn how to fall on the mat properly and then it's not scary anymore. next week we'll do the slab wall, it's all footwork, she's going to love it"
+},
+{
+"dt": 40.7,
+"tag": "misc",
+"author": "Tash",
+"text": "board game cafe review after Wednesday: 9 out of 10. the staff explained Wingspan to us in five minutes which is a miracle. the snacks were overpriced but the nachos were huge. the only minus point is that the table next to us were playing Twilight Imperium for what looked like their sixth hour and one of them was crying a little. I respect them but I don't want to be them"
+},
+{
+"dt": 42.4,
+"tag": "misc",
+"author": "Bobby",
+"text": "the Twilight Imperium table was in a different dimension. they had snacks for a siege. one guy had a notebook with tactical notes. they were still there when we left and the cafe was closing. I hope they finished. I hope someone won. I hope they're okay"
+},
+{
+"dt": 43.7,
+"tag": "misc",
+"author": "Kenji",
+"text": "my coffee grinder saga continues: after reading the 40 page manual, I tried setting 14 for filter coffee as recommended, it was too sour. setting 11 was too bitter. setting 12 was perfect. I have now spent more time calibrating coffee than I spent on my last job application. the coffee is very good though. I'm a changed man. I make coffee for myself every morning and I feel like a barista"
+},
+{
+"dt": 45.0,
+"tag": "misc",
+"author": "Priya",
+"text": "Kenji you're one step away from buying a scale and weighing your beans to the gram and then you'll be insufferable. I've seen it happen. my cousin has a coffee spreadsheet"
+},
+{
+"dt": 46.4,
+"tag": "misc",
+"author": "Kenji",
+"text": "I already bought the scale. it arrives Thursday"
+},
+{
+"dt": 47.7,
+"tag": "misc",
+"author": "Sol",
+"text": "weekend weather looks bad: rain all of Saturday, wind in the afternoon, clearing up a bit on Sunday morning. if anyone was planning the hike, Sunday morning is the window, like 8am to 1pm, after that it gets grey again. I'm still up for the short loop by the lake if people want it, it's an hour drive and about 12km, mostly flat except the last bit up to the viewpoint"
+},
+{
+"dt": 49.1,
+"tag": "misc",
+"author": "Wren",
+"text": "I'm in for the lake loop on Sunday if it's dry, as long as we're back by 3, I promised my partner I'd help with the shelves. Mara you should come, it's great for climbing legs"
+},
+{
+"dt": 50.5,
+"tag": "misc",
+"author": "Mara",
+"text": "I'm in if someone drives, my car still makes the clunk noise from before. also I'll bring the focaccia, attempt number two, proofed in the oven with the light on like Tash said"
+},
+{
+"dt": 51.8,
+"tag": "misc",
+"author": "Dex",
+"text": "hedge update: grandma's neighbour trimmed the hedge. grandma says it's \"too late\" and the damage is done. I asked what damage. she said \"emotional\". I'm now getting voice notes about a different hedge on the other side of her house, which has been \"looking at her funny\". this is the best soap opera I've ever followed"
+},
+{
+"dt": 53.2,
+"tag": "misc",
+"author": "Tash",
+"text": "Dex's grandma vs the hedges is going to be a Netflix series one day, I'd watch every season"
+},
+{
+"dt": 54.5,
+"tag": "misc",
+"author": "Bobby",
+"text": "the dog has lost 300 grams in two weeks of carrot sticks. the vet is pleased. the dog is not. he found a bag of treats in the cupboard yesterday and tried to open it with his paws, he got it halfway open, so now everything is in a high cupboard. he sits underneath the cupboard and stares at it. he knows. he's waiting"
+},
+{
+"dt": 55.8,
+"tag": "misc",
+"author": "Priya",
+"text": "switched the phone plan! the new SIM came in a day, setup took five minutes, and the old company called me twice to offer me a discount to stay, which they could have offered before I left. 13 a month saved. small win but I'm happy"
+},
+{
+"dt": 57.1,
+"tag": "misc",
+"author": "Kenji",
+"text": "the scale came early. I have now made coffee at 15 grams in and 250 grams out with water at 94 degrees, it's the best coffee I've ever had at home and I'm unbearable about it, Priya was right, I'm sorry to everyone in advance"
+},
+{
+"dt": 58.6,
+"tag": "misc",
+"author": "Tash",
+"text": "morning all, who else is awake way too early on a Saturday for no reason"
+},
+{
+"dt": 60.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "me, the neighbours started drilling at 7am, I think they're building a second house inside their house"
+},
+{
+"dt": 61.3,
+"tag": "misc",
+"author": "Mara",
+"text": "I've been up since 6 because the cat decided my face was the breakfast button"
+},
+{
+"dt": 62.7,
+"tag": "misc",
+"author": "Tash",
+"text": "Mochi strikes again. what did she do this time"
+},
+{
+"dt": 64.0,
+"tag": "misc",
+"author": "Mara",
+"text": "sat on my chest and just stared at me until I opened my eyes, then screamed once. like a tiny landlord collecting rent"
+},
+{
+"dt": 65.3,
+"tag": "misc",
+"author": "Sol",
+"text": "cats are just tiny landlords with fur, change my mind"
+},
+{
+"dt": 66.6,
+"tag": "misc",
+"author": "Bobby",
+"text": "my dog does the same thing except he brings me one sock. never both socks. always one sock, and it's always a clean one from the drawer somehow"
+},
+{
+"dt": 68.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "Bobby your dog is running a long con, he's going to have a full collection of single socks by Christmas"
+},
+{
+"dt": 69.3,
+"tag": "misc",
+"author": "Wren",
+"text": "anyone watching the F1 race later? I think it starts at 2 our time"
+},
+{
+"dt": 70.7,
+"tag": "misc",
+"author": "Dex",
+"text": "I'll have it on in the background, but honestly the season is decided, it's just a procession now"
+},
+{
+"dt": 72.1,
+"tag": "misc",
+"author": "Wren",
+"text": "there's still the constructors fight though, second place is only like 20 points apart"
+},
+{
+"dt": 73.4,
+"tag": "misc",
+"author": "Dex",
+"text": "true, the midfield is way more fun to watch than the front this year"
+},
+{
+"dt": 74.8,
+"tag": "misc",
+"author": "Priya",
+"text": "I don't follow F1 at all but I watched Drive to Survive and now I have very strong opinions about team principals I've never met"
+},
+{
+"dt": 79.1,
+"tag": "misc",
+"author": "Sol",
+"text": "that's exactly how Netflix gets you, three episodes in and you're yelling at Guenther like he owes you money"
+},
+{
+"dt": 80.4,
+"tag": "misc",
+"author": "Priya",
+"text": "he doesn't even work there anymore and I'm still mad at him"
+},
+{
+"dt": 81.7,
+"tag": "misc",
+"author": "Mara",
+"text": "ok unrelated but I tried making focaccia yesterday and it came out like a frisbee. flat, dense, could have thrown it across the park"
+},
+{
+"dt": 83.1,
+"tag": "misc",
+"author": "Tash",
+"text": "did you let it rise long enough? focaccia needs like a full overnight in the fridge for the good bubbles"
+},
+{
+"dt": 84.3,
+"tag": "misc",
+"author": "Mara",
+"text": "I gave it two hours because the recipe said \"or until doubled\" and I got impatient after one and a half"
+},
+{
+"dt": 85.8,
+"tag": "misc",
+"author": "Kenji",
+"text": "\"or until doubled\" is the biggest lie in baking, it never doubles, it just sits there judging you"
+},
+{
+"dt": 87.1,
+"tag": "misc",
+"author": "Tash",
+"text": "put it in the oven with just the light on, it's like a proofing box. my mum taught me that and it changed my life"
+},
+{
+"dt": 88.6,
+"tag": "misc",
+"author": "Mara",
+"text": "wait that actually works? I'm trying that next weekend, the frisbee era is over"
+},
+{
+"dt": 89.9,
+"tag": "misc",
+"author": "Bobby",
+"text": "if it doesn't work you can just bring the frisbee to the park, two hobbies for the price of one"
+},
+{
+"dt": 91.3,
+"tag": "misc",
+"author": "Sol",
+"text": "has anyone played the new Balatro update? I lost my entire evening to it and I regret nothing"
+},
+{
+"dt": 92.6,
+"tag": "misc",
+"author": "Dex",
+"text": "I have 300 hours in Balatro and I still don't understand how the plasma deck works, I just press buttons and numbers go up"
+},
+{
+"dt": 94.0,
+"tag": "misc",
+"author": "Sol",
+"text": "the plasma deck balances your chips and mult, so you want flat chips more than you'd think. it's actually kind of genius once it clicks"
+},
+{
+"dt": 95.9,
+"tag": "misc",
+"author": "Dex",
+"text": "I'm going to pretend I understood that and keep pressing buttons"
+},
+{
+"dt": 97.5,
+"tag": "misc",
+"author": "Wren",
+"text": "I've been playing Factorio again and I think I need someone to stage an intervention, I looked up and it was 3am and my factory was a spaghetti monster"
+},
+{
+"dt": 98.8,
+"tag": "misc",
+"author": "Priya",
+"text": "the factory must grow, Wren. there's no saving you once the main bus gets started"
+},
+{
+"dt": 100.2,
+"tag": "misc",
+"author": "Wren",
+"text": "I didn't even do a main bus, I just put belts wherever. there's a belt that goes around the entire base for no reason. I'm scared to touch it"
+},
+{
+"dt": 101.5,
+"tag": "misc",
+"author": "Kenji",
+"text": "that one belt is load-bearing now. if you remove it the whole factory collapses, that's the rule"
+},
+{
+"dt": 102.9,
+"tag": "misc",
+"author": "Tash",
+"text": "anyone want to do something IRL this week? there's a board game cafe that opened near the station and they have like 600 games"
+},
+{
+"dt": 104.3,
+"tag": "misc",
+"author": "Mara",
+"text": "yes please, I've been inside for ten days straight, I need to see sunlight and other humans"
+},
+{
+"dt": 105.6,
+"tag": "misc",
+"author": "Bobby",
+"text": "is it the one with the dragon on the sign? I walked past it, it looked pretty cool, they had a whole wall of Warhammer stuff"
+},
+{
+"dt": 107.0,
+"tag": "misc",
+"author": "Tash",
+"text": "that's the one, they charge 5 per person for unlimited table time, plus snacks"
+},
+{
+"dt": 108.5,
+"tag": "misc",
+"author": "Sol",
+"text": "I'm in if we don't play Monopoly. last time we played Monopoly Dex and Kenji didn't talk for a week"
+},
+{
+"dt": 110.2,
+"tag": "misc",
+"author": "Dex",
+"text": "he put a hotel on Mayfair while I was in jail and then charged me the full rent, I will never forgive him"
+},
+{
+"dt": 111.8,
+"tag": "misc",
+"author": "Kenji",
+"text": "that's literally how the game works Dex, you were in jail, I was in business"
+},
+{
+"dt": 113.1,
+"tag": "misc",
+"author": "Priya",
+"text": "let's do something cooperative so nobody ends up hating each other. Pandemic or Spirit Island"
+},
+{
+"dt": 114.6,
+"tag": "misc",
+"author": "Wren",
+"text": "Spirit Island is so good but the setup takes 45 minutes and then someone always reads a rule wrong halfway through"
+},
+{
+"dt": 116.5,
+"tag": "misc",
+"author": "Priya",
+"text": "that someone is usually you Wren"
+},
+{
+"dt": 118.1,
+"tag": "misc",
+"author": "Wren",
+"text": "rude. accurate, but rude"
+},
+{
+"dt": 119.6,
+"tag": "misc",
+"author": "Mara",
+"text": "Wednesday after work? like 6:30 at the cafe?"
+},
+{
+"dt": 121.0,
+"tag": "misc",
+"author": "Tash",
+"text": "Wednesday works for me, I'll book a big table for six"
+},
+{
+"dt": 122.5,
+"tag": "misc",
+"author": "Bobby",
+"text": "I can do Wednesday but I'll be late, I have a dentist appointment at 5 and the guy always runs 30 minutes behind"
+},
+{
+"dt": 125.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "why do dentists always run late, it's like they schedule three people for every slot"
+},
+{
+"dt": 126.3,
+"tag": "misc",
+"author": "Sol",
+"text": "because every patient goes \"while I'm here can you look at this other tooth\""
+},
+{
+"dt": 127.8,
+"tag": "misc",
+"author": "Dex",
+"text": "speaking of things running late, my package has been \"out for delivery\" since Tuesday. it's Saturday. it's been out for delivery for four days. it's on a journey"
+},
+{
+"dt": 129.1,
+"tag": "misc",
+"author": "Priya",
+"text": "it's visiting family, give it some space"
+},
+{
+"dt": 130.5,
+"tag": "misc",
+"author": "Dex",
+"text": "the tracking says it was in our town, then went back to the depot, then went to a different town, then came back. it's doing a road trip"
+},
+{
+"dt": 132.0,
+"tag": "misc",
+"author": "Wren",
+"text": "my partner ordered a lamp once and the tracking said it was delivered to a city 400km away. then it showed up at our door three days later with no explanation. the lamp was fine"
+},
+{
+"dt": 133.3,
+"tag": "misc",
+"author": "Mara",
+"text": "the lamp had a life before it got to you, respect its journey"
+},
+{
+"dt": 134.7,
+"tag": "misc",
+"author": "Bobby",
+"text": "what was in your package Dex"
+},
+{
+"dt": 136.3,
+"tag": "misc",
+"author": "Dex",
+"text": "a new mouse mat. a big one. like desk-sized. my old one has a hole worn into it where my wrist goes"
+},
+{
+"dt": 137.6,
+"tag": "misc",
+"author": "Kenji",
+"text": "you wore a hole into a mouse mat? what are you doing to it"
+},
+{
+"dt": 139.1,
+"tag": "misc",
+"author": "Dex",
+"text": "tracking flicks in Apex for six years apparently"
+},
+{
+"dt": 140.5,
+"tag": "misc",
+"author": "Tash",
+"text": "speaking of Apex, did anyone play the new season? I heard they changed the movement again"
+},
+{
+"dt": 142.0,
+"tag": "misc",
+"author": "Sol",
+"text": "they nerfed tap strafing again, the movement players are furious. the subreddit is on fire"
+},
+{
+"dt": 143.3,
+"tag": "misc",
+"author": "Dex",
+"text": "the subreddit is always on fire, that's its natural state"
+},
+{
+"dt": 144.6,
+"tag": "misc",
+"author": "Priya",
+"text": "I played two games and got third-partied both times within the first five minutes. so the season is the same as every season"
+},
+{
+"dt": 146.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "the Apex experience: land, find a purple shield, get beamed by a three stack from across the map, go back to lobby"
+},
+{
+"dt": 147.3,
+"tag": "misc",
+"author": "Mara",
+"text": "and that's why I play Stardew Valley where the only thing that attacks me is a slime in the mines"
+},
+{
+"dt": 148.8,
+"tag": "misc",
+"author": "Bobby",
+"text": "Mara your Stardew farm is the most organized thing I've ever seen, every crop in perfect rows, color coded"
+},
+{
+"dt": 151.0,
+"tag": "misc",
+"author": "Mara",
+"text": "it's the only part of my life I have control over, let me have this"
+},
+{
+"dt": 152.4,
+"tag": "misc",
+"author": "Wren",
+"text": "ok random question, does anyone know a good mechanic? my car is making a clunk noise when I go over speed bumps and I'm scared"
+},
+{
+"dt": 153.9,
+"tag": "misc",
+"author": "Sol",
+"text": "probably sway bar links, they're cheap to replace. had the exact same noise on my old Golf"
+},
+{
+"dt": 155.2,
+"tag": "misc",
+"author": "Wren",
+"text": "is that expensive? I have zero idea about cars, I just put fuel in and pray"
+},
+{
+"dt": 156.5,
+"tag": "misc",
+"author": "Sol",
+"text": "like 80 to 150 with labour usually, depends on the car. don't let them sell you new shocks if it's just the links"
+},
+{
+"dt": 157.9,
+"tag": "misc",
+"author": "Tash",
+"text": "there's a guy on Miller Street, Garage Dimitri, he's honest and he doesn't try to upsell. he fixed my brakes for way less than the dealer quoted"
+},
+{
+"dt": 159.2,
+"tag": "misc",
+"author": "Wren",
+"text": "thank you, I'll call him Monday. if it's 80 I'll cry with happiness"
+},
+{
+"dt": 160.5,
+"tag": "misc",
+"author": "Bobby",
+"text": "if it's 800 you'll just cry"
+},
+{
+"dt": 161.9,
+"tag": "misc",
+"author": "Wren",
+"text": "Bobby I swear"
+},
+{
+"dt": 163.3,
+"tag": "misc",
+"author": "Kenji",
+"text": "did anyone else watch the new season of that cooking show with the angry chef, the one where they have to cook with a mystery ingredient"
+},
+{
+"dt": 164.7,
+"tag": "misc",
+"author": "Priya",
+"text": "yes and the episode where someone made ice cream out of fish sauce was the most cursed thing I've ever seen on television"
+},
+{
+"dt": 166.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "and the judges LIKED it. one of them said it was \"brave\". brave is not a flavour"
+},
+{
+"dt": 167.3,
+"tag": "misc",
+"author": "Tash",
+"text": "I would try fish sauce ice cream once. for science. then never again"
+},
+{
+"dt": 168.7,
+"tag": "misc",
+"author": "Mara",
+"text": "Tash would eat anything once, she ate the 2-year-old cheese from the back of my fridge to \"see what would happen\""
+},
+{
+"dt": 170.1,
+"tag": "misc",
+"author": "Tash",
+"text": "and nothing happened. that cheese was fine. cheese is just aged milk, it's all a spectrum"
+},
+{
+"dt": 171.4,
+"tag": "misc",
+"author": "Sol",
+"text": "that's a dangerous philosophy Tash"
+},
+{
+"dt": 172.9,
+"tag": "misc",
+"author": "Dex",
+"text": "my mouse mat has been delivered! it only took a scenic tour of the entire country"
+},
+{
+"dt": 174.4,
+"tag": "misc",
+"author": "Bobby",
+"text": "how big is it"
+},
+{
+"dt": 175.8,
+"tag": "misc",
+"author": "Dex",
+"text": "120 by 60 centimetres. it covers the entire desk. my coffee mug is on it now. I live on the mouse mat"
+},
+{
+"dt": 177.1,
+"tag": "misc",
+"author": "Priya",
+"text": "you're going to spill coffee on it within the week, I give it three days"
+},
+{
+"dt": 178.4,
+"tag": "misc",
+"author": "Dex",
+"text": "I have never spilled anything on my desk"
+},
+{
+"dt": 179.8,
+"tag": "misc",
+"author": "Kenji",
+"text": "Dex you spilled an entire energy drink into your old laptop last year, we were in voice, we heard it"
+},
+{
+"dt": 181.2,
+"tag": "misc",
+"author": "Dex",
+"text": "that was ONE time and the can was defective"
+},
+{
+"dt": 182.8,
+"tag": "misc",
+"author": "Wren",
+"text": "the can was defective lmao, the can wasn't holding itself right"
+},
+{
+"dt": 184.1,
+"tag": "misc",
+"author": "Sol",
+"text": "going to make lunch, does anyone have a good quick recipe that isn't pasta, I've had pasta four days in a row"
+},
+{
+"dt": 185.5,
+"tag": "misc",
+"author": "Mara",
+"text": "fried rice! leftover rice from the fridge, eggs, frozen peas, soy sauce, sesame oil, done in ten minutes"
+},
+{
+"dt": 187.0,
+"tag": "misc",
+"author": "Priya",
+"text": "the trick is the rice has to be cold and day-old, fresh rice goes mushy. and high heat, don't be scared of the pan"
+},
+{
+"dt": 188.9,
+"tag": "misc",
+"author": "Sol",
+"text": "I have rice from Thursday is that too old"
+},
+{
+"dt": 190.4,
+"tag": "misc",
+"author": "Tash",
+"text": "Thursday rice is fine, rice is good for like four or five days in the fridge"
+},
+{
+"dt": 193.5,
+"tag": "misc",
+"author": "Kenji",
+"text": "Tash is the last person who should be giving food safety advice, she ate the cheese"
+},
+{
+"dt": 194.9,
+"tag": "misc",
+"author": "Tash",
+"text": "and I'm still alive Kenji, I'm the proof"
+},
+{
+"dt": 196.2,
+"tag": "misc",
+"author": "Bobby",
+"text": "Sol add some chili crisp to it, it makes everything better. I put chili crisp on eggs, rice, noodles, pizza"
+},
+{
+"dt": 197.6,
+"tag": "misc",
+"author": "Wren",
+"text": "pizza?? you put chili crisp on pizza?"
+},
+{
+"dt": 199.0,
+"tag": "misc",
+"author": "Bobby",
+"text": "it's amazing, don't knock it until you try it"
+},
+{
+"dt": 200.4,
+"tag": "misc",
+"author": "Priya",
+"text": "I'm with Bobby on this one, chili oil on pizza is common in a lot of places, it's basically the same thing"
+},
+{
+"dt": 201.7,
+"tag": "misc",
+"author": "Sol",
+"text": "fried rice with chili crisp it is. if I die it's on Tash"
+},
+{
+"dt": 203.1,
+"tag": "misc",
+"author": "Mara",
+"text": "has anyone been to the new climbing gym? the one in the old warehouse"
+},
+{
+"dt": 204.5,
+"tag": "misc",
+"author": "Wren",
+"text": "yes! it's great, the bouldering walls are really well set, and the beginner routes are actually beginner level"
+},
+{
+"dt": 207.9,
+"tag": "misc",
+"author": "Kenji",
+"text": "I went once and my forearms didn't work for three days, I couldn't open a jar"
+},
+{
+"dt": 209.2,
+"tag": "misc",
+"author": "Wren",
+"text": "that's the forearm pump, it gets better after a few sessions. your grip gets stronger really fast"
+},
+{
+"dt": 210.6,
+"tag": "misc",
+"author": "Mara",
+"text": "I'm going to try it on Sunday, does anyone want to come and laugh at me falling off the easy wall"
+},
+{
+"dt": 212.0,
+"tag": "misc",
+"author": "Wren",
+"text": "I'll come! I'm going around 11 anyway, I'll show you the good routes and lend you some chalk"
+},
+{
+"dt": 213.4,
+"tag": "misc",
+"author": "Bobby",
+"text": "I'll come and laugh. moral support laughing"
+},
+{
+"dt": 215.5,
+"tag": "misc",
+"author": "Mara",
+"text": "thanks Bobby, very supportive"
+},
+{
+"dt": 216.8,
+"tag": "misc",
+"author": "Dex",
+"text": "spilled coffee on the mouse mat. it's been four hours"
+},
+{
+"dt": 218.2,
+"tag": "misc",
+"author": "Priya",
+"text": "I SAID THREE DAYS. you didn't even make it to dinner"
+},
+{
+"dt": 219.7,
+"tag": "misc",
+"author": "Kenji",
+"text": "four hours. this is a new record even for you"
+},
+{
+"dt": 221.0,
+"tag": "misc",
+"author": "Dex",
+"text": "the mug was defective"
+},
+{
+"dt": 222.3,
+"tag": "misc",
+"author": "Sol",
+"text": "the mug was not holding itself right"
+},
+{
+"dt": 223.7,
+"tag": "misc",
+"author": "Tash",
+"text": "Dex please never buy anything nice again for your own good"
+},
+{
+"dt": 225.0,
+"tag": "misc",
+"author": "Priya",
+"text": "did the fried rice work Sol"
+},
+{
+"dt": 226.5,
+"tag": "misc",
+"author": "Sol",
+"text": "it was incredible, chili crisp was the right call. Bobby is right about chili crisp, I apologize for doubting"
+},
+{
+"dt": 227.8,
+"tag": "misc",
+"author": "Bobby",
+"text": "finally someone appreciates me"
+},
+{
+"dt": 229.1,
+"tag": "misc",
+"author": "Wren",
+"text": "going back to the car thing, I just remembered it also makes a squeaky noise when I turn left in the car park. is that related"
+},
+{
+"dt": 230.5,
+"tag": "misc",
+"author": "Sol",
+"text": "probably not, squeaky when turning at low speed is often the power steering or just dry suspension bushings. tell Dimitri about both"
+},
+{
+"dt": 231.9,
+"tag": "misc",
+"author": "Wren",
+"text": "noted, I'm writing all of this down, I feel like a real car person now"
+},
+{
+"dt": 233.2,
+"tag": "misc",
+"author": "Kenji",
+"text": "anyone know what time the big tournament final is tonight? the Valorant one"
+},
+{
+"dt": 234.5,
+"tag": "misc",
+"author": "Priya",
+"text": "8pm our time I think. the casters are the good ones too, not the guy who screams every round"
+},
+{
+"dt": 235.8,
+"tag": "misc",
+"author": "Mara",
+"text": "I like the guy who screams every round, he makes everything sound like the most important moment in human history"
+},
+{
+"dt": 237.1,
+"tag": "misc",
+"author": "Dex",
+"text": "he screamed for a 1v1 knife kill once and I nearly fell off my chair"
+},
+{
+"dt": 238.7,
+"tag": "misc",
+"author": "Tash",
+"text": "honestly, the energy is what makes it fun to watch even if you don't play"
+},
+{
+"dt": 240.1,
+"tag": "misc",
+"author": "Bobby",
+"text": "we should do a watch party on Discord, I'll stream it in the voice channel"
+},
+{
+"dt": 241.5,
+"tag": "misc",
+"author": "Kenji",
+"text": "yes! I'll bring snacks to my own room and pretend we're all in the same place"
+},
+{
+"dt": 242.9,
+"tag": "misc",
+"author": "Wren",
+"text": "cozy online watch party, I'm in"
+},
+{
+"dt": 244.4,
+"tag": "misc",
+"author": "Sol",
+"text": "who are we cheering for, I need to know which team to be emotionally invested in"
+},
+{
+"dt": 245.8,
+"tag": "misc",
+"author": "Priya",
+"text": "the underdog, always. the team nobody thought would make it out of groups"
+},
+{
+"dt": 247.3,
+"tag": "misc",
+"author": "Mara",
+"text": "the underdog story is always better. remember last year when the team with the 17-year-old sniper won everything"
+},
+{
+"dt": 248.6,
+"tag": "misc",
+"author": "Dex",
+"text": "that kid was insane, he hit shots that didn't look possible. I watched the clips like twenty times"
+},
+{
+"dt": 249.9,
+"tag": "misc",
+"author": "Kenji",
+"text": "I tried to copy his crosshair settings and I got worse, so it's not the crosshair, it's the 17 years old part"
+},
+{
+"dt": 251.3,
+"tag": "misc",
+"author": "Tash",
+"text": "our reaction times are gone Kenji, we're old now, we play for vibes"
+},
+{
+"dt": 252.6,
+"tag": "misc",
+"author": "Kenji",
+"text": "I'm 29 Tash"
+},
+{
+"dt": 254.0,
+"tag": "misc",
+"author": "Tash",
+"text": "exactly, ancient"
+},
+{
+"dt": 255.5,
+"tag": "misc",
+"author": "Bobby",
+"text": "brb walking the dog, he brought me his leash and the sock at the same time, which I think is a demand"
+},
+{
+"dt": 256.7,
+"tag": "misc",
+"author": "Mara",
+"text": "he's negotiating. the sock is a down payment"
+},
+{
+"dt": 258.1,
+"tag": "misc",
+"author": "Wren",
+"text": "what is everyone reading right now? I just finished a fantasy book and I need something new"
+},
+{
+"dt": 259.5,
+"tag": "misc",
+"author": "Priya",
+"text": "I'm reading Project Hail Mary again. it's the third time and it's still great, the friendship in it gets me every time"
+},
+{
+"dt": 260.8,
+"tag": "misc",
+"author": "Sol",
+"text": "I'm halfway through the Expanse books, I just got to book five and everything is happening at once"
+},
+{
+"dt": 262.2,
+"tag": "misc",
+"author": "Kenji",
+"text": "I'm reading the manual for my new coffee grinder, it's 40 pages, that's the most reading I've done in a year"
+},
+{
+"dt": 263.6,
+"tag": "misc",
+"author": "Tash",
+"text": "a 40 page grinder manual? what does it do, achieve consciousness?"
+},
+{
+"dt": 265.1,
+"tag": "misc",
+"author": "Kenji",
+"text": "it has 40 grind settings and each one has a paragraph about what kind of coffee you should make with it. I just want coffee"
+},
+{
+"dt": 266.4,
+"tag": "misc",
+"author": "Mara",
+"text": "I'm reading a cozy mystery series where a cat solves crimes. it's ridiculous and I love it"
+},
+{
+"dt": 267.8,
+"tag": "misc",
+"author": "Dex",
+"text": "of course you're reading about a cat detective, Mochi would never solve a crime, Mochi would cause the crime"
+},
+{
+"dt": 271.6,
+"tag": "misc",
+"author": "Mara",
+"text": "Mochi would absolutely cause the crime and then sit on the evidence"
+},
+{
+"dt": 273.0,
+"tag": "misc",
+"author": "Wren",
+"text": "thanks everyone, adding Project Hail Mary and the Expanse to my list. skipping the grinder manual"
+},
+{
+"dt": 274.2,
+"tag": "misc",
+"author": "Bobby",
+"text": "back from the walk. the dog found a stick bigger than himself and refused to leave it, so now we own a branch"
+},
+{
+"dt": 275.6,
+"tag": "misc",
+"author": "Sol",
+"text": "a branch is a perfectly reasonable thing to own"
+},
+{
+"dt": 276.8,
+"tag": "misc",
+"author": "Priya",
+"text": "so is anyone actually doing that charity stream thing next month, the 24 hour one"
+},
+{
+"dt": 278.2,
+"tag": "misc",
+"author": "Tash",
+"text": "I signed up! I'm going to play the whole of Ocarina of Time on stream, I've never finished it which is a crime"
+},
+{
+"dt": 279.8,
+"tag": "misc",
+"author": "Kenji",
+"text": "the Water Temple is going to break you live on stream, I can't wait"
+},
+{
+"dt": 281.2,
+"tag": "misc",
+"author": "Tash",
+"text": "everyone keeps saying that, how bad can a temple be"
+},
+{
+"dt": 282.6,
+"tag": "misc",
+"author": "Dex",
+"text": "oh Tash. sweet summer child. the Iron Boots menu alone is going to take an hour"
+},
+{
+"dt": 284.0,
+"tag": "misc",
+"author": "Wren",
+"text": "I'll donate every time Tash gets lost in the Water Temple, that's going to raise so much money"
+},
+{
+"dt": 285.3,
+"tag": "misc",
+"author": "Mara",
+"text": "I'll do a donation per death, this is going to be the most successful charity stream of all time"
+},
+{
+"dt": 286.7,
+"tag": "misc",
+"author": "Sol",
+"text": "I'll donate if she finishes it in under 24 hours, but I think the charity is safe from me"
+},
+{
+"dt": 288.0,
+"tag": "misc",
+"author": "Tash",
+"text": "you all have so little faith, I'm going to speedrun it, watch me"
+},
+{
+"dt": 289.6,
+"tag": "misc",
+"author": "Priya",
+"text": "what time is everyone doing dinner, I want to know if we have time for a couple of games before the final"
+},
+{
+"dt": 291.1,
+"tag": "misc",
+"author": "Kenji",
+"text": "I'm eating around 6:30, so free from 7 until the stream starts"
+},
+{
+"dt": 292.4,
+"tag": "misc",
+"author": "Bobby",
+"text": "I'm eating whenever the pizza arrives, so somewhere between 6 and the heat death of the universe"
+},
+{
+"dt": 293.8,
+"tag": "misc",
+"author": "Mara",
+"text": "Bobby are you putting chili crisp on it"
+},
+{
+"dt": 295.1,
+"tag": "misc",
+"author": "Bobby",
+"text": "of course I am"
+},
+{
+"dt": 296.6,
+"tag": "misc",
+"author": "Wren",
+"text": "the chili crisp agenda is spreading"
+},
+{
+"dt": 297.9,
+"tag": "misc",
+"author": "Dex",
+"text": "I'm going to make the fried rice Sol made, it sounded too good"
+},
+{
+"dt": 299.5,
+"tag": "misc",
+"author": "Sol",
+"text": "day old rice, high heat, chili crisp. don't overthink it"
+},
+{
+"dt": 301.2,
+"tag": "misc",
+"author": "Dex",
+"text": "what if I don't have day old rice"
+},
+{
+"dt": 302.7,
+"tag": "misc",
+"author": "Priya",
+"text": "then you make rice now, spread it out on a plate, put it in the freezer for 20 minutes. not perfect but it works"
+},
+{
+"dt": 304.1,
+"tag": "misc",
+"author": "Dex",
+"text": "Priya knows everything about everything, it's unsettling"
+},
+{
+"dt": 305.5,
+"tag": "misc",
+"author": "Priya",
+"text": "I just watch a lot of cooking videos while procrastinating"
+},
+{
+"dt": 306.8,
+"tag": "misc",
+"author": "Tash",
+"text": "has anyone noticed it's gotten super cold suddenly? I had to dig out the winter coat this morning"
+},
+{
+"dt": 308.2,
+"tag": "misc",
+"author": "Kenji",
+"text": "my flat is like 16 degrees inside and I refuse to turn the heating on until December, it's a matter of principle"
+},
+{
+"dt": 309.6,
+"tag": "misc",
+"author": "Mara",
+"text": "Kenji turning his home into a fridge to save 4 bucks on heating"
+},
+{
+"dt": 311.0,
+"tag": "misc",
+"author": "Kenji",
+"text": "it's about discipline Mara. I have three hoodies on, it's fine"
+},
+{
+"dt": 312.4,
+"tag": "misc",
+"author": "Wren",
+"text": "three hoodies is a cry for help"
+},
+{
+"dt": 313.6,
+"tag": "misc",
+"author": "Sol",
+"text": "I just bought one of those heated blankets, it's the best thing I own. I live in it now, like a burrito"
+},
+{
+"dt": 315.0,
+"tag": "misc",
+"author": "Bobby",
+"text": "the heated blanket gang is real, I got one last winter and I haven't been cold since"
+},
+{
+"dt": 316.4,
+"tag": "misc",
+"author": "Priya",
+"text": "they use barely any electricity too, it's way cheaper than heating the whole room"
+},
+{
+"dt": 317.7,
+"tag": "misc",
+"author": "Kenji",
+"text": "ok fine, I'll look at heated blankets. but only because I can't feel my toes"
+},
+{
+"dt": 319.0,
+"tag": "misc",
+"author": "Tash",
+"text": "Kenji's principles lasted exactly three messages"
+},
+{
+"dt": 320.4,
+"tag": "misc",
+"author": "Mara",
+"text": "ok I'm making tea, anyone want to discuss the tournament predictions before the final"
+},
+{
+"dt": 321.9,
+"tag": "misc",
+"author": "Dex",
+"text": "the underdogs win 3-1, the sniper kid gets MVP, the screaming caster loses his voice by map three"
+},
+{
+"dt": 324.2,
+"tag": "misc",
+"author": "Priya",
+"text": "bold, I'll say 3-2, it's going to go all five maps and be the best final in years"
+},
+{
+"dt": 325.5,
+"tag": "misc",
+"author": "Kenji",
+"text": "favourites 3-0, the underdog story ends tonight, I'm sorry for being realistic"
+},
+{
+"dt": 326.9,
+"tag": "misc",
+"author": "Wren",
+"text": "Kenji with the cold-hearted prediction, he's channeling his freezing apartment"
+},
+{
+"dt": 328.2,
+"tag": "misc",
+"author": "Sol",
+"text": "whoever loses the predictions buys the snacks next Wednesday at the board game cafe"
+},
+{
+"dt": 329.6,
+"tag": "misc",
+"author": "Bobby",
+"text": "deal, and I predict 3-2 underdogs, and I'll be bringing the chili crisp regardless"
+},
+{
+"dt": 331.0,
+"tag": "misc",
+"author": "Tash",
+"text": "chili crisp at the board game cafe, the agenda continues"
+},
+{
+"dt": 332.3,
+"tag": "misc",
+"author": "Mara",
+"text": "tea's ready, the cat is on my lap, I am not moving until the final ends"
+},
+{
+"dt": 333.6,
+"tag": "misc",
+"author": "Wren",
+"text": "same, heated blanket acquired from my partner, I'm settled in for the night"
+},
+{
+"dt": 334.9,
+"tag": "misc",
+"author": "Kenji",
+"text": "still three hoodies here, but I'm ordering the blanket now, it arrives Tuesday"
+},
+{
+"dt": 336.4,
+"tag": "misc",
+"author": "Dex",
+"text": "I hope your blanket doesn't go on a road trip like my mouse mat"
+},
+{
+"dt": 337.7,
+"tag": "misc",
+"author": "Priya",
+"text": "it will visit four towns and arrive in March"
+},
+{
+"dt": 339.1,
+"tag": "misc",
+"author": "Sol",
+"text": "alright, stream link going up in the voice channel in a few minutes, get your snacks ready"
+},
+{
+"dt": 340.5,
+"tag": "lan",
+"author": "Wren",
+"text": "ok weekend LAN planning, where are we doing it this time? last time at Kenji's apartment the breaker tripped twice and we lost the whole AoE2 match"
+},
+{
+"dt": 341.8,
+"tag": "misc",
+"author": "Tash",
+"text": "lmao the breaker. I still have flashbacks of that 50 minute Age of Empires game just vanishing mid-castle-age"
+},
+{
+"dt": 343.3,
+"tag": "lan",
+"author": "Bobby",
+"text": "my garage. it's free, there are two separate circuits out there since my dad wired up the workshop, and there's parking on the driveway for like four cars"
+},
+{
+"dt": 344.7,
+"tag": "elden",
+"author": "Kenji",
+"text": "unrelated but I FINALLY beat Messmer last night after 60-something tries and I'm still mad about it. that DLC is just not fair, the second phase is pure visual noise"
+},
+{
+"dt": 346.2,
+"tag": "misc",
+"author": "Sol",
+"text": "60 tries is crazy, did you at least get a clip of the kill"
+},
+{
+"dt": 347.6,
+"tag": "elden",
+"author": "Kenji",
+"text": "no because obs crashed at the exact moment he died, the universe hates me"
+},
+{
+"dt": 349.1,
+"tag": "lan",
+"author": "Wren",
+"text": "Bobby's garage has no heating though. it's going to be like 4 degrees on saturday night, we'd be gaming in gloves"
+},
+{
+"dt": 350.4,
+"tag": "lan",
+"author": "Bobby",
+"text": "I have two space heaters, it was fine in October"
+},
+{
+"dt": 352.1,
+"tag": "lan",
+"author": "Wren",
+"text": "in October it was 15 degrees outside lol"
+},
+{
+"dt": 353.5,
+"tag": "misc",
+"author": "Mara",
+"text": "who's ordering food tonight, I'm starving and I refuse to cook after this week"
+},
+{
+"dt": 354.9,
+"tag": "misc",
+"author": "Tash",
+"text": "thai place on 5th? the green curry there slaps and they're fast"
+},
+{
+"dt": 356.3,
+"tag": "misc",
+"author": "Mara",
+"text": "thai works, put me down for pad see ew"
+},
+{
+"dt": 357.8,
+"tag": "elden",
+"author": "Sol",
+"text": "Kenji the Messmer fight is completely fair once you stop rolling into the fire swings. you're supposed to roll toward him, not away, every single delayed attack has a tell"
+},
+{
+"dt": 359.2,
+"tag": "elden",
+"author": "Kenji",
+"text": "\"completely fair\" says the guy who summoned Ansbach and the mimic tear for every boss"
+},
+{
+"dt": 360.6,
+"tag": "elden",
+"author": "Sol",
+"text": "spirit ashes are a game mechanic, not cheating. the game literally gives them to you"
+},
+{
+"dt": 361.9,
+"tag": "misc",
+"author": "Dex",
+"text": "lol here we go again with the spirit ash discourse"
+},
+{
+"dt": 363.2,
+"tag": "lan",
+"author": "Mara",
+"text": "what about my place? no wait, my landlord would kill me if eight people showed up with towers at 9pm"
+},
+{
+"dt": 364.6,
+"tag": "lan",
+"author": "Wren",
+"text": "honestly I think we should just rent the room at the Eastside community hall. it's 60 bucks for the whole Saturday, split eight ways that's 7.50 each, it has proper heating, a kitchen, tables, and a dedicated 32 amp circuit because they do events there"
+},
+{
+"dt": 366.0,
+"tag": "lan",
+"author": "Bobby",
+"text": "60 bucks to sit in a room with fluorescent lights and a mandatory 11pm closing time? hard pass"
+},
+{
+"dt": 367.5,
+"tag": "lan",
+"author": "Wren",
+"text": "is it 11? I thought they said midnight"
+},
+{
+"dt": 368.8,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok separate question because my 2070 Super is finally dying, the fans are making a noise like a dentist drill. what's the best card for 1440p right now, I'm thinking 5070 Ti"
+},
+{
+"dt": 370.2,
+"tag": "gpu",
+"author": "Priya",
+"text": "9070 XT, not even close for the money. same 16GB of VRAM, basically the same raster performance at 1440p, and it's like 150 cheaper where I live"
+},
+{
+"dt": 371.7,
+"tag": "gpu",
+"author": "Dex",
+"text": "but DLSS 4 though. the transformer model is genuinely better than FSR, and multi frame gen is huge for the high refresh monitor I have"
+},
+{
+"dt": 375.1,
+"tag": "gpu",
+"author": "Tash",
+"text": "Dex has been saying \"my card is dying\" for two years and it's still alive"
+},
+{
+"dt": 376.6,
+"tag": "gpu",
+"author": "Dex",
+"text": "it's REALLY dying this time, it artifacts in Cyberpunk now, green squares everywhere"
+},
+{
+"dt": 378.0,
+"tag": "gpu",
+"author": "Priya",
+"text": "FSR 4 closed most of that gap, Digital Foundry put it somewhere between DLSS 3 and DLSS 4 in quality. and you don't need frame gen at 1440p with either card, both do 100+ fps native in most games"
+},
+{
+"dt": 379.6,
+"tag": "gpu",
+"author": "Mara",
+"text": "wait is the 9070 XT the one that had the melting connector stuff"
+},
+{
+"dt": 381.0,
+"tag": "gpu",
+"author": "Priya",
+"text": "no that's the 5090 with the 12VHPWR thing, most 9070 XT models just use normal 8-pin connectors"
+},
+{
+"dt": 382.3,
+"tag": "elden",
+"author": "Kenji",
+"text": "the problem isn't the tells, it's that the DLC scaling went insane. you have to collect scadutree fragments just so bosses don't two-shot you. that's not difficulty, that's a hidden level requirement"
+},
+{
+"dt": 383.6,
+"tag": "elden",
+"author": "Sol",
+"text": "it's literally the same thing as leveling up in the base game, just a separate number. you find fragments by exploring, which is the whole point of the map"
+},
+{
+"dt": 385.0,
+"tag": "misc",
+"author": "Bobby",
+"text": "did anyone else see that the new Deadlock patch removed the hero I mained, I'm devastated"
+},
+{
+"dt": 386.5,
+"tag": "misc",
+"author": "Dex",
+"text": "rip Bobby's main, 2026-2026"
+},
+{
+"dt": 387.9,
+"tag": "lan",
+"author": "Wren",
+"text": "just checked, the hall closes at midnight on Saturdays, and we can get in at 10am. that's 14 hours of gaming with heating and a real network jack from the building"
+},
+{
+"dt": 389.2,
+"tag": "lan",
+"author": "Bobby",
+"text": "the network in public buildings is always locked down though, half the ports will be blocked and we can't host anything"
+},
+{
+"dt": 390.5,
+"tag": "lan",
+"author": "Wren",
+"text": "we bring our own switch anyway, we just need power and tables. nobody is playing over the building wifi"
+},
+{
+"dt": 391.9,
+"tag": "gpu",
+"author": "Dex",
+"text": "I play a lot of Cyberpunk and Alan Wake 2 though, path tracing on AMD is still way worse. on the 9070 XT path tracing is like 40% slower than the 5070 Ti"
+},
+{
+"dt": 394.6,
+"tag": "gpu",
+"author": "Priya",
+"text": "sure, path tracing is the one place Nvidia still wins clearly. but you're paying 150 extra for a feature you'll use in two games, and you'll turn it off anyway because 45 fps with path tracing feels awful on a 165Hz monitor"
+},
+{
+"dt": 396.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "I will NOT turn it off, path tracing in Cyberpunk is the best looking thing in gaming right now"
+},
+{
+"dt": 397.5,
+"tag": "gpu",
+"author": "Sol",
+"text": "Dex buying a GPU for exactly one game he's already finished three times"
+},
+{
+"dt": 398.9,
+"tag": "gpu",
+"author": "Dex",
+"text": "four times actually, I'm doing a netrunner build now"
+},
+{
+"dt": 400.2,
+"tag": "elden",
+"author": "Tash",
+"text": "I'm with Kenji honestly, the DLC is hard in a way the base game wasn't. I bounced off Rellana like 30 times before I found out there was a fragment cave I'd skipped"
+},
+{
+"dt": 401.8,
+"tag": "elden",
+"author": "Sol",
+"text": "that's an exploration problem not a difficulty problem"
+},
+{
+"dt": 403.5,
+"tag": "elden",
+"author": "Kenji",
+"text": "\"you didn't explore enough so the game punishes you with an impossible boss\" is a design problem, Sol"
+},
+{
+"dt": 404.8,
+"tag": "misc",
+"author": "Mara",
+"text": "food order is in, 40 min, Tash you owe me 14 for the curry"
+},
+{
+"dt": 406.2,
+"tag": "misc",
+"author": "Tash",
+"text": "sending it now, thank you queen"
+},
+{
+"dt": 407.6,
+"tag": "gpu",
+"author": "Priya",
+"text": "here are the numbers from the review I keep linking, 1440p ultra, average of 25 games: 9070 XT 112 fps, 5070 Ti 116 fps. that's a 3.5% difference for about 20% more money. ray tracing average across their RT suite: 9070 XT 71 fps, 5070 Ti 79 fps"
+},
+{
+"dt": 409.0,
+"tag": "gpu",
+"author": "Mara",
+"text": "that's really not much of a difference? I thought Nvidia was way ahead"
+},
+{
+"dt": 410.4,
+"tag": "gpu",
+"author": "Priya",
+"text": "they were last generation. RDNA 4 fixed a lot, the RT cores are way better than on the 7000 series"
+},
+{
+"dt": 411.8,
+"tag": "gpu",
+"author": "Dex",
+"text": "averages hide stuff though. look at the 1% lows in Alan Wake and Black Myth Wukong, nvidia is way smoother there"
+},
+{
+"dt": 413.5,
+"tag": "gpu",
+"author": "Priya",
+"text": "the 1% lows are within 5% in that same review, I literally checked before typing this"
+},
+{
+"dt": 414.9,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok but resale value. nvidia cards hold their value way better, I sold my 1080 for 200 bucks after five years"
+},
+{
+"dt": 416.4,
+"tag": "gpu",
+"author": "Priya",
+"text": "you're arguing about resale value of a card you said you'd use for five years. that 150 now is worth more than maybe 50 more when you sell it in 2031"
+},
+{
+"dt": 417.8,
+"tag": "gpu",
+"author": "Kenji",
+"text": "Priya out here doing GPU financial planning"
+},
+{
+"dt": 419.4,
+"tag": "lan",
+"author": "Mara",
+"text": "whatever we pick, can we please not do it at Tash's place again, the stairs to that basement are a death trap when you carry a 20kg tower"
+},
+{
+"dt": 420.7,
+"tag": "lan",
+"author": "Tash",
+"text": "hey my basement is cozy. also free. also has a fridge"
+},
+{
+"dt": 422.1,
+"tag": "lan",
+"author": "Wren",
+"text": "Tash your basement has exactly one outlet and it's behind the washing machine"
+},
+{
+"dt": 423.4,
+"tag": "lan",
+"author": "Tash",
+"text": "power strips exist Wren"
+},
+{
+"dt": 424.7,
+"tag": "lan",
+"author": "Wren",
+"text": "eight gaming PCs and four monitors on one 16A outlet through power strips is how houses burn down"
+},
+{
+"dt": 426.0,
+"tag": "misc",
+"author": "Bobby",
+"text": "lol Wren the electrician has entered the chat"
+},
+{
+"dt": 427.3,
+"tag": "elden",
+"author": "Sol",
+"text": "like be honest, how many of you actually used the scadutree blessing system properly before complaining. it's +5% damage and damage negation per level, by level 10 the bosses are reasonable"
+},
+{
+"dt": 428.9,
+"tag": "elden",
+"author": "Kenji",
+"text": "I was at blessing 12 for Messmer and he still took 70% of my health with one combo"
+},
+{
+"dt": 430.3,
+"tag": "elden",
+"author": "Sol",
+"text": "what armor were you wearing though"
+},
+{
+"dt": 431.7,
+"tag": "elden",
+"author": "Kenji",
+"text": "...the raging wolf set"
+},
+{
+"dt": 433.0,
+"tag": "elden",
+"author": "Sol",
+"text": "so you were wearing a medium-light armor with like 30% physical negation and complaining that fire damage hurt. Messmer is fire, wear the fire resistance talisman and some heavier stuff and he's way more manageable"
+},
+{
+"dt": 434.4,
+"tag": "elden",
+"author": "Tash",
+"text": "ok Sol has a point about the armor though Kenji"
+},
+{
+"dt": 435.8,
+"tag": "elden",
+"author": "Kenji",
+"text": "I'm not going to switch my drip for a boss fight, I have standards"
+},
+{
+"dt": 437.2,
+"tag": "misc",
+"author": "Dex",
+"text": "Kenji's drip over survival, respect"
+},
+{
+"dt": 438.6,
+"tag": "gpu",
+"author": "Dex",
+"text": "what about drivers? AMD drivers have been a mess for years, I remember the 5700 XT black screen saga"
+},
+{
+"dt": 440.2,
+"tag": "gpu",
+"author": "Priya",
+"text": "that was 2019, Dex. Adrenalin has been stable for ages now, and Nvidia had their own broken driver run this year with the black screen issues on the 50 series"
+},
+{
+"dt": 442.3,
+"tag": "gpu",
+"author": "Mara",
+"text": "I had a 6800 XT for three years and literally never had a driver problem fwiw"
+},
+{
+"dt": 444.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "one anecdote isn't data, Mara"
+},
+{
+"dt": 445.3,
+"tag": "gpu",
+"author": "Mara",
+"text": "your 5700 XT story is also one anecdote lmao"
+},
+{
+"dt": 446.6,
+"tag": "misc",
+"author": "Sol",
+"text": "get rekt Dex"
+},
+{
+"dt": 448.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "fine but the 5070 Ti is also way more efficient, 300W vs 304W board power or whatever, and the coolers are quieter"
+},
+{
+"dt": 449.2,
+"tag": "gpu",
+"author": "Priya",
+"text": "you just said 300 vs 304, that's the same number. and noise depends on the specific card model, not the chip. the Sapphire Pulse 9070 XT is one of the quietest cards this generation"
+},
+{
+"dt": 450.7,
+"tag": "lan",
+"author": "Bobby",
+"text": "real question about the hall, can we bring our own food and drinks? and is there wifi for people who want to download updates the day of, because someone ALWAYS has a 40GB update"
+},
+{
+"dt": 452.0,
+"tag": "lan",
+"author": "Wren",
+"text": "yes to food, they have a kitchen with a fridge and a microwave. no alcohol though, it's a council building"
+},
+{
+"dt": 453.4,
+"tag": "lan",
+"author": "Bobby",
+"text": "no alcohol at a LAN party. absolutely not, that's the whole reason we do it at someone's house"
+},
+{
+"dt": 454.8,
+"tag": "lan",
+"author": "Wren",
+"text": "you drank one beer the entire last LAN Bobby, you spent the whole night drinking energy drinks"
+},
+{
+"dt": 456.1,
+"tag": "lan",
+"author": "Bobby",
+"text": "it's about the principle"
+},
+{
+"dt": 457.5,
+"tag": "misc",
+"author": "Tash",
+"text": "Bobby defending his constitutional right to one beer"
+},
+{
+"dt": 459.7,
+"tag": "elden",
+"author": "Kenji",
+"text": "also can we talk about Radahn's second phase in the final fight. the holy light explosions cover the entire screen, you literally can't see his sword half the time"
+},
+{
+"dt": 461.0,
+"tag": "elden",
+"author": "Sol",
+"text": "that one I'll give you, the final boss phase two is overtuned and the visual noise is real. even FromSoft nerfed it in a patch"
+},
+{
+"dt": 462.3,
+"tag": "elden",
+"author": "Kenji",
+"text": "THANK YOU. so you admit the DLC is too hard"
+},
+{
+"dt": 464.9,
+"tag": "elden",
+"author": "Sol",
+"text": "I admit one phase of one boss is overtuned. that doesn't make the whole DLC too hard. Bayle, Rellana, Midra, Romina, those are all fair fights"
+},
+{
+"dt": 466.3,
+"tag": "elden",
+"author": "Tash",
+"text": "Romina is fair? the rot clouds stack up forever"
+},
+{
+"dt": 467.8,
+"tag": "elden",
+"author": "Sol",
+"text": "Romina is fair if you don't stand in the rot clouds Tash, that's kind of the point of the rot clouds"
+},
+{
+"dt": 469.3,
+"tag": "misc",
+"author": "Mara",
+"text": "lol Sol is just going \"get good\" in a fancier way"
+},
+{
+"dt": 470.7,
+"tag": "elden",
+"author": "Sol",
+"text": "I'm going \"learn the boss\" which is literally what every souls game is about"
+},
+{
+"dt": 472.1,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok what about the people who say 12GB is enough and you don't need 16. could I get a 5070 instead and save even more?"
+},
+{
+"dt": 473.5,
+"tag": "gpu",
+"author": "Priya",
+"text": "no, 12GB is already limiting at 1440p with ultra textures in some games. Indiana Jones and the Great Circle eats more than 12GB with path tracing on. both the cards we're arguing about have 16, which is the right amount"
+},
+{
+"dt": 474.9,
+"tag": "gpu",
+"author": "Mara",
+"text": "the 5070 has 12? that's sad for that price"
+},
+{
+"dt": 476.3,
+"tag": "gpu",
+"author": "Priya",
+"text": "yes, that's why it's a bad buy, and the 9070 non-XT with 16GB is the better card at that price point too"
+},
+{
+"dt": 477.6,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok so it's between the 9070 XT at 649 and the 5070 Ti at 799 here"
+},
+{
+"dt": 478.9,
+"tag": "gpu",
+"author": "Priya",
+"text": "150 difference. and the 9070 XT matches it in raster, loses by ~10% in RT, and you said you mostly play at 1440p high refresh, which is a raster scenario for 95% of games"
+},
+{
+"dt": 480.3,
+"tag": "lan",
+"author": "Mara",
+"text": "can we just vote? Bobby's garage, Wren's hall, Tash's death basement"
+},
+{
+"dt": 481.6,
+"tag": "lan",
+"author": "Tash",
+"text": "please stop calling it the death basement"
+},
+{
+"dt": 483.0,
+"tag": "lan",
+"author": "Kenji",
+"text": "I vote hall honestly, after last time I don't trust any residential wiring with eight gaming PCs"
+},
+{
+"dt": 484.3,
+"tag": "lan",
+"author": "Bobby",
+"text": "traitor"
+},
+{
+"dt": 485.7,
+"tag": "lan",
+"author": "Sol",
+"text": "hall. heating and a kitchen beats free"
+},
+{
+"dt": 487.0,
+"tag": "lan",
+"author": "Bobby",
+"text": "I'll put the space heaters on their own circuit, I'll even run an extension from the house"
+},
+{
+"dt": 488.5,
+"tag": "lan",
+"author": "Wren",
+"text": "Bobby you just described a fire hazard as a selling point"
+},
+{
+"dt": 490.3,
+"tag": "misc",
+"author": "Dex",
+"text": "lmao"
+},
+{
+"dt": 491.8,
+"tag": "misc",
+"author": "Tash",
+"text": "Wren with the fire safety facts tonight"
+},
+{
+"dt": 493.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "what about the warranty and coil whine though, I've read that some 9070 XT cards have terrible coil whine"
+},
+{
+"dt": 494.4,
+"tag": "gpu",
+"author": "Priya",
+"text": "coil whine is a lottery on literally every card brand. the 5070 Ti Founders Edition is known for coil whine too. not an argument for either"
+},
+{
+"dt": 495.7,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok fine. what about DLSS being in more games than FSR 4"
+},
+{
+"dt": 497.0,
+"tag": "gpu",
+"author": "Priya",
+"text": "that's true, and it's the strongest point you've made. DLSS is in way more games. but OptiScaler can swap FSR 4 into most DLSS games now, and AMD is adding FSR 4 to more titles every month"
+},
+{
+"dt": 498.4,
+"tag": "gpu",
+"author": "Dex",
+"text": "OptiScaler is a mod, I don't want to mess with mods for every game"
+},
+{
+"dt": 499.7,
+"tag": "gpu",
+"author": "Mara",
+"text": "Dex has 400 mods in Skyrim but suddenly modding is too much effort"
+},
+{
+"dt": 501.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "SKYRIM IS DIFFERENT"
+},
+{
+"dt": 502.3,
+"tag": "misc",
+"author": "Sol",
+"text": "food's here I think, I heard the door"
+},
+{
+"dt": 503.7,
+"tag": "misc",
+"author": "Mara",
+"text": "it's mine, the pad see ew has arrived, brb"
+},
+{
+"dt": 505.0,
+"tag": "elden",
+"author": "Tash",
+"text": "has anyone actually done the full DLC on a first character without spirit ashes and without the mimic tear? because I tried and I gave up at Bayle"
+},
+{
+"dt": 506.3,
+"tag": "elden",
+"author": "Kenji",
+"text": "that's my whole point, the DLC is balanced around using every crutch the game offers. if the intended experience requires summons, that's a design choice that makes it too hard for people who want to solo"
+},
+{
+"dt": 507.9,
+"tag": "elden",
+"author": "Sol",
+"text": "it's not balanced around summons, it's balanced around the blessing level. people solo it at blessing 15+ all the time, no summons. the challenge runners do it at blessing 0 even"
+},
+{
+"dt": 509.5,
+"tag": "elden",
+"author": "Kenji",
+"text": "challenge runners are not normal people Sol"
+},
+{
+"dt": 510.9,
+"tag": "elden",
+"author": "Sol",
+"text": "neither are people who die 60 times to Messmer in the wrong armor and then blame the game"
+},
+{
+"dt": 512.2,
+"tag": "misc",
+"author": "Bobby",
+"text": "ooooof"
+},
+{
+"dt": 513.5,
+"tag": "misc",
+"author": "Dex",
+"text": "Sol choosing violence today"
+},
+{
+"dt": 514.8,
+"tag": "gpu",
+"author": "Dex",
+"text": "I've been looking at the Steam hardware survey and like 75% of people are on Nvidia. that many people can't all be wrong"
+},
+{
+"dt": 516.1,
+"tag": "gpu",
+"author": "Priya",
+"text": "that's market share and prebuilts, not proof it's the better buy. most of those are laptops and prebuilt PCs with whatever the OEM picked. it says nothing about price to performance at 650 vs 800"
+},
+{
+"dt": 517.5,
+"tag": "gpu",
+"author": "Mara",
+"text": "yeah that's kind of an appeal to popularity Dex"
+},
+{
+"dt": 519.0,
+"tag": "gpu",
+"author": "Dex",
+"text": "ok ok. honestly if I'm being real I mostly play Apex and Deadlock at 165 fps, path tracing is like two games I already finished"
+},
+{
+"dt": 520.5,
+"tag": "gpu",
+"author": "Priya",
+"text": "so 95% of your gaming is high refresh esports raster, where the 9070 XT matches the 5070 Ti, and you'd save 150 bucks that you could put toward a better monitor or the LAN"
+},
+{
+"dt": 521.9,
+"tag": "gpu",
+"author": "Dex",
+"text": "fine. you win on value, I'll admit the 9070 XT makes more sense for what I actually play. I still think DLSS is better and I'll be sad every time I boot Cyberpunk"
+},
+{
+"dt": 523.2,
+"tag": "gpu",
+"author": "Priya",
+"text": "you can still play Cyberpunk with FSR 4 and RT on, it looks great. just not path tracing at 120 fps"
+},
+{
+"dt": 524.6,
+"tag": "gpu",
+"author": "Kenji",
+"text": "Dex getting talked out of Nvidia by Priya, never thought I'd see the day"
+},
+{
+"dt": 526.1,
+"tag": "gpu",
+"author": "Mara",
+"text": "wait so which one do I get if I'm upgrading from a 1660 Super and only play Valorant and Stardew lol"
+},
+{
+"dt": 527.6,
+"tag": "gpu",
+"author": "Priya",
+"text": "Mara you need a 9060 XT or a used 6700 XT, you're fine with way less"
+},
+{
+"dt": 528.8,
+"tag": "lan",
+"author": "Wren",
+"text": "ok tally: hall has Kenji, Sol, me, and probably Mara because she hates stairs. Bobby's garage has Bobby. Tash's basement has Tash"
+},
+{
+"dt": 530.3,
+"tag": "lan",
+"author": "Mara",
+"text": "yes hall, I am not carrying a tower down those stairs ever again"
+},
+{
+"dt": 531.6,
+"tag": "lan",
+"author": "Bobby",
+"text": "fine, hall. but I'm bringing the projector and we're doing Mario Kart on the big wall at midnight before they kick us out"
+},
+{
+"dt": 533.0,
+"tag": "lan",
+"author": "Wren",
+"text": "deal, I'll book it tomorrow morning, I'll pay and you all Venmo me 7.50"
+},
+{
+"dt": 534.5,
+"tag": "lan",
+"author": "Tash",
+"text": "I'll bring the 16-port switch and the long cables"
+},
+{
+"dt": 535.8,
+"tag": "misc",
+"author": "Sol",
+"text": "I'll bring snacks, but not the weird Korean chips this time, Dex"
+},
+{
+"dt": 537.1,
+"tag": "misc",
+"author": "Dex",
+"text": "those chips were elite and you know it"
+},
+{
+"dt": 538.5,
+"tag": "elden",
+"author": "Kenji",
+"text": "final word on the DLC: it's too hard for a normal player who doesn't want to farm fragments, I stand by it"
+},
+{
+"dt": 540.5,
+"tag": "elden",
+"author": "Sol",
+"text": "final word: it's hard, not too hard. the blessing system, the armor, and learning the tells exist for a reason. one overtuned final boss phase doesn't make the whole thing unfair"
+},
+{
+"dt": 541.9,
+"tag": "elden",
+"author": "Tash",
+"text": "honestly I agree with Sol more than I'd like to admit, I went back after finding fragments and Rellana was way more manageable"
+},
+{
+"dt": 543.2,
+"tag": "elden",
+"author": "Kenji",
+"text": "Tash you were on my side twenty minutes ago"
+},
+{
+"dt": 544.5,
+"tag": "elden",
+"author": "Tash",
+"text": "I am a free agent, I follow the arguments"
+},
+{
+"dt": 545.9,
+"tag": "misc",
+"author": "Mara",
+"text": "pad see ew is gone, it was perfect, ten out of ten"
+},
+{
+"dt": 547.1,
+"tag": "misc",
+"author": "Bobby",
+"text": "I'm going to queue some Deadlock, anyone in? even though they deleted my main"
+},
+{
+"dt": 548.6,
+"tag": "gpu",
+"author": "Dex",
+"text": "I'm in for a couple, then I need to go price check the 9070 XT models"
+},
+{
+"dt": 549.9,
+"tag": "gpu",
+"author": "Priya",
+"text": "get the Sapphire Pulse or the Hellhound, both are quiet and cheap. avoid the overpriced triple-fan ones with RGB that cost almost as much as the 5070 Ti"
+},
+{
+"dt": 551.3,
+"tag": "misc",
+"author": "Kenji",
+"text": "I'm in for Deadlock too, need to forget about Messmer"
+},
+{
+"dt": 552.6,
+"tag": "misc",
+"author": "Wren",
+"text": "LAN booking is confirmed for Saturday 10 to midnight, I'll send the address in the group chat tomorrow"
+},
+{
+"dt": 554.0,
+"tag": "misc",
+"author": "Tash",
+"text": "let's gooo"
+},
+{
+"dt": 555.4,
+"tag": "misc",
+"author": "Sol",
+"text": "see you all in Deadlock, try not to feed, Bobby"
+},
+{
+"dt": 556.7,
+"tag": "misc",
+"author": "Bobby",
+"text": "no promises"
+}
+],
+"replies": {
+"truncated_strongest_point": "Sol's strongest point was the concession itself: at 15:43 Priya admitted that for a big single-player game \"waiting 6 months is the smarter buy,\" which left Sol's position standing with only the multiplayer and indie exceptions",
+"clarify_with_trailing_text": "🤔 What should I rule on? The only messages at 15:22 are two casual remarks from Testbot about the gym and a loud coffee machine — no dispute or question to judge.",
+"summary_latest_topic_only": "15:40–15:43: Wren pushed the Eastside community hall ($60, heating, 32A circuit, kitchen); Bobby argued for his garage, then objected to the hall’s no-alcohol rule and closing time. Tash’s basement and Mara’s place were ruled out over wiring and landlord issues. Kenji and Sol backed the hall; Mara joined over the stairs. Bobby conceded, keeping projector Mario Kart; Wren books Saturday 10–midnight.",
+"first_location_answer": "Bobby made the first location suggestion, at 15:40: his garage — free, two separate circuits, and driveway parking for about four cars. That came right after Wren asked where to hold it."
+},
+"summons": [
+"who won the GPU argument?",
+"when did someone first suggest a location for the LAN?",
+"tldr",
+"summarize"
+]
+}

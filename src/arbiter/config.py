@@ -34,11 +34,18 @@ class Settings(BaseSettings):
     # Empty means the default (deny data collection); "{}" sends no provider preferences.
     openrouter_provider_prefs: str = DEFAULT_PROVIDER_PREFS
     llm_timeout_seconds: float = 30
+    # OpenRouter `reasoning` control for both calls (see arbiter.llm.reasoning_param):
+    # off (default: reasoning disabled), minimal|low|medium|high, a token cap, or "default".
+    # Reasoning tokens count against each call's max_tokens budget.
+    llm_reasoning: str = "off"
 
     context_window_hours: int = 24
     import_full_history: bool = True
     recall_max_tokens: int = 15000
     max_context_tokens: int = 30000
+    # The selector (call 1) is SKIPPED when the window has <= SELECTOR_SKIP_MESSAGES messages
+    # OR <= SELECTOR_SKIP_TOKENS tokens (pipeline.should_skip_selector). It therefore only runs
+    # when BOTH limits are exceeded (> 100 messages AND > 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
     verdict_cache_minutes: int = 10
@@ -106,6 +113,20 @@ class Settings(BaseSettings):
     @property
     def effective_selector_model(self) -> str:
         return self.selector_model or self.llm_model
+
+    @field_validator("llm_reasoning")
+    @classmethod
+    def _valid_reasoning(cls, v: str) -> str:
+        from arbiter.llm import reasoning_param
+
+        reasoning_param(v)  # raises ValueError on garbage
+        return v
+
+    @property
+    def reasoning(self) -> dict[str, Any] | None:
+        from arbiter.llm import reasoning_param
+
+        return reasoning_param(self.llm_reasoning)
 
     @property
     def provider_prefs(self) -> dict[str, Any]:

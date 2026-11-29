@@ -20,12 +20,20 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from arbiter import prompts
 from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
-from arbiter.llm import ChatModel, LLMError
+from arbiter.llm import CallInfo, ChatModel, LLMError, http_status
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 
 log = logging.getLogger(__name__)
 
 CLARIFY_TTL_SECONDS = 300
+# Model budgets. Our output filter enforces the visible length (≤600 chars), so these only need
+# to be generous enough that reasoning tokens / a JSON header never truncate an answer.
+ARBITER_MAX_TOKENS = 1200
+SUMMARY_MAX_TOKENS = 1600
+ALIAS_HEADER_TOKENS = 300
+SELECTOR_MAX_TOKENS = 4000
+RECALL_PLANNER_MAX_TOKENS = 800
+RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
 CLARIFY_DEFAULT = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
@@ -91,7 +99,13 @@ class NullProgress:
 # Pure helpers
 # ---------------------------------------------------------------------------
 def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) -> bool:
-    """SPEC §4.2: skip call 1 when the window is small by messages OR by tokens."""
+    """SPEC §4.2: skip call 1 when the window is small by messages OR by tokens.
+
+    Equivalently, the selector runs only when BOTH limits are exceeded: more than
+    ``selector_skip_messages`` (100) messages AND more than ``selector_skip_tokens`` (10k)
+    tokens. At ~15 tokens per chat message that takes roughly 650+ messages; a long window of
+    short messages is therefore sent whole to the arbiter. (Deliberately unchanged; open
+    question for the owner, see README "Configuration".)"""
     return n_messages <= cfg.selector_skip_messages or n_tokens <= cfg.selector_skip_tokens
 
 
@@ -188,33 +202,72 @@ class SelectorOutput(BaseModel):
 
 
 class SelectorError(ValueError):
-    pass
+    """Unusable selector output. ``reason`` is a short, content-free description for logs."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+_FENCE_ANY = re.compile(r"```(?:json|JSON)?")
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Parse the first JSON object in a model response (tolerates code fences / chatter)."""
-    s = raw.strip()
-    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
-    try:
-        obj = json.loads(s)
-    except json.JSONDecodeError:
-        start, end = s.find("{"), s.rfind("}")
-        if start < 0 or end <= start:
-            raise SelectorError("no JSON object in response") from None
+    """Parse the first JSON object in a model response. Tolerates code fences anywhere,
+    chatter before it and trailing text after it (raw_decode from each '{' in turn)."""
+    s = _FENCE_ANY.sub("", raw).strip()
+    if not s:
+        raise SelectorError("parse: empty response")
+    pos = s.find("{")
+    if pos < 0:
+        raise SelectorError("parse: no JSON object in response")
+    last: json.JSONDecodeError | None = None
+    for _ in range(8):  # a few candidates only; never quadratic on big outputs
         try:
-            obj = json.loads(s[start : end + 1])
+            obj, _end = _DECODER.raw_decode(s, pos)
         except json.JSONDecodeError as exc:
-            raise SelectorError("invalid JSON") from exc
-    if not isinstance(obj, dict):
-        raise SelectorError("JSON is not an object")
-    return obj
+            last = exc
+            pos = s.find("{", pos + 1)
+            if pos < 0:
+                break
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = s.find("{", pos + 1)
+        if pos < 0:
+            break
+    detail = f"{last.msg} at char {last.pos}" if last else "no object"
+    raise SelectorError(f"parse: invalid JSON ({detail})")
+
+
+def _validation_reason(exc: ValidationError) -> str:
+    parts = [
+        f"{'.'.join(str(x) for x in e.get('loc', ())) or '<root>'}: {e.get('type')}"
+        for e in exc.errors()[:5]
+    ]
+    return "validation: " + "; ".join(parts)
 
 
 def parse_selector_output(raw: str) -> SelectorOutput:
     try:
         return SelectorOutput.model_validate(extract_json_object(raw))
     except ValidationError as exc:
-        raise SelectorError(f"schema validation failed: {exc.error_count()} errors") from exc
+        raise SelectorError(_validation_reason(exc)) from exc
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Short reason for a failed model call or unusable output; never contains chat text."""
+    if isinstance(exc, SelectorError):
+        return exc.reason
+    if isinstance(exc, LLMError):
+        status = http_status(exc)
+        cause = exc.__cause__
+        if status is not None:
+            return f"HTTP {status}"
+        if cause is not None and "Timeout" in type(cause).__name__:
+            return "timeout"
+        return f"llm: {type(cause).__name__ if cause else exc.user_message}"
+    return type(exc).__name__
 
 
 def validate_ids(ids: Iterable[str], short_to_id: Mapping[str, int]) -> list[int]:
@@ -278,6 +331,35 @@ def header_state(buf: str) -> str:
     except json.JSONDecodeError:
         return "pending"
     return "complete"
+
+
+_SENTENCE_END = re.compile(r"[.!?…](?:[\"'”’)\]]*)(?=\s|$)")
+
+
+def trim_to_sentence(text: str) -> str:
+    """Cut a length-truncated reply back to its last complete sentence (never post a
+    fragment). Without any sentence end, mark the cut with an ellipsis instead."""
+    t = text.rstrip()
+    if not t:
+        return t
+    ends = list(_SENTENCE_END.finditer(t))
+    if ends:
+        return t[: ends[-1].end()].rstrip()
+    return t.rstrip(" ,;:—–-") + "…"
+
+
+def clarify_question(text: str) -> str:
+    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep everything up
+    to and including the first '?', or fall back to the fixed question."""
+    t = " ".join(text.split())
+    q = t.find("?")
+    if q < 0:
+        return CLARIFY_DEFAULT
+    question = t[: q + 1].strip()
+    question = re.sub(r"^(?:🤔\ufe0f?\s*)+", "", question).strip()
+    if len(question) < 3 or len(question) > 190:
+        return CLARIFY_DEFAULT
+    return f"🤔 {question}"
 
 
 def mark_already_ruled(text: str) -> str:
@@ -376,8 +458,29 @@ _QUERY_STOP = frozenset(
     """a an the and or but of in on at to for with about from by is are was were be been did do
     does what who whom when where why how which that this these those we us our you your they
     them their he she it his her its i me my first last time ever argue argued argument
-    mention mentioned talk talked say said discuss discussed happen happened""".split()
+    mention mentioned talk talked say said discuss discussed happen happened someone anyone
+    somebody anybody everyone people suggest suggested""".split()
 )
+
+_RECALL_FIRST = re.compile(
+    r"(?i)\b(?:when\s+(?:did|was|were)\b.{0,40}?\bfirst|who\s+(?:first|was\s+the\s+first)"
+    r"|first\s+(?:time|mention(?:ed)?|brought\s+up|said|suggested))\b"
+)
+_RECALL_LAST = re.compile(
+    r"(?i)\b(?:when\s+was\s+the\s+last\s+time|last\s+time\s+(?:we|someone|anyone|\w+)\b"
+    r"|did\s+(?:anyone|anybody|someone|we|\w+)\s+ever|(?:has|have)\s+(?:anyone|anybody|we)\s+"
+    r"ever|ever\s+(?:said|mentioned|talked|argued))"
+)
+
+
+def recall_hint(text: str) -> Literal["first", "last"] | None:
+    """Cheap local hint (no AI) that a question is about the channel's past: "first" for
+    when-did-someone-first / who-first questions, "last" for last-time / did-anyone-ever."""
+    if _RECALL_FIRST.search(text):
+        return "first"
+    if _RECALL_LAST.search(text):
+        return "last"
+    return None
 
 
 def fts_term(term: str, *, prefix: bool) -> str | None:
@@ -406,6 +509,11 @@ def build_fts_query(keywords: Iterable[str], phrases: Iterable[str] = ()) -> str
 def fallback_keywords(query: str) -> list[str]:
     words = re.findall(r"[\w'\-]{3,}", query.lower())
     return [w for w in words if w not in _QUERY_STOP and not w.isdigit()][:8]
+
+
+def keyword_hits(content: str, keywords: Iterable[str]) -> int:
+    words = re.findall(r"[\w'\-]+", content.casefold())
+    return sum(1 for k in keywords if any(w.startswith(k.casefold()) for w in words))
 
 
 def resolve_people(
@@ -502,23 +610,19 @@ class Pipeline:
         allowed_urls: set[str],
         names: Mapping[int, str],
         on_header: HeaderHook | None = None,
-        max_tokens: int = 400,
+        max_tokens: int = ARBITER_MAX_TOKENS,
         honour_header_kind: bool = False,
         internal_ids: Iterable[str] = (),
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
 
         With ``honour_header_kind`` (auto mode), a header kind of tldr/summary switches the
-        output caps to that kind's limits (SPEC §3.3)."""
+        output caps to that kind's limits (SPEC §3.3). An empty or length-truncated reply is
+        retried once with reasoning off and twice the budget; a reply that is still cut off
+        is trimmed back to its last complete sentence."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
-        throttle = EditThrottle(
-            self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
-        )
-        buf = ""
-        header: dict[str, Any] | None = None
-        header_done = False
-        limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
         internal_ids = set(internal_ids)
+        base_limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
 
         def effective(h: dict[str, Any] | None) -> str:
             hk = (h or {}).get("kind")
@@ -528,55 +632,82 @@ class Pipeline:
                 return str(hk)
             return limits_kind
 
-        gen = self.arbiter.stream(messages, max_tokens=max_tokens)
-        try:
-            async for chunk in gen:
-                buf += chunk
-                if not header_done:
-                    state = header_state(buf)
-                    if state == "pending":
-                        continue
-                    header_done = True
-                    header = parse_header(buf)[0] if state == "complete" else None
-                    limits = LIMITS_BY_KIND.get(effective(header), limits)
-                    if header is not None and on_header is not None:
-                        early = await on_header(header)
-                        if early is not None:
-                            return header, "", early
-                if throttle.ready(self.monotonic()):
-                    _, body = parse_header(buf)
-                    partial = filter_output(
-                        body,
-                        limits,
-                        allowed_urls=allowed_urls,
-                        names=names,
-                        internal_ids=internal_ids,
-                        final=True,
-                    )
-                    if partial:
-                        await progress.partial(partial + " ▌")
-        finally:
-            aclose = getattr(gen, "aclose", None)
-            if aclose is not None:
-                await aclose()
-        header, body = parse_header(buf)
-        if header is not None and not header_done and on_header is not None:
-            early = await on_header(header)
-            if early is not None:
-                return header, "", early
-        kind = effective(header)
-        return (
-            header,
-            filter_output(
+        def finish(body: str, h: dict[str, Any] | None) -> str:
+            return filter_output(
                 body,
-                LIMITS_BY_KIND.get(kind, limits),
+                LIMITS_BY_KIND.get(effective(h), base_limits),
                 allowed_urls=allowed_urls,
                 names=names,
                 internal_ids=internal_ids,
                 final=True,
-            ),
-            None,
-        )
+            )
+
+        async def attempt(
+            budget: int, reasoning_off: bool
+        ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo]:
+            info = CallInfo()
+            throttle = EditThrottle(
+                self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
+            )
+            buf = ""
+            header: dict[str, Any] | None = None
+            header_done = False
+            limits = base_limits
+            gen = self.arbiter.stream(
+                messages, max_tokens=budget, reasoning_off=reasoning_off, info=info
+            )
+            try:
+                async for chunk in gen:
+                    buf += chunk
+                    if not header_done:
+                        state = header_state(buf)
+                        if state == "pending":
+                            continue
+                        header_done = True
+                        header = parse_header(buf)[0] if state == "complete" else None
+                        limits = LIMITS_BY_KIND.get(effective(header), limits)
+                        if header is not None and on_header is not None:
+                            early = await on_header(header)
+                            if early is not None:
+                                return header, "", early, info
+                    if throttle.ready(self.monotonic()):
+                        _, body = parse_header(buf)
+                        partial = filter_output(
+                            body,
+                            limits,
+                            allowed_urls=allowed_urls,
+                            names=names,
+                            internal_ids=internal_ids,
+                            final=True,
+                        )
+                        if partial:
+                            await progress.partial(partial + " ▌")
+            finally:
+                aclose = getattr(gen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+            header, body = parse_header(buf)
+            if header is not None and not header_done and on_header is not None:
+                early = await on_header(header)
+                if early is not None:
+                    return header, "", early, info
+            return header, body, None, info
+
+        header, body, early, info = await attempt(max_tokens, False)
+        if early is not None:
+            return header, "", early
+        if info.truncated or not finish(body, header):
+            log.warning(
+                "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
+                "truncated" if info.truncated else "empty",
+                info.reasoning_tokens,
+            )
+            header, body, early, info = await attempt(max_tokens * RETRY_BUDGET_FACTOR, True)
+            if early is not None:
+                return header, "", early
+        if info.truncated:
+            body = trim_to_sentence(body)
+        return header, finish(body, header), None
 
     async def find_cached_verdict(
         self, channel_id: int, ids: Iterable[int]
@@ -587,6 +718,31 @@ class Pipeline:
             return None
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
+
+    # ----------------------------------------------------------------- recall routing
+    async def should_recall(self, req: SummonRequest, window: Sequence[StoredMessage]) -> bool:
+        """Skip path (no selector): route a question about the past to recall (SPEC §4.6)
+        only when older history has a match the window can't answer from. Local FTS only.
+
+        "first" questions go to recall when anything older matches (the first time may predate
+        the window); "last time" / "ever" questions stay on the window when it has a match."""
+        kind = recall_hint(req.text)
+        if kind is None:
+            return False
+        kws = fallback_keywords(req.text)
+        match = build_fts_query(kws)
+        if not match:
+            return False
+        need = min(2, len(kws))
+        w_start = window[0].created_at if window else self.clock()
+
+        async def hits(**span: float) -> bool:
+            found = await self.db.search_fts(req.channel_id, match, limit=10, **span)
+            return any(keyword_hits(m.content, kws) >= need for m in found)
+
+        if not await hits(end=w_start):
+            return False
+        return kind == "first" or not await hits(start=w_start)
 
     # ----------------------------------------------------------------- aliases
     async def alias_context(
@@ -664,8 +820,29 @@ class Pipeline:
             {"role": "system", "content": prompts.SELECTOR_SYSTEM},
             {"role": "user", "content": prompts.data_block(payload)},
         ]
-        raw = await self.selector.complete(messages, json_mode=True, max_tokens=1500)
-        out = parse_selector_output(raw)
+        out: SelectorOutput | None = None
+        for attempt in (1, 2):
+            info = CallInfo()
+            try:
+                raw = await self.selector.complete(
+                    messages,
+                    json_mode=True,
+                    max_tokens=SELECTOR_MAX_TOKENS,
+                    reasoning_off=attempt > 1,
+                    info=info,
+                )
+                out = parse_selector_output(raw)
+                break
+            except (LLMError, SelectorError) as exc:
+                reason = failure_reason(exc)
+                if info.truncated:
+                    reason += " (finish_reason=length)"
+                log.warning("selector attempt %d/2 failed: %s", attempt, reason)
+                if isinstance(exc, SelectorError):
+                    log.debug("selector raw output (first 200 chars): %r", raw[:200])
+                if attempt == 2:
+                    raise
+        assert out is not None  # noqa: S101 - loop either breaks with output or raises
         ids = validate_ids(out.message_ids, rendered.short_to_id)
         await self.apply_alias_feedback(
             req, out.aliases, user_keys, rendered.short_to_id, window, all_names
@@ -709,21 +886,31 @@ class Pipeline:
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
         # in the skip path this is the only intent signal before the arbiter call.
         kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
+        # A tldr/summary without a topic covers ALL active topics: it gets the whole window
+        # (already capped at MAX_CONTEXT_TOKENS), so the selector, which picks one topic, is
+        # not needed (its alias duties move to the arbiter header as in the skip path).
+        if (req.mode in ("tldr", "summary") or kw_mode is not None) and not req.topic:
+            skip = True
         if skip and kw_mode is not None:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
+        if skip and mode == "auto" and await self.should_recall(req, window):
+            return await self.recall(req, progress, query=req.text)
         if not skip:
             try:
                 sel, ids = await self.run_selector(req, window, rendered, names, replied)
             except (LLMError, SelectorError) as exc:
                 log.warning(
-                    "selector failed (%s); falling back to recent window", type(exc).__name__
+                    "selector failed after retry (%s); falling back to recent window",
+                    failure_reason(exc),
                 )
                 sel, ids = None, []
                 selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
                 if kw_mode is not None:
                     mode = kw_mode
+                elif req.mode == "ask" and await self.should_recall(req, window):
+                    return await self.recall(req, progress, query=req.text)
             if sel is not None:
                 topic = topic or sel.topic or None
                 if ids:
@@ -746,6 +933,8 @@ class Pipeline:
                         "tldr": "tldr",
                         "summary": "summary",
                     }.get(sel.intent, "auto")
+                    if mode in ("tldr", "summary") and not req.topic:
+                        selected, topic = list(window), None  # every topic, not just one
                     if mode == "verdict" and not verdicts_enabled:
                         return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
                     if mode == "verdict":
@@ -847,7 +1036,8 @@ class Pipeline:
             allowed_urls=allowed_urls,
             names=names,
             on_header=on_header,
-            max_tokens=(500 if mode == "summary" else 350) + (200 if skip else 0),
+            max_tokens=(SUMMARY_MAX_TOKENS if mode == "summary" else ARBITER_MAX_TOKENS)
+            + (ALIAS_HEADER_TOKENS if skip else 0),
             honour_header_kind=mode == "auto",
             internal_ids=rendered.short_to_id.keys(),
         )
@@ -868,7 +1058,7 @@ class Pipeline:
             if req.clarified:
                 kind = "answer"
             else:
-                return PipelineResult(body or CLARIFY_DEFAULT, "clarify", selector_skipped=skip)
+                return PipelineResult(clarify_question(body), "clarify", selector_skipped=skip)
         if not body:
             return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
 
@@ -1009,7 +1199,9 @@ class Pipeline:
             {"role": "user", "content": prompts.data_block(payload)},
         ]
         try:
-            raw = await self.selector.complete(messages, json_mode=True, max_tokens=400)
+            raw = await self.selector.complete(
+                messages, json_mode=True, max_tokens=RECALL_PLANNER_MAX_TOKENS
+            )
             return RecallPlan.model_validate(extract_json_object(raw))
         except (SelectorError, ValidationError) as exc:
             log.warning(
@@ -1152,8 +1344,10 @@ __all__ = [
     "SelectorOutput",
     "SummonRequest",
     "build_fts_query",
+    "clarify_question",
     "import_notice",
     "keyword_intent",
+    "recall_hint",
     "parse_header",
     "parse_selector_output",
     "should_skip_selector",

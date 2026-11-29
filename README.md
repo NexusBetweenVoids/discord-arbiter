@@ -69,8 +69,16 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` |
 | `LLM_MODEL` / `SELECTOR_MODEL` | `deepseek/deepseek-v4.1-flash-1017` (pinned snapshot of DeepSeek V4.1 Flash) |
 | `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` (also when empty) — sent as OpenRouter's `provider` routing object; set `{}` for non-OpenRouter endpoints |
+| `LLM_REASONING` | `off` — OpenRouter `reasoning` control for both calls: `off` sends `{"effort":"none"}`; `minimal`/`low`/`medium`/`high` send that effort (reasoning text excluded); a number caps reasoning tokens (`{"max_tokens":N}`); `default` sends nothing (model default). Reasoning tokens count against each call's `max_tokens`, which is what cut answers short; an empty or `finish_reason=length` reply is retried once with reasoning off and twice the budget. Models whose reasoning is mandatory reject `effort: none`; use `minimal` or a small cap for those |
 | `CONTEXT_WINDOW_HOURS` | 24 |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
+
+**Selector skip rule.** The selector call is *skipped* when the candidate window has
+≤ `SELECTOR_SKIP_MESSAGES` (100) messages **or** ≤ `SELECTOR_SKIP_TOKENS` (10 000) tokens
+(`should_skip_selector` in `src/arbiter/pipeline.py`). So it only runs when the window exceeds
+**both** limits; with typical ~15-token chat lines that needs roughly 650+ messages, and smaller
+windows go to the arbiter whole (up to `MAX_CONTEXT_TOKENS`). This follows SPEC §4.2 as written;
+lowering `SELECTOR_SKIP_TOKENS` makes the selector kick in earlier.
 
 Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
 `UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
