@@ -1,0 +1,35 @@
+# Arbiter stack for the Docker host (manageable in Dockhand).
+# Place a filled-in .env next to this file. Pin ARBITER_TAG (e.g. v0.1.0 or sha-abc1234) in .env.
+name: arbiter
+
+services:
+  arbiter:
+    image: ghcr.io/nexusbetweenvoids/discord-arbiter:${ARBITER_TAG:?set ARBITER_TAG in .env}
+    container_name: arbiter
+    env_file: .env
+    volumes:
+      - arbiter-data:/data
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "arbiter.healthcheck"]
+      interval: 60s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"
+      org.opencontainers.image.source: "https://github.com/NexusBetweenVoids/discord-arbiter"
+
+volumes:
+  arbiter-data:
+    name: arbiter-data
