@@ -52,4 +52,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+markers = [
+    "integration: live tests against the real bot on the test server (skipped unless ARBITER_TEST_* is set)",
+]
 filterwarnings = ["ignore:'audioop' is deprecated:DeprecationWarning"]
