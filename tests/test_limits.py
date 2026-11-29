@@ -45,3 +45,32 @@ async def test_limits_disabled_still_counts_usage(db, clock):
     for _ in range(5):
         assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
     assert await db.usage_today(GUILD, clock()) == 5
+
+
+async def test_exempt_skips_cooldown_but_not_cap(db, clock):
+    lim = Limiter(db, LimitConfig(user_cooldown=20, channel_cooldown=5, guild_daily_cap=2), clock)
+    assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
+    t = await lim.acquire(GUILD, CHAN_A, 1, exempt=True)  # e.g. clarify reply 3 s later
+    assert not isinstance(t, str)
+    await lim.finish(t, ok=True)
+    assert "Daily limit" in await lim.acquire(GUILD, CHAN_A, 1, exempt=True)
+
+
+async def test_cooldown_claimed_before_any_await(db, clock):
+    import asyncio
+
+    lim = Limiter(db, LimitConfig(user_cooldown=20, channel_cooldown=0), clock)
+    a, b = await asyncio.gather(lim.acquire(GUILD, CHAN_A, 1), lim.acquire(GUILD, CHAN_B, 1))
+    assert sum(isinstance(x, str) for x in (a, b)) == 1  # exactly one wins the race
+
+
+async def test_refused_and_failed_requests_cost_nothing(db, clock):
+    lim = Limiter(db, LimitConfig(user_cooldown=20, channel_cooldown=5, guild_daily_cap=1), clock)
+    t = await lim.acquire(GUILD, CHAN_A, 1)
+    await lim.finish(t, ok=False)  # e.g. AI timeout
+    assert await db.usage_today(GUILD, clock()) == 0
+    t = await lim.acquire(GUILD, CHAN_A, 1)  # cooldown given back: retry works immediately
+    assert not isinstance(t, str)
+    assert "Daily limit" in await lim.acquire(GUILD, CHAN_B, 2)  # in-flight counts toward cap
+    await lim.finish(t, ok=True)
+    assert await db.usage_today(GUILD, clock()) == 1

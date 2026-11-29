@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,8 @@ class FakeLLM:
     chunk: int = 7
     calls: list[dict[str, Any]] = field(default_factory=list)
     default: str | None = None
+    # Re-emit a leading JSON header pretty-printed over several lines (as real models may).
+    multiline_headers: bool = False
 
     def _next(self, messages: list[dict[str, str]]) -> str:
         if self.responses:
@@ -31,9 +34,11 @@ class FakeLLM:
             raise AssertionError("FakeLLM: no scripted response left")
         if isinstance(r, BaseException):
             raise r
-        if callable(r):
-            return r(messages)
-        return r
+        out = r(messages) if callable(r) else r
+        if self.multiline_headers and out.lstrip().startswith("{"):
+            obj, end = json.JSONDecoder().raw_decode(out.lstrip())
+            out = json.dumps(obj, indent=2) + out.lstrip()[end:]
+        return out
 
     async def complete(
         self, messages: Any, *, json_mode: bool = False, max_tokens: int = 400

@@ -498,3 +498,112 @@ async def test_fast_generation_does_not_stream(db, clock):
     rec = Rec()
     await p.run(req(), rec)
     assert rec.partials == []
+
+
+# ---------------------------------------------------------------- review fixes
+def test_parse_multiline_and_fenced_headers():
+    pretty = '{\n  "kind": "verdict",\n  "winner": "Kim",\n  "ids": [1, 2]\n}\n⚖️ Kim wins'
+    h, body = parse_header(pretty)
+    assert h == {"kind": "verdict", "winner": "Kim", "ids": [1, 2]} and body == "⚖️ Kim wins"
+    h, body = parse_header('```json\n{\n "kind": "answer"\n}\n```\nhello')
+    assert h == {"kind": "answer"} and body == "hello"
+    assert header_state('{\n  "kind": "verdict",\n') == "pending"
+    assert header_state('{\n  "kind": "verdict"\n}') == "complete"
+    # a broken header is never shown to users
+    h, body = parse_header('{\n  "kind": "verdict",\n  "winner": \n⚖️ Kim wins')
+    assert h is None and body == "⚖️ Kim wins"
+
+
+async def test_multiline_header_is_recorded_and_never_streamed(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM(
+        [verdict_reply(text="⚖️ Kim wins — " + "because reasons " * 20)],
+        chunk=3,
+        multiline_headers=True,
+    )
+    ticks = iter(i * 0.25 for i in range(100_000))
+    p = Pipeline(
+        db,
+        PipelineConfig(),
+        selector=FakeLLM(),
+        arbiter=arb,
+        clock=clock,
+        monotonic=lambda: next(ticks),
+    )
+    rec = Rec()
+    r = await p.run(req(), rec)
+    assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins") and "{" not in r.text
+    assert rec.partials and all('"kind"' not in s and "{" not in s for s in rec.partials)
+    assert (await db.last_verdict(CHAN_A)).winner == "Kim"
+
+
+def test_prompt_header_format_is_one_line():
+    from arbiter import prompts
+
+    s = prompts.arbiter_system("verdict")
+    line = next(ln for ln in s.splitlines() if ln.startswith('{"kind"'))
+    assert line.endswith("]}")
+
+
+async def test_cache_requires_exact_message_set(db, clock):
+    await seed_dispute(db, n_filler=150)
+    sel = FakeLLM([selector_reply(ids=("1", "2")), selector_reply(ids=("1", "2", "3"))])
+    arb = FakeLLM([verdict_reply(), verdict_reply(winner="Bob", text="⚖️ Bob wins")])
+    p = make(db, clock, sel, arb, selector_skip_tokens=10)
+    await p.run(req(), Rec())
+    r = await p.run(req(), Rec())  # 2 of 3 overlap is not "the same set"
+    assert r.kind == "verdict" and "Bob" in r.text
+
+
+async def test_skip_path_cache_keyed_on_window_not_header_ids(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(ids=(1, 2)), verdict_reply(ids=(3,), winner="Bob")])
+    p = make(db, clock, arbiter=arb)
+    await p.run(req(), Rec())
+    r = await p.run(req(), Rec())  # same window, different header ids -> still cached
+    assert r.kind == "cached" and "Kim wins" in r.text
+    await db.insert_message(msg("new point", author=2, name="Bob", t=NOW - 10, id=104))
+    arb.responses.append(verdict_reply(winner="Bob", text="⚖️ Bob wins"))
+    r = await p.run(req(), Rec())  # window changed -> new ruling
+    assert r.kind == "verdict" and "Bob" in r.text
+
+
+async def test_cached_verdict_not_returned_when_verdicts_off(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM([verdict_reply(), verdict_reply(text="Verdicts are off in this channel.")])
+    p = make(db, clock, arbiter=arb)
+    await p.run(req(), Rec())
+    await db.set_verdicts_enabled(CHAN_A, False)
+    r = await p.run(req(), Rec())
+    assert r.kind == "answer" and "already ruled" not in r.text
+
+
+async def test_appeal_prefix_respects_caps(db, clock):
+    long = "x" * 440
+    arb = FakeLLM([verdict_reply(), verdict_reply(text=f"⚖️ Bob wins {long}\nl2\nl3")])
+    p = make(db, clock, arbiter=arb)
+    await _verdict(db, clock, p)
+    r = await p.appeal(GUILD, CHAN_A, 2, "Bob", "", Rec())
+    assert r.text.startswith("⚖️ Final ruling: Bob wins")
+    assert len(r.text) <= 450 and r.text.count("\n") <= 2
+
+
+async def test_alias_slip_keeps_selector_result(db, clock):
+    await seed_dispute(db, n_filler=150)
+    bad_aliases = json.dumps(
+        {
+            "intent": "verdict",
+            "confidence": 0.9,
+            "message_ids": ["1", "2"],
+            "aliases": {
+                "abuse": [{"alias": "a" * 70, "user": 1, "reason": "r" * 99}],
+                "new": [{"alias": "Bobby", "user": "u2", "message_id": 3}],
+            },
+        }
+    )
+    for raw in (bad_aliases, bad_aliases.replace('"aliases": {', '"aliases": null, "x": {')):
+        sel = FakeLLM([raw])
+        arb = FakeLLM([verdict_reply()])
+        r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("x"), Rec())
+        assert r.selected_ids == [101, 102] and r.selector_skipped is False
+        clock.advance(3600)

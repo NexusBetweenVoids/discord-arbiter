@@ -165,3 +165,14 @@ async def test_recall_planner_invalid_json_uses_fallback(db, clock, history):
         SummonRequest(GUILD, CHAN_A, 1, "Bob", "pineapple argument", mode="recall"), Rec()
     )
     assert r.text == "Found it."
+
+
+async def test_planner_only_sees_people_from_this_channel(db, clock, history):
+    await db.upsert_member(GUILD, 99, "outsider", "Outsider")  # in the guild, never posted here
+    sel = FakeLLM(['{"keywords":["pizza"]}'])
+    arb = FakeLLM(['{"kind":"answer"}\nok'])
+    await pipeline(db, clock, sel, arb).run(
+        SummonRequest(GUILD, CHAN_A, 1, "Bob", "pizza?", mode="recall"), Rec()
+    )
+    sent = sel.calls[0]["messages"][1]["content"]
+    assert "Bob" in sent and "Kim" in sent and "Outsider" not in sent
