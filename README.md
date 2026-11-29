@@ -170,6 +170,47 @@ LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS={}
 Rules match a regex against the prompt (first match wins); it supports streaming, delays,
 error statuses, `GET /_requests` (recorded bodies) and `POST /_script` (replace rules).
 
+### Integration tests on a real server
+
+`tests/integration/` drives the **live** bot from a second "tester" bot account over the
+Discord REST API (stdlib only): it posts scripted conversations, @mentions Arbiter, waits for
+the status reply to be edited into the final answer and asserts on behaviour (shape, limits,
+no pings, DB effects), never exact wording. The tests are marked `integration` and are skipped
+unless these are set, so normal CI is unaffected:
+
+| Variable | Meaning |
+|---|---|
+| `ARBITER_TEST_TOKEN` | tester bot token (keep it on the Docker host only) |
+| `ARBITER_TEST_BOT_ID` | Arbiter's user id |
+| `ARBITER_TEST_CHANNEL_A` / `_B` | two watched test channels |
+| `ARBITER_TEST_DB_DIR` | optional: read-only mount of the bot's `/data` (DB assertions; copied, never opened in place) |
+| `ARBITER_TEST_REPORT` | optional: JSON-lines file that receives every bot reply |
+
+Setup: the tester bot needs the **Message Content** intent (else replies read as empty) and must be
+in the guild with View/Send/Read History/Create Public Threads in
+both channels, and its id must be in Arbiter's `TRUSTED_BOT_IDS` (otherwise Arbiter ignores
+bots). Bots can't invoke slash commands, so only @mention/reply flows are covered; check
+`/appeal`, `/tldr-private`, `/summarize-private`, `/recall` etc. by hand.
+
+Run it on the Docker host in a throwaway container (the token never leaves the host):
+
+```sh
+D=$(mktemp -d); git archive HEAD | tar -x -C "$D"          # or copy a working tree
+E=$(umask 077; mktemp); { printf 'ARBITER_TEST_TOKEN=%s\n' "$(cat /opt/discord-arbiter/.tester-token)"
+  echo ARBITER_TEST_BOT_ID=<arbiter id>; echo ARBITER_TEST_CHANNEL_A=<id>; echo ARBITER_TEST_CHANNEL_B=<id>
+  echo ARBITER_TEST_DB_DIR=/arbdata; echo ARBITER_TEST_REPORT=/w/report.jsonl
+  echo UV_CACHE_DIR=/tmp/uvcache; echo UV_PROJECT_ENVIRONMENT=/tmp/venv; echo HOME=/tmp; } > "$E"
+docker run --rm --user "$(id -u):$(id -g)" -v "$D:/w" -v /opt/discord-arbiter/data:/arbdata:ro \
+  -w /w --env-file "$E" ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
+  sh -c 'uv sync --locked -q && uv run pytest -m integration tests/integration -v -s'
+rm -rf "$D" "$E"
+```
+
+A run takes ~10 minutes and makes ~14 summons (real model calls): the driver respects the 20 s
+user cooldown instead of disabling limits. Each run uses a unique marker in its messages and
+creates a few public threads under channel A for clean contexts. Every message in channel A
+stays in the 24 h window, so run at most a few times a day or results drift.
+
 ## License
 
 [AGPL-3.0-only](LICENSE).
