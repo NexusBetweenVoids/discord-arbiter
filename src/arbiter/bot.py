@@ -392,6 +392,7 @@ class ArbiterBot(discord.Client):
     async def startup_sync(self) -> None:
         """After (re)connecting: discover threads created while offline, then gap-fill every
         watched channel from its high-water mark and mark it in sync."""
+        await self.announce_pending_imports()
         watched = await self.db.list_watched()
         for w in watched:
             if w.parent_id is None:
@@ -780,11 +781,31 @@ class ArbiterBot(discord.Client):
         once the threads are done."""
         root = target.id
         self._enumerating.add(root)
+        cancelled = False
         try:
             await self._create_import_jobs(target, notice_channel_id)
+        except asyncio.CancelledError:
+            cancelled = True  # shutdown: the startup check announces after the restart
+            raise
         finally:
             self._enumerating.discard(root)
-        await self._announce_import(root)
+            if not cancelled:
+                # Also when creating the jobs failed: announce what was enqueued, or the
+                # notice suppressed meanwhile would never be posted.
+                await self._announce_import_safely(root)
+
+    async def _announce_import_safely(self, root_id: int) -> None:
+        try:
+            await self._announce_import(root_id)
+        except Exception:
+            log.exception("import notice for root %s failed", root_id)
+
+    async def announce_pending_imports(self) -> None:
+        """Startup: post notices of /watch imports that finished but were never announced
+        (e.g. the bot restarted while the threads were being listed)."""
+        for root in await self.db.pending_notice_roots():
+            if root not in self._enumerating:
+                await self._announce_import_safely(root)
 
     async def _create_import_jobs(self, target: Any, notice_channel_id: int | None) -> None:
         stop_before = self._stop_before()

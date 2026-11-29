@@ -328,3 +328,117 @@ def test_trusted_bot_ids_validated_at_startup(monkeypatch, tmp_path):
         Settings()  # type: ignore[call-arg]
     monkeypatch.setenv("TRUSTED_BOT_IDS", " 123 , 456 ,")
     assert Settings().trusted_bot_id_set == {123, 456}  # type: ignore[call-arg]
+    monkeypatch.setenv("TRUSTED_BOT_IDS", "1,\t2")
+    assert Settings().trusted_bot_id_set == {1, 2}  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------- review of PR #19
+async def test_thread_optout_survives_parent_rewatch(bot):  # noqa: F811
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.unwatch_channel(THREAD_A)  # mods opt this thread out
+    await bot.db.unwatch_channel(CHAN_A)  # later the whole channel
+    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    assert await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
+    await _settle(bot)
+    assert not await bot.db.is_watched(THREAD_A), "opted-out thread revived"
+
+
+async def test_rewatching_an_opted_out_thread_itself_still_works(bot):  # noqa: F811
+    await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.unwatch_channel(THREAD_A)
+    assert await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
+    await bot.db.unwatch_channel(CHAN_A)
+    await bot.db.reactivate_threads(CHAN_A)
+    assert await bot.db.is_watched(THREAD_A)  # opted back in, then went down with the parent
+
+
+async def test_import_notice_posted_when_job_creation_fails(bot, monkeypatch):  # noqa: F811
+    target = EnumChannel(CHAN_B, [])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: target if cid == CHAN_B else None)
+
+    async def fetch_page(cid, before, limit):
+        return [] if before else [_msg(5002, CHAN_B), _msg(5001, CHAN_B)]
+
+    bot.importer.fetch_page = fetch_page
+    await bot.db.watch_channel(CHAN_B, GUILD)
+
+    async def boom(*a, **k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(bot.db, "set_threads_synced_at", boom)
+    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))  # noqa: SLF001
+
+    async def root_job():
+        return await bot.db.get_import_job(CHAN_B) is not None
+
+    await _until(root_job)
+    await bot.importer.run_once()  # root finishes during enumeration -> suppressed
+    target.gate.set()
+    await asyncio.gather(enq, return_exceptions=True)
+    await bot.importer.run_once()
+    assert target.sent == ["📥 Imported 2 messages back to 2025."]
+
+
+async def test_unannounced_finished_import_is_announced_at_startup(bot, monkeypatch):  # noqa: F811
+    target = FakeChannel(CHAN_B)
+    monkeypatch.setattr(bot, "get_channel", lambda cid: target if cid == CHAN_B else None)
+    await bot.db.watch_channel(CHAN_B, GUILD)
+    # Restart while threads were being listed: the root finished, its notice was suppressed.
+    await bot.db.upsert_import_job(
+        CHAN_B, GUILD, CHAN_B, stop_before=None, notice_channel_id=CHAN_B
+    )
+    await bot.db.checkpoint_import(CHAN_B, 5001, 2, 1_764_000_000.0)
+    await bot.db.finish_import(CHAN_B)
+    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    await bot.startup_sync()
+    assert target.sent == ["📥 Imported 2 messages back to 2025."]
+    await bot.startup_sync()  # announced once only
+    assert len(target.sent) == 1
+
+
+async def test_enqueue_cancelled_does_not_announce(bot, monkeypatch):  # noqa: F811
+    target = EnumChannel(CHAN_B, [])
+    monkeypatch.setattr(bot, "get_channel", lambda cid: target if cid == CHAN_B else None)
+
+    async def fetch_page(cid, before, limit):
+        return [] if before else [_msg(5001, CHAN_B)]
+
+    bot.importer.fetch_page = fetch_page
+    await bot.db.watch_channel(CHAN_B, GUILD)
+    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))  # noqa: SLF001
+
+    async def root_job():
+        return await bot.db.get_import_job(CHAN_B) is not None
+
+    await _until(root_job)
+    await bot.importer.run_once()
+    enq.cancel()  # shutdown mid-enumeration
+    await asyncio.gather(enq, return_exceptions=True)
+    assert target.sent == []
+    assert CHAN_B in await bot.db.pending_notice_roots()  # left for the startup check
+
+
+async def test_v6_migration_keeps_legacy_inactive_threads_unwatched(tmp_path, monkeypatch):
+    from arbiter import db as dbmod
+    from arbiter.db import MIGRATIONS, Database
+
+    path = str(tmp_path / "arbiter.sqlite3")
+    monkeypatch.setattr(dbmod, "MIGRATIONS", MIGRATIONS[:5])
+    d = await Database.open(path)
+    try:
+        await d.conn.executemany(
+            "INSERT INTO watched_channels(channel_id, guild_id, parent_id, kind, active, "
+            "watched_at) VALUES (?, ?, ?, ?, ?, 0)",
+            [(CHAN_A, GUILD, None, "channel", 1), (THREAD_A, GUILD, CHAN_A, "thread", 0)],
+        )
+        await d.conn.commit()
+    finally:
+        await d.close()
+    monkeypatch.setattr(dbmod, "MIGRATIONS", MIGRATIONS)
+    d = await Database.open(path)
+    try:
+        assert await d.schema_version() == 6
+        await d.reactivate_threads(CHAN_A)  # reason unknown for legacy rows: never revived
+        assert not await d.is_watched(THREAD_A)
+    finally:
+        await d.close()

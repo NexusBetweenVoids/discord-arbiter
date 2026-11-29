@@ -280,6 +280,13 @@ MIGRATIONS: list[str] = [
     """
     DROP INDEX IF EXISTS ix_messages_channel_id;
     """,
+    # v6: why a thread is inactive. 1 = it was deactivated together with its parent by
+    # /unwatch (a re-watch of the parent revives it); 0 = unwatched on its own (a mod opted
+    # this thread out) or never active. Existing inactive threads stay 0: their reason is
+    # unknown, so a re-watch never revives a thread that may have been opted out.
+    """
+    ALTER TABLE watched_channels ADD COLUMN unwatched_with_parent INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -483,24 +490,38 @@ class Database:
             "INSERT INTO watched_channels(channel_id, guild_id, parent_id, kind, name, active, "
             "archived, watched_at, watched_by) VALUES (?,?,?,?,?,1,?,?,?) "
             "ON CONFLICT(channel_id) DO UPDATE SET active=1, name=excluded.name, "
-            "archived=excluded.archived, gone=NULL",
+            "archived=excluded.archived, gone=NULL, unwatched_with_parent=0",
             (channel_id, guild_id, parent_id, kind, name, int(archived), time.time(), by),
         )
         return existing is None or not existing.active
 
     async def unwatch_channel(self, channel_id: int) -> bool:
         """Stop recording a channel and its threads. Data is kept."""
-        n = await self._write(
-            "UPDATE watched_channels SET active=0 WHERE (channel_id=? OR parent_id=?) AND active=1",
-            (channel_id, channel_id),
-        )
+        async with self._write_lock:
+            cur = await self.conn.execute(
+                "UPDATE watched_channels SET active=0, unwatched_with_parent=0 "
+                "WHERE channel_id=? AND active=1",
+                (channel_id,),
+            )
+            n = cur.rowcount
+            # Its active threads go down with it, marked so a re-watch of the parent revives
+            # exactly these (not threads that were unwatched on their own before).
+            cur = await self.conn.execute(
+                "UPDATE watched_channels SET active=0, unwatched_with_parent=1 "
+                "WHERE parent_id=? AND active=1",
+                (channel_id,),
+            )
+            n += cur.rowcount
+            await self.conn.commit()
         return n > 0
 
     async def reactivate_threads(self, parent_id: int) -> int:
-        """Re-watch of a parent: its threads/forum posts (deactivated together with it by
-        /unwatch) are watched again, except those deleted on Discord."""
+        """Re-watch of a parent: the threads/forum posts /unwatch deactivated together with it
+        are watched again, except those deleted on Discord. Threads unwatched on their own
+        (opted out) stay unwatched."""
         return await self._write(
-            "UPDATE watched_channels SET active=1 WHERE parent_id=? AND active=0 "
+            "UPDATE watched_channels SET active=1, unwatched_with_parent=0 "
+            "WHERE parent_id=? AND active=0 AND unwatched_with_parent=1 "
             "AND gone IS NOT 'deleted'",
             (parent_id,),
         )
@@ -811,6 +832,13 @@ class Database:
     async def newest_message_id(self, channel_id: int) -> int | None:
         row = await self._fetchone("SELECT MAX(id) FROM messages WHERE channel_id=?", (channel_id,))
         return row[0] if row and row[0] is not None else None
+
+    async def pending_notice_roots(self) -> list[int]:
+        """Roots of /watch imports whose "Imported …" notice has not been posted yet."""
+        rows = await self._fetchall(
+            "SELECT DISTINCT root_id FROM import_jobs WHERE notice_channel_id IS NOT NULL"
+        )
+        return [r[0] for r in rows]
 
     async def count_guild_messages(self, guild_id: int) -> int:
         row = await self._fetchone("SELECT COUNT(*) FROM messages WHERE guild_id=?", (guild_id,))
