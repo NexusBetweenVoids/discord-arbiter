@@ -11,6 +11,7 @@ dependencies = [
     "openai>=1.50",
     "aiosqlite>=0.20",
     "pydantic-settings>=2.4",
+    "tzdata>=2026.6",
 ]
 
 [project.scripts]
@@ -41,6 +42,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "S"]
+ignore = ["SIM905"]  # word lists read better as split strings
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
