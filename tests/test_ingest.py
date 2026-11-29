@@ -279,21 +279,24 @@ async def test_import_counts_only_stored_messages(db):
 
 
 async def test_wake_during_pass_is_not_lost(db):
+    import asyncio
+
     imp = HistoryImporter(db, Ingestor(db, bot_user_id=BOT_ID), FakeHistory(0).fetch_page)
+    passes = {"n": 0}
 
     async def run_once_that_gets_woken():
-        imp.wake()  # e.g. a /watch arriving mid-pass
+        passes["n"] += 1
+        if passes["n"] == 1:
+            imp.wake()  # e.g. a /watch arriving mid-pass
+        await asyncio.sleep(0)
         return 0
 
     imp.run_once = run_once_that_gets_woken  # type: ignore[method-assign]
-    imp.cfg.idle_wait = 5
-    import asyncio
-
+    imp.cfg.idle_wait = 30
     task = asyncio.create_task(imp.run_forever())
     await asyncio.sleep(0.05)
-    # if the wake had been cleared after the pass, run_forever would now sleep for 5 s;
-    # instead it keeps looping, so the event is still set
-    assert imp._wake.is_set()  # noqa: SLF001
+    # the wake during pass 1 triggered pass 2 instead of being cleared afterwards
+    assert passes["n"] == 2
     task.cancel()
 
 

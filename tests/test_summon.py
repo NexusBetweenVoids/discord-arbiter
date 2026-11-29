@@ -78,7 +78,9 @@ def test_clarify_reply_without_mention_within_5_minutes():
     r = d("the pizza thing", reply_to=BOT_MSG, reply_author=BOT_ID, clarify=reg)
     assert r.summon and r.clarify is not None
     assert r.text == "who's right — clarification: the pizza thing"
-    # consumed: a second reply is not a summon
+    # detection only peeks; the bot consumes after the gates pass
+    assert reg.peek(CHAN_A, 1, BOT_MSG) is not None
+    reg.consume(CHAN_A, 1, BOT_MSG)
     assert not d("again", reply_to=BOT_MSG, reply_author=BOT_ID, clarify=reg).summon
 
 

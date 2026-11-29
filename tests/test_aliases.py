@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
 
 from arbiter.aliases import (
     AliasFeedback,
@@ -12,6 +11,7 @@ from arbiter.aliases import (
     extract_candidates,
     format_alias_list,
     normalize,
+    parse_alias_feedback,
     validate_alias,
 )
 
@@ -46,7 +46,7 @@ def cands(text, *, author=2, target=1, ignored=()):
         ("Yes, exactly", []),  # stopword
         ("lol, ok", []),
         ("no idea what you mean", []),
-        ("Idiot, you're wrong", []),  # blocklisted insult
+        ("Idiot, you're wrong", ["Idiot"]),  # no blocklist: the AI abuse flag handles it
     ],
 )
 def test_heuristic_candidates(text, expected):
@@ -65,7 +65,7 @@ def test_validate_alias():
     assert validate_alias("<@123>")
     assert validate_alias("@everyone")
     assert validate_alias("http://x.y")
-    assert validate_alias("big idiot")
+    assert validate_alias("big idiot") is None  # owner decision: no hard-coded blocklist
     assert validate_alias("Kevin", ignored={"kevin"})
     assert normalize("  The   ADMIRAL ") == "the admiral"
 
@@ -78,22 +78,38 @@ def test_feedback_schema_parsing():
         }
     )
     assert fb.confirm[0].alias == "Al" and fb.new[0].message_id == "3"
-    with pytest.raises(ValidationError):
-        AliasFeedback.model_validate({"confirm": [{"alias": "x" * 100, "user": "u1"}]})
 
 
-async def test_ai_confirmation_needs_two_distinct_observers(db):
+def test_lenient_feedback_parsing_never_raises():
+    fb = parse_alias_feedback(
+        {
+            "confirm": [{"alias": "x" * 100, "user": 1}, "junk", {"alias": "", "user": "u1"}],
+            "new": [{"alias": "Bobby", "user": "u2", "message_id": 3}, {"alias": "No", "user": 2}],
+            "abuse": [{"alias": "Stinky", "user": "u2", "reason": "r" * 200}],
+            "reject": None,
+        }
+    )
+    assert len(fb.confirm) == 1 and len(fb.confirm[0].alias) == 64 and fb.confirm[0].user == "1"
+    assert [(n.alias, n.message_id) for n in fb.new] == [("Bobby", "3")]
+    assert len(fb.abuse[0].reason) == 40 and fb.reject == []
+    for garbage in (None, [], "aliases", 5):
+        assert parse_alias_feedback(garbage) == AliasFeedback()
+
+
+async def test_ai_confirmation_on_its_own_word(db):
+    """Owner decision: no distinct-observer threshold; the AI's confirmation suffices and
+    abuse flags handle poisoning."""
     store = AliasStore(db)
     await store.observe(GUILD, Candidate("Al", 1, 100, 2))
-    await store.observe(GUILD, Candidate("Al", 1, 101, 2))  # same observer again (Dex x3)
-    await store.observe(GUILD, Candidate("Al", 1, 102, 2))
     fb = AliasFeedback.model_validate({"confirm": [{"alias": "al", "user": "u1"}]})
     users = {"u1": 1, "u2": 2}
     await store.apply_ai(GUILD, fb, allowed_users=users, allowed_messages={}, message_authors={})
-    assert (await db.get_alias(GUILD, "al", 1))["status"] == "candidate"
-    assert await store.injectable(GUILD, [1]) == {}
-    await store.observe(GUILD, Candidate("Al", 1, 103, 3))  # second, distinct observer
-    await store.apply_ai(GUILD, fb, allowed_users=users, allowed_messages={}, message_authors={})
+    assert await store.injectable(GUILD, [1]) == {1: ["Al"]}
+    # an unknown user key or an alias that was never a candidate is ignored
+    fb2 = AliasFeedback.model_validate(
+        {"confirm": [{"alias": "Ghost", "user": "u1"}, {"alias": "al", "user": "u9"}]}
+    )
+    await store.apply_ai(GUILD, fb2, allowed_users=users, allowed_messages={}, message_authors={})
     assert await store.injectable(GUILD, [1]) == {1: ["Al"]}
 
 
