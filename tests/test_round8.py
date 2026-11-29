@@ -1,0 +1,145 @@
+"""Round 8 (performance): FTS join order, row-value context queries, schema v5, selector id
+ranges, cache-stable windows, trailing header fields, progress editor, startup gap-fill."""
+
+from __future__ import annotations
+
+import random
+
+from arbiter.db import _MSG_COLS, MIGRATIONS, _row_to_message
+
+from .conftest import CHAN_A, CHAN_B, GUILD, NOW, msg
+
+
+# ---------------------------------------------------------------- FTS (#1)
+async def _old_search_fts(
+    db, channel_id, match, *, start=None, end=None, author_ids=None, limit=20
+):
+    """The pre-round-8 query (rowid IN subquery), kept here as the reference semantics."""
+    inner = "SELECT id FROM messages WHERE channel_id=? AND is_summon=0"
+    params: list = [channel_id]
+    if start is not None:
+        inner += " AND created_at>=?"
+        params.append(start)
+    if end is not None:
+        inner += " AND created_at<?"
+        params.append(end)
+    if author_ids:
+        inner += f" AND author_id IN ({','.join('?' * len(author_ids))})"
+        params.extend(author_ids)
+    sql = (
+        f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
+        "SELECT rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
+        f"WHERE messages_fts MATCH ? AND rowid IN ({inner}) ORDER BY score LIMIT ?"
+        ") hits JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
+        "ORDER BY hits.score, m.created_at DESC"
+    )
+    async with db.conn.execute(sql, [match, *params, limit, channel_id]) as cur:
+        return [_row_to_message(r) for r in await cur.fetchall()]
+
+
+async def _seed_fts(db):
+    rnd = random.Random(8)  # noqa: S311 - deterministic test data
+    words = "pizza pineapple anchovies gpu lan elden ring newt lich paladin crest heron".split()
+    msgs = []
+    for i in range(600):
+        channel = CHAN_A if i % 3 else CHAN_B
+        text = " ".join(rnd.choice(words) for _ in range(rnd.randint(2, 12)))
+        msgs.append(
+            msg(
+                text,
+                id=50_000 + i,
+                channel=channel,
+                author=1 + i % 4,
+                t=NOW - 86400 * 30 + i * 3600,
+                is_summon=i % 17 == 0,
+            )
+        )
+    # A message in the other channel that would rank first everywhere.
+    msgs.append(msg("heron heron heron heron", id=49_999, channel=CHAN_B, t=NOW - 10))
+    await db.insert_messages(msgs)
+
+
+async def test_fts_rewrite_matches_reference_and_isolates_channels(db):
+    await _seed_fts(db)
+    cases = [
+        {},
+        {"start": NOW - 86400 * 20},
+        {"end": NOW - 86400 * 10},
+        {"start": NOW - 86400 * 25, "end": NOW - 86400 * 5},
+        {"author_ids": [2, 3]},
+        {"author_ids": [1], "end": NOW - 86400 * 7, "limit": 5},
+    ]
+    for match in ['"heron"', '"pi"*', '"lich"* OR "newt"*', '"elden ring"', '"zzz"*']:
+        for kw in cases:
+            for channel in (CHAN_A, CHAN_B):
+                new = await db.search_fts(channel, match, **kw)
+                old = await _old_search_fts(db, channel, match, **kw)
+                assert [m.id for m in new] == [m.id for m in old], (match, kw, channel)
+                assert all(m.channel_id == channel and not m.is_summon for m in new)
+    hits_a = await db.search_fts(CHAN_A, '"heron"', limit=50)
+    assert 49_999 not in {m.id for m in hits_a}  # top-ranked hit lives in the other channel
+
+
+async def test_fts_is_driven_by_the_fts_index(db):
+    await _seed_fts(db)
+    captured: list[str] = []
+    real = db._fetchall
+
+    async def spy(sql, params=()):
+        captured.append(sql)
+        return await real(sql, params)
+
+    db._fetchall = spy
+    await db.search_fts(CHAN_A, '"heron"', end=NOW, author_ids=[1])
+    db._fetchall = real
+    async with db.conn.execute(
+        "EXPLAIN QUERY PLAN " + captured[0], ['"heron"', CHAN_A, 0, 1, 10, CHAN_A]
+    ) as cur:
+        plan = [r[3] for r in await cur.fetchall()]
+    assert not any("LIST SUBQUERY" in p for p in plan), plan
+    assert plan.index(next(p for p in plan if "messages_fts" in p)) < plan.index(
+        next(p for p in plan if "SEARCH x" in p)
+    ), plan
+
+
+# ---------------------------------------------------------------- context around (#2)
+async def test_context_around_with_identical_timestamps(db):
+    t = NOW - 1000
+    same = [msg(f"m{i}", id=70_000 + i, t=t) for i in range(7)]
+    await db.insert_messages(
+        [msg("before", id=60_000, t=t - 5), *same, msg("after", id=80_000, t=t + 5)]
+    )
+    ctx = await db.get_context_around(CHAN_A, 70_003, before=3, after=3)
+    assert [m.id for m in ctx] == [70_000, 70_001, 70_002, 70_003, 70_004, 70_005, 70_006]
+    ctx = await db.get_context_around(CHAN_A, 70_000, before=2, after=1)
+    assert [m.id for m in ctx] == [60_000, 70_000, 70_001]
+    ctx = await db.get_context_around(CHAN_A, 70_006, before=1, after=2)
+    assert [m.id for m in ctx] == [70_005, 70_006, 80_000]
+
+
+async def test_context_queries_seek_the_index(db):
+    sql = (
+        f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
+        "(m.created_at, m.id) < (?, ?) ORDER BY m.created_at DESC, m.id DESC LIMIT ?"
+    )
+    async with db.conn.execute("EXPLAIN QUERY PLAN " + sql, (1, 1.0, 1, 3)) as cur:
+        plan = " ".join(r[3] for r in await cur.fetchall())
+    assert "(created_at,rowid)<(?,?)" in plan.replace(" ", ""), plan
+
+
+# ---------------------------------------------------------------- schema v5 (#14)
+async def test_v5_drops_unused_index_but_keeps_guild_index(db):
+    assert len(MIGRATIONS) == 5
+    async with db.conn.execute("PRAGMA index_list(messages)") as cur:
+        names = {r[1] for r in await cur.fetchall()}
+    assert "ix_messages_channel_id" not in names
+    assert {"ix_messages_channel_created", "ix_messages_channel_author"} <= names
+    assert "ix_messages_guild_author" in names  # /arbiter status per-guild COUNT
+    async with db.conn.execute(
+        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages WHERE guild_id=?", (GUILD,)
+    ) as cur:
+        plan = " ".join(r[3] for r in await cur.fetchall())
+    assert "ix_messages_guild_author" in plan
+    await db.insert_messages([msg("a"), msg("b", channel=CHAN_B)])
+    assert await db.newest_message_id(CHAN_A) is not None
+    assert await db.count_guild_messages(GUILD) == 2
