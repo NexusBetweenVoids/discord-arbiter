@@ -103,7 +103,8 @@ larger windows straight to the arbiter; lower either to make the selector kick i
 Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
 `UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
 treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7), `BACKUP_COPY_DIR`
-(empty; see [Backups & restore](#backups--restore)), `GUILD_DAILY_CAP_MAX` (1000, upper bound
+(empty; see [Backups & restore](#backups--restore)), `ARBITER_INSTANCE` (`arbiter`, the
+subfolder of `BACKUP_COPY_DIR`), `GUILD_DAILY_CAP_MAX` (1000, upper bound
 for `/arbiter cap`).
 
 ### Privacy
@@ -182,8 +183,11 @@ a complete, verified, single-file database (no `-wal`/`-shm` needed).
 second bind mount on another disk or a NAS share (uncomment the example volume in
 `deploy/compose.yaml`, e.g. `/mnt/nas/arbiter:/backup-copy`, and set
 `BACKUP_COPY_DIR=/backup-copy`; the host folder must be writable by uid 10001). After every
-successful regular backup the verified file is copied there atomically (temp file, size +
-`integrity_check`, fsync, rename) and that folder is pruned to the same `BACKUP_KEEP`. The
+successful regular backup the verified file is copied atomically (temp file, size +
+`integrity_check`, fsync, rename) into `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` (default
+subfolder `arbiter`), and only that subfolder is pruned to the same `BACKUP_KEEP`. Use a
+dedicated folder for Arbiter backups; if several bot instances share one, give each its own
+`ARBITER_INSTANCE` so they never prune each other's files. The
 directory is never created by the bot, so a missing mount shows up as an error instead of
 silently filling the container. A failed copy is logged as WARNING and shown in `/arbiter status`
 (`⚠ copy failed: …`) but never fails the backup. There is deliberately no "post-backup shell
@@ -201,9 +205,11 @@ server's stored message count and free space on `/data` (⚠ below 1 GB or 10 %)
 `python -m arbiter.admin restore <file>` verifies the backup (integrity + schema version),
 saves the current database to `backups/pre-restore-<UTC stamp>Z.sqlite3` (verified, one per
 restore, **never auto-pruned**), copies the backup into place atomically and removes the old
-`-wal`/`-shm`. It refuses to run while the bot looks alive (`/data/heartbeat` younger than 2
-minutes; a clean stop removes the heartbeat). The bot must be **stopped** — run the restore in a
-one-off container on the same data folder:
+`-wal`/`-shm`. It refuses to run while the bot is running: the bot holds an exclusive lock on
+`/data/arbiter.lock` for its whole lifetime (also while disconnected from Discord; the kernel
+drops it when the process exits), and as a secondary hint the heartbeat must be older than 2
+minutes (a clean stop — `docker stop` / Dockhand Stop, which sends SIGTERM — removes it). The bot
+must be **stopped** — run the restore in a one-off container on the same data folder:
 
 1. Optional, while the bot runs: `docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>`
 2. **Stop** the stack in Dockhand (or `docker compose stop arbiter` in the stack folder).
@@ -223,9 +229,10 @@ one-off container on the same data folder:
    pre-migrate backup); a backup from a newer schema is refused (use a newer image).
 4. **Start** the stack again in Dockhand.
 
-`--force` skips the running-bot check (only after a crash, when the heartbeat file is still
+`--force` skips only the heartbeat check (after a crash, when the heartbeat file is still
 fresh) and, if the current database is too damaged to snapshot, keeps a raw copy of its files
-as `pre-restore-…` instead of refusing. Exit codes: `0` ok, `1` failed (nothing changed),
+as `pre-restore-…` instead of refusing. It **never** overrides the instance lock. A second bot
+on the same data folder also refuses to start (exit 5). Exit codes: `0` ok, `1` failed (nothing changed),
 `3` bot appears to be running.
 
 ### Admin maintenance

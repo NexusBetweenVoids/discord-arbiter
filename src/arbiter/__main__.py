@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
+from typing import Any
 
 import discord
 from pydantic import ValidationError
@@ -33,7 +36,62 @@ def load_settings() -> Settings | None:
         return None
 
 
+SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def install_signal_handlers(loop: asyncio.AbstractEventLoop, bot: Any) -> None:
+    """SIGTERM (``docker stop``; we are PID 1 without an init) and SIGINT close the bot
+    gracefully, so ``bot.start`` returns and the ``finally`` blocks below run. Without this,
+    PID 1 ignores SIGTERM and Docker SIGKILLs the process after the stop timeout."""
+
+    def on_signal(sig: signal.Signals) -> None:
+        log.info("Received %s: shutting down", sig.name)
+        if not bot.is_closed():
+            task = loop.create_task(bot.close(), name="shutdown")
+            _shutdown_tasks.add(task)
+            task.add_done_callback(_shutdown_tasks.discard)
+
+    for sig in SHUTDOWN_SIGNALS:
+        loop.add_signal_handler(sig, on_signal, sig)
+
+
+def remove_signal_handlers(loop: asyncio.AbstractEventLoop) -> None:
+    for sig in SHUTDOWN_SIGNALS:
+        with contextlib.suppress(Exception):
+            loop.remove_signal_handler(sig)
+
+
+_shutdown_tasks: set[asyncio.Task[Any]] = set()
+
+
+def remove_heartbeat(settings: Settings) -> None:
+    """After a clean stop, so ``admin restore`` can run right away."""
+    with contextlib.suppress(OSError):
+        settings.effective_heartbeat_path.unlink()
+
+
 async def run_bot(settings: Settings) -> int:
+    from arbiter.lockfile import InstanceLock, LockHeld, lock_path
+
+    lock = InstanceLock(lock_path(settings.db_path))
+    try:
+        lock.acquire()
+    except LockHeld:
+        log.error(
+            "Not starting: %s — another Arbiter (or an admin restore) is using this database.",
+            lock.path,
+        )
+        return EXIT_STORAGE
+    except OSError as exc:
+        log.error("Cannot open database at %s: lock file %s: %s", settings.db_path, lock.path, exc)
+        return EXIT_STORAGE
+    try:
+        return await _run_locked(settings)
+    finally:
+        lock.release()
+
+
+async def _run_locked(settings: Settings) -> int:
     from arbiter.backup import BackupError
     from arbiter.bot import ArbiterBot
     from arbiter.db import Database
@@ -52,6 +110,8 @@ async def run_bot(settings: Settings) -> int:
         log.error("Cannot open database at %s: %s", settings.db_path, exc)
         return EXIT_STORAGE
     bot = ArbiterBot(settings, db)
+    loop = asyncio.get_running_loop()
+    install_signal_handlers(loop, bot)
     try:
         async with bot:
             await bot.start(settings.discord_token.get_secret_value())
@@ -68,6 +128,9 @@ async def run_bot(settings: Settings) -> int:
         if not bot.is_closed():
             await bot.close()
         await db.close()
+        remove_signal_handlers(loop)
+        remove_heartbeat(settings)
+    log.info("Shut down cleanly")
     return 0
 
 

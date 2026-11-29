@@ -313,19 +313,29 @@ def verify_backup(path: str | Path) -> VerifyResult:
     return VerifyResult(True, "ok", int(version or 0), int(count))
 
 
-def copy_to_dir(src: str | Path, copy_dir: str | Path, keep: int) -> Path:
-    """Copy a verified backup file into ``copy_dir`` (``BACKUP_COPY_DIR``) atomically and prune
-    that directory to the newest ``keep`` regular backups. Returns the destination.
+DEFAULT_INSTANCE = "arbiter"
 
-    ``copy_dir`` must already exist: it is meant to be a separate bind mount (NAS, another
-    disk), and silently creating it inside the container would hide a missing mount. Raises
-    :class:`BackupError` on any failure; the temp file is removed."""
-    src, copy_dir = Path(src), Path(copy_dir)
-    if not copy_dir.is_dir():
-        raise BackupError(f"copy dir {copy_dir} does not exist (is the volume mounted?)")
+
+def copy_to_dir(
+    src: str | Path, copy_root: str | Path, keep: int, instance: str = DEFAULT_INSTANCE
+) -> Path:
+    """Copy a verified backup file into ``copy_root/<instance>/`` (``BACKUP_COPY_DIR`` /
+    ``ARBITER_INSTANCE``) atomically and prune that subfolder to the newest ``keep`` regular
+    backups. Returns the destination.
+
+    Pruning only ever looks inside this instance's own subfolder, so a shared NAS folder never
+    loses another instance's files. ``copy_root`` must already exist: it is meant to be a
+    separate bind mount (NAS, another disk), and silently creating it inside the container would
+    hide a missing mount. Raises :class:`BackupError` on any failure; the temp file is
+    removed."""
+    src, copy_root = Path(src), Path(copy_root)
+    if not copy_root.is_dir():
+        raise BackupError(f"copy dir {copy_root} does not exist (is the volume mounted?)")
+    copy_dir = copy_root / instance
     dest = copy_dir / src.name
     tmp = copy_dir / f".{src.name}.tmp"
     try:
+        copy_dir.mkdir(exist_ok=True)
         sweep_stale_temps(copy_dir)
         _cleanup(tmp)
         shutil.copyfile(src, tmp)
@@ -388,6 +398,8 @@ def restore(
     3. ``src`` is copied next to the database, checked again, fsynced, the old ``-wal``/``-shm``
        are removed and the copy is renamed over the database (atomic).
 
+    The caller must hold the instance lock (:mod:`arbiter.lockfile`), i.e. the bot is stopped.
+
     Raises :class:`BackupError` with an operator-readable reason; the live DB is untouched then.
     """
     src, db, bdir = Path(src), Path(db_path), Path(backup_dir)
@@ -440,7 +452,13 @@ def restore(
             st = db.stat()
             os.chown(tmp, st.st_uid, st.st_gid)
         _fsync_path(tmp)
-        # Stale WAL frames of the old database must never be replayed into the restored one.
+        # Unlink the old -wal/-shm BEFORE the rename (and with the instance lock held, so no
+        # connection is open). SQLite does not tie a WAL file to a particular database file:
+        # recovery would replay any frames with valid checksums onto whatever main file sits
+        # next to it. If we renamed first and crashed before unlinking, the next open would
+        # apply the old database's WAL to the restored file and corrupt it. Unlinking first
+        # risks only the old database's recent commits on a crash in between, and those are in
+        # the pre-restore snapshot taken above.
         for suffix in ("-wal", "-shm", "-journal"):
             with contextlib.suppress(FileNotFoundError):
                 Path(f"{db}{suffix}").unlink()
@@ -480,7 +498,11 @@ class CopyResult:
 # High level (async, records the outcome in the database)
 # ---------------------------------------------------------------------------
 async def run_backup(
-    db: Database, backup_dir: Path, keep: int = 7, copy_dir: Path | None = None
+    db: Database,
+    backup_dir: Path,
+    keep: int = 7,
+    copy_dir: Path | None = None,
+    instance: str = DEFAULT_INSTANCE,
 ) -> BackupResult:
     """Regular backup: verified snapshot to ``backup_dir/arbiter-<UTC stamp>.sqlite3``, prune to
     ``keep`` regular files, and record the outcome. With ``copy_dir`` the verified file is also
@@ -503,7 +525,7 @@ async def run_backup(
             log.warning("could not prune old backups in %s: %s", backup_dir, exc)
         log.info("Backup written to %s (%s)", result.path, format_size(result.size))
         if copy_dir is not None:
-            await _copy_backup(db, Path(result.path), Path(copy_dir), keep)
+            await _copy_backup(db, Path(result.path), Path(copy_dir), keep, instance)
     else:
         log.error("Backup to %s FAILED: %s", result.path, result.reason)
     try:
@@ -515,13 +537,15 @@ async def run_backup(
     return result
 
 
-async def _copy_backup(db: Database, src: Path, copy_dir: Path, keep: int) -> CopyResult:
+async def _copy_backup(
+    db: Database, src: Path, copy_dir: Path, keep: int, instance: str
+) -> CopyResult:
     try:
-        dest = await asyncio.to_thread(copy_to_dir, src, copy_dir, keep)
+        dest = await asyncio.to_thread(copy_to_dir, src, copy_dir, keep, instance)
         copy = CopyResult(time.time(), str(dest), True)
         log.info("Backup copied to %s", dest)
     except (BackupError, OSError) as exc:
-        copy = CopyResult(time.time(), str(copy_dir / src.name), False, str(exc))
+        copy = CopyResult(time.time(), str(copy_dir / instance / src.name), False, str(exc))
         log.warning("Could not copy backup to BACKUP_COPY_DIR %s: %s", copy_dir, exc)
     try:
         await db.set_meta(META_COPY_LAST, copy.to_json())

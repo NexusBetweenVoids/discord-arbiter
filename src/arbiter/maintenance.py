@@ -22,6 +22,7 @@ import json
 import logging
 import shutil
 import sqlite3
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -44,6 +45,14 @@ FTS_MERGE_PAGES = 500
 FTS_BUDGET_SECONDS = 120.0
 FTS_STEP_PAUSE = 0.05
 BUSY_TIMEOUT_MS = 5000
+
+_stop = threading.Event()
+
+
+def request_stop() -> None:
+    """Shutdown: a running maintenance stops after its current (short) step."""
+    _stop.set()
+
 
 LOW_DISK_BYTES = 1024**3
 LOW_DISK_FRACTION = 0.10
@@ -117,7 +126,7 @@ def fts_merge(
         steps += 1
         if con.total_changes - before < 2:
             return steps, True
-        if time.monotonic() - start >= budget:
+        if time.monotonic() - start >= budget or _stop.is_set():
             return steps, False
         time.sleep(pause)  # let the bot's writers in between steps
 
@@ -145,9 +154,9 @@ def run_sync(
         try:
             optimize(con)
             optimized = True
-            if do_fts:
+            if do_fts and not _stop.is_set():
                 fts_steps, fts_complete = fts_merge(con, budget=fts_budget)
-            if wal_size(db_path) > wal_threshold:
+            if wal_size(db_path) > wal_threshold and not _stop.is_set():
                 checkpoint(con)
                 checkpointed = True
         finally:
@@ -190,6 +199,7 @@ async def run_maintenance(
     raises for SQLite problems (logged + recorded). None for an in-memory database."""
     if db.path == ":memory:":
         return None
+    _stop.clear()  # only one maintenance runs at a time (after the nightly backup)
     now = time.time() if now is None else now
     last_fts = _float(await db.get_meta(META_FTS_LAST))
     do_fts = last_fts is None or now - last_fts >= fts_every

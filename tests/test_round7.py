@@ -107,6 +107,26 @@ def test_restore_refuses_while_bot_running(tmp_path, monkeypatch, capsys):
     assert admin.main(["--db", str(db_path), "restore", str(bk)]) == 0
 
 
+def test_restore_refuses_while_instance_lock_held_even_with_force(tmp_path, monkeypatch, capsys):
+    """A running but disconnected bot writes no heartbeat; the lock still blocks restore."""
+    from arbiter.lockfile import InstanceLock
+
+    monkeypatch.delenv("HEARTBEAT_PATH", raising=False)
+    db_path = tmp_path / "arbiter.sqlite3"
+    asyncio.run(seed(db_path, "one"))
+    assert admin.main(["--db", str(db_path), "backup"]) == 0
+    (bk,) = (tmp_path / "backups").glob("arbiter-*.sqlite3")
+    capsys.readouterr()
+    with InstanceLock(tmp_path / "arbiter.lock"):  # the bot (no heartbeat at all)
+        for extra in ([], ["--force"]):
+            assert admin.main(["--db", str(db_path), "restore", str(bk), *extra]) == 3
+            out = capsys.readouterr().out
+            assert "is locked by another process" in out and "--force does not override" in out
+    assert not list((tmp_path / "backups").glob("pre-restore-*"))
+    assert admin.main(["--db", str(db_path), "restore", str(bk)]) == 0  # lock released
+    InstanceLock(tmp_path / "arbiter.lock").acquire().release()  # restore released it too
+
+
 def test_bot_seems_running(tmp_path):
     hb = tmp_path / "hb"
     assert admin.bot_seems_running(hb) is None
@@ -173,28 +193,143 @@ def test_restore_damaged_current_db_needs_force(tmp_path, monkeypatch):
     assert ids_in(db_path) == ids_in(src)
 
 
-async def test_clean_bot_close_removes_heartbeat(bot):  # noqa: F811
-    bot.write_heartbeat()
-    hb = bot.settings.effective_heartbeat_path
-    assert hb.exists()
-    await bot.close()
-    assert not hb.exists()
+def test_sigterm_shuts_down_cleanly(monkeypatch, tmp_path, caplog):
+    """docker stop sends SIGTERM to PID 1: the bot closes, the DB is closed, and only then the
+    heartbeat is removed and the instance lock released."""
+    import os
+    import signal
+
+    import discord
+
+    from arbiter import __main__ as entry
+    from arbiter.lockfile import InstanceLock, LockHeld
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    db_path = tmp_path / "data" / "arbiter.sqlite3"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.delenv("HEARTBEAT_PATH", raising=False)
+    hb = db_path.parent / "heartbeat"
+    seen: dict[str, object] = {}
+
+    async def fake_start(self, token, *, reconnect=True):
+        self.write_heartbeat()
+        try:
+            InstanceLock(db_path.parent / "arbiter.lock").acquire()
+            seen["lock_free_while_running"] = True
+        except LockHeld:
+            seen["lock_free_while_running"] = False
+        os.kill(os.getpid(), signal.SIGTERM)
+        for _ in range(500):
+            if self.is_closed():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("SIGTERM did not close the bot")
+
+    real_close = Database.close
+
+    async def spy_close(self):
+        seen["heartbeat_at_db_close"] = hb.exists()
+        await real_close(self)
+
+    monkeypatch.setattr(discord.Client, "start", fake_start)
+    monkeypatch.setattr(Database, "close", spy_close)
+    with caplog.at_level(logging.INFO):
+        assert entry.main() == 0
+    assert "Received SIGTERM" in caplog.text and "Shut down cleanly" in caplog.text
+    assert seen == {"lock_free_while_running": False, "heartbeat_at_db_close": True}
+    assert not hb.exists()  # removed after the DB was closed
+    InstanceLock(db_path.parent / "arbiter.lock").acquire().release()  # released
+
+
+def test_second_instance_refuses_to_start(monkeypatch, tmp_path, caplog):
+    from arbiter import __main__ as entry
+    from arbiter.lockfile import InstanceLock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "arbiter.sqlite3"))
+    with InstanceLock(tmp_path / "arbiter.lock"):
+        assert entry.main() == entry.EXIT_STORAGE
+    assert "another Arbiter" in caplog.text
+    assert not (tmp_path / "arbiter.sqlite3").exists()  # never opened
+
+
+async def test_optimize_on_close_is_capped(tmp_path, monkeypatch):
+    from arbiter import db as dbmod
+
+    d = await Database.open(str(tmp_path / "arbiter.sqlite3"))
+    monkeypatch.setattr(dbmod, "OPTIMIZE_ON_CLOSE_SECONDS", 0.05)
+    interrupted = []
+
+    async def slow():
+        await asyncio.sleep(5)
+
+    async def spy_interrupt():
+        interrupted.append(True)
+
+    monkeypatch.setattr(d, "_optimize_on_close", slow)
+    monkeypatch.setattr(d.conn, "interrupt", spy_interrupt)
+    t0 = time.monotonic()
+    await d.close()
+    assert time.monotonic() - t0 < 1 and interrupted == [True]
+
+
+def test_maintenance_stop_request_ends_fts_merge(tmp_path):
+    path = tmp_path / "arbiter.sqlite3"
+    asyncio.run(seed(path, *[f"m{i}" for i in range(20)]))
+    maintenance.request_stop()
+    try:
+        r = maintenance.run_sync(str(path), do_fts=True, wal_threshold=0)
+    finally:
+        maintenance._stop.clear()  # noqa: SLF001
+    assert r.ok and r.optimized and r.fts_steps == 0 and not r.checkpointed
 
 
 # ---------------------------------------------------------------- BACKUP_COPY_DIR
-async def test_backup_copy_dir_copies_and_prunes(db, tmp_path):
-    copy_dir = tmp_path / "nas"
-    copy_dir.mkdir()
-    for i in range(3):
-        (copy_dir / f"arbiter-2020010{i + 1}-030000.sqlite3").write_bytes(b"old")
-    r = await backup.run_backup(db, tmp_path / "backups", keep=2, copy_dir=copy_dir)
+async def test_backup_copy_dir_copies_and_prunes_only_own_subfolder(db, tmp_path):
+    nas = tmp_path / "nas"
+    mine = nas / "arbiter"
+    other = nas / "other-bot"
+    for d in (mine, other):
+        d.mkdir(parents=True)
+        for i in range(3):
+            (d / f"arbiter-2020010{i + 1}-030000.sqlite3").write_bytes(b"old")
+    (nas / "arbiter-20200101-030000.sqlite3").write_bytes(b"loose file in the root")
+    r = await backup.run_backup(db, tmp_path / "backups", keep=2, copy_dir=nas)
     assert r.ok
-    copied = copy_dir / Path(r.path).name
+    copied = mine / Path(r.path).name
     assert copied.exists() and backup.verify_backup(copied).ok
-    assert len(list(copy_dir.glob("arbiter-*.sqlite3"))) == 2  # same retention
-    assert not list(copy_dir.glob(".*tmp*"))
+    assert len(list(mine.glob("arbiter-*.sqlite3"))) == 2  # same retention
+    assert not list(mine.glob(".*tmp*"))
+    # other instances' files and anything outside our subfolder are never pruned
+    assert len(list(other.glob("arbiter-*.sqlite3"))) == 3
+    assert (nas / "arbiter-20200101-030000.sqlite3").exists()
     c = await backup.copy_state(db)
     assert c is not None and c.ok and c.path == str(copied)
+
+
+async def test_backup_copy_dir_instance_name(db, tmp_path):
+    nas = tmp_path / "nas"
+    nas.mkdir()
+    r = await backup.run_backup(db, tmp_path / "bk", copy_dir=nas, instance="prod")
+    assert (nas / "prod" / Path(r.path).name).exists()
+
+
+def test_instance_name_validation(monkeypatch, tmp_path):
+    from arbiter.config import Settings, validate_instance
+
+    assert validate_instance("") == "arbiter" and validate_instance(" prod-2 ") == "prod-2"
+    for bad in ("../x", "a/b", ".hidden", "x" * 65):
+        with pytest.raises(ValueError):
+            validate_instance(bad)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("ARBITER_INSTANCE", "")
+    assert Settings().arbiter_instance == "arbiter"  # type: ignore[call-arg]
 
 
 async def test_backup_copy_failure_is_warning_not_failure(db, tmp_path, caplog):
@@ -219,7 +354,7 @@ def test_copy_to_dir_rejects_corrupt_source(tmp_path):
     dest.mkdir()
     with pytest.raises(BackupError):
         backup.copy_to_dir(src, dest, 3)
-    assert list(dest.iterdir()) == []
+    assert list((dest / "arbiter").iterdir()) == []
 
 
 def test_status_line_copy_ok():
@@ -236,8 +371,9 @@ def test_admin_backup_uses_copy_dir_env(tmp_path, monkeypatch, capsys):
     nas = tmp_path / "nas"
     nas.mkdir()
     monkeypatch.setenv("BACKUP_COPY_DIR", str(nas))
+    monkeypatch.setenv("ARBITER_INSTANCE", "home")
     assert admin.main(["--db", str(db_path), "backup"]) == 0
-    assert len(list(nas.glob("arbiter-*.sqlite3"))) == 1
+    assert len(list((nas / "home").glob("arbiter-*.sqlite3"))) == 1
     monkeypatch.setenv("BACKUP_COPY_DIR", "")
     assert admin.backup_copy_dir_from_env() is None
 

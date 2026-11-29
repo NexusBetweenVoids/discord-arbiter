@@ -219,10 +219,8 @@ class ArbiterBot(discord.Client):
         for t in list(self._tasks):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
+        maintenance.request_stop()  # end a running FTS merge step loop promptly
         await super().close()
-        # A clean stop removes the heartbeat so `admin restore` can run right away.
-        with contextlib.suppress(OSError):
-            self.settings.effective_heartbeat_path.unlink()
         await self.selector_llm.aclose()
         if self.arbiter_llm is not self.selector_llm:
             await self.arbiter_llm.aclose()
@@ -277,6 +275,7 @@ class ArbiterBot(discord.Client):
             self.settings.backup_dir,
             self.settings.backup_keep,
             self.settings.backup_copy_path,
+            self.settings.arbiter_instance,
         )
         _, last_ok = await backup.backup_state(self.db)
         if backup.is_stale(last_ok, time.time()):

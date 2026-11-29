@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     backup_keep: int = 7
     # Optional second copy of every verified nightly backup (e.g. a NAS bind mount). Must exist.
     backup_copy_dir: str | None = None
+    # Subfolder of BACKUP_COPY_DIR this instance writes (and prunes) — one per bot instance.
+    arbiter_instance: str = "arbiter"
     # Upper bound for `/arbiter cap <value>` (per-guild daily summon cap).
     guild_daily_cap_max: int = 1000
 
@@ -96,6 +98,11 @@ class Settings(BaseSettings):
         if isinstance(v, str) and not v.strip():
             return 7
         return v
+
+    @field_validator("arbiter_instance", mode="before")
+    @classmethod
+    def _valid_instance(cls, v: Any) -> Any:
+        return validate_instance(v)
 
     @field_validator("guild_daily_cap_max", mode="before")
     @classmethod
@@ -180,6 +187,18 @@ class Settings(BaseSettings):
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
         return frozenset(int(x) for x in self.trusted_bot_ids.replace(" ", "").split(",") if x)
+
+
+def validate_instance(v: Any) -> str:
+    """ARBITER_INSTANCE: a plain folder name (empty = "arbiter")."""
+    import re
+
+    v = "" if v is None else str(v).strip()
+    if not v:
+        return "arbiter"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v):
+        raise ValueError("ARBITER_INSTANCE must be a folder name: letters, digits, . _ -")
+    return v
 
 
 def default_heartbeat_path(db_path: str) -> str:

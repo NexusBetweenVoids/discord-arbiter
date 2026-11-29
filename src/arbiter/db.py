@@ -297,6 +297,9 @@ _MSG_COLS = (
 )
 
 
+OPTIMIZE_ON_CLOSE_SECONDS = 2.0
+
+
 def default_backup_dir(db_path: str | Path) -> Path:
     return Path(db_path).parent / "backups"
 
@@ -337,9 +340,13 @@ class Database:
         return db
 
     async def close(self) -> None:
-        # Cheap planner-statistics refresh recommended by SQLite on close (bounded ANALYZE).
+        # Cheap planner-statistics refresh recommended by SQLite on close (bounded ANALYZE),
+        # capped so a shutdown stays well inside Docker's 10 s stop timeout.
         try:
-            await asyncio.wait_for(self._optimize_on_close(), timeout=5)
+            await asyncio.wait_for(self._optimize_on_close(), timeout=OPTIMIZE_ON_CLOSE_SECONDS)
+        except TimeoutError:
+            await self.conn.interrupt()  # thread-safe: stops the running ANALYZE
+            log.info("PRAGMA optimize on close took > %ss: interrupted", OPTIMIZE_ON_CLOSE_SECONDS)
         except Exception as exc:  # noqa: BLE001 - never block or fail a shutdown on this
             log.debug("PRAGMA optimize on close skipped: %s", exc)
         await self.conn.close()

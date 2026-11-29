@@ -48,6 +48,8 @@ services:
       BACKUP_KEEP: ${BACKUP_KEEP:-7}
       # Optional second copy of each nightly backup (uncomment the second volume below too).
       BACKUP_COPY_DIR: ${BACKUP_COPY_DIR:-}
+      # Copies go to $BACKUP_COPY_DIR/$ARBITER_INSTANCE/ (only that subfolder is pruned).
+      ARBITER_INSTANCE: ${ARBITER_INSTANCE:-arbiter}
       GUILD_DAILY_CAP_MAX: ${GUILD_DAILY_CAP_MAX:-1000}
       # Fixed paths inside the container (both on the bind mount below).
       DB_PATH: /data/arbiter.sqlite3
@@ -58,6 +60,10 @@ services:
       # BACKUP_COPY_DIR=/backup-copy
       # - /mnt/nas/discord-arbiter:/backup-copy
     restart: unless-stopped
+    # Tiny init as PID 1 forwards `docker stop`'s SIGTERM; the bot also handles SIGTERM itself
+    # (closes Discord, the DB, removes the heartbeat). Extra grace for a backup in progress.
+    init: true
+    stop_grace_period: 30s
     read_only: true
     tmpfs:
       - /tmp
