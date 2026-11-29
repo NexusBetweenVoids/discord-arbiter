@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from arbiter import backup
 from arbiter.bot import ArbiterBot
 from arbiter.config import Settings
 
@@ -550,3 +551,20 @@ async def test_resolve_channel_maps_404_and_403(bot, monkeypatch):
     with pytest.raises(PermissionError) as e:
         await bot._resolve_channel(THREAD_A)  # noqa: SLF001
     assert not isinstance(e.value, ChannelGoneError)
+
+
+# ---------------------------------------------------------------- backups
+async def test_backup_now_warns_when_stale(bot, monkeypatch, caplog):
+    monkeypatch.setattr(backup, "integrity_check", lambda p: "broken")
+    r = await bot.backup_now()
+    assert not r.ok
+    assert "No successful backup in the last 36 h" in caplog.text
+
+
+async def test_status_text_includes_backup_line(bot, tmp_path):
+    guild = SimpleNamespace(id=1, get_channel_or_thread=lambda _id: None)
+    out = await bot.status_text(guild)
+    assert "Last backup: ⚠ none recorded yet" in out
+    await backup.run_backup(bot.db, tmp_path / "backups")
+    out = await bot.status_text(guild)
+    assert "✓" in out and "Last backup: " in out

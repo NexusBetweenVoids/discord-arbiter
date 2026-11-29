@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import sqlite3
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -19,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+
+from arbiter.backup import BackupError, pre_migrate_name, snapshot
 
 log = logging.getLogger(__name__)
 
@@ -258,6 +259,14 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE watched_channels ADD COLUMN gone TEXT;
     """,
+    # v4: small key/value store for operational state (last backup result, ...)
+    """
+    CREATE TABLE meta (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    """,
 ]
 
 
@@ -282,15 +291,8 @@ _MSG_COLS = (
 )
 
 
-def _backup_file(src: str, dest: str, pages: int = 1000, pause: float = 0.01) -> None:
-    Path(dest).parent.mkdir(parents=True, exist_ok=True)
-    source = sqlite3.connect(src)
-    target = sqlite3.connect(dest)
-    try:
-        source.backup(target, pages=pages, sleep=pause)
-    finally:
-        target.close()
-        source.close()
+def default_backup_dir(db_path: str | Path) -> Path:
+    return Path(db_path).parent / "backups"
 
 
 def utc_day(ts: float) -> str:
@@ -305,17 +307,27 @@ class Database:
 
     # ------------------------------------------------------------------ lifecycle
     @classmethod
-    async def open(cls, path: str) -> Database:
+    async def open(cls, path: str, *, backup_dir: str | Path | None = None) -> Database:
+        """Open (creating if needed) and migrate. Before applying migrations to an existing
+        database, a verified snapshot is written to ``backup_dir`` (default: ``backups`` next
+        to the DB); if that fails, :class:`~arbiter.backup.BackupError` is raised and nothing
+        is migrated."""
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(path)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA journal_mode=WAL")
-        await conn.execute("PRAGMA synchronous=NORMAL")
-        await conn.execute("PRAGMA foreign_keys=ON")
-        await conn.execute("PRAGMA busy_timeout=5000")
-        db = cls(conn, path)
-        await db.migrate()
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode=WAL")
+            await conn.execute("PRAGMA synchronous=NORMAL")
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA busy_timeout=5000")
+            db = cls(conn, path)
+            if backup_dir is None and path != ":memory:":
+                backup_dir = default_backup_dir(path)
+            await db.migrate(backup_dir=Path(backup_dir) if backup_dir is not None else None)
+        except BaseException:
+            await conn.close()
+            raise
         return db
 
     async def close(self) -> None:
@@ -327,8 +339,34 @@ class Database:
             row = await cur.fetchone()
         return int(row[0] or 0) if row else 0
 
-    async def migrate(self) -> None:
+    async def migrate(self, *, backup_dir: Path | None = None) -> None:
         current = await self.schema_version()
+        target = len(MIGRATIONS)
+        if current >= target:
+            return
+        if current > 0 and self.path != ":memory:":
+            # Existing data: never migrate without a verified snapshot of the old schema.
+            if backup_dir is None:
+                raise BackupError("pending migrations but no backup directory configured")
+            await self.conn.commit()
+            dest = backup_dir / pre_migrate_name(current, target)
+            log.info(
+                "Schema v%d -> v%d pending: writing pre-migration backup %s", current, target, dest
+            )
+            try:
+                size = await asyncio.to_thread(snapshot, self.path, dest)
+            except BackupError as exc:
+                log.error(
+                    "Pre-migration backup to %s FAILED (%s); refusing to migrate schema "
+                    "v%d -> v%d. Fix the backup directory (writable by the bot user, enough "
+                    "free space) and restart.",
+                    dest,
+                    exc,
+                    current,
+                    target,
+                )
+                raise BackupError(f"pre-migration backup failed, not migrating: {exc}") from exc
+            log.info("Pre-migration backup verified (%d bytes): %s", size, dest)
         for idx, script in enumerate(MIGRATIONS[current:], start=current + 1):
             log.info("Applying schema migration v%d", idx)
             await self.conn.executescript(
@@ -336,12 +374,17 @@ class Database:
             )
         await self.conn.commit()
 
-    async def backup_to(self, dest: str) -> None:
-        """Online backup (`.backup` equivalent) to ``dest`` on a separate connection in a worker
-        thread, copied in steps, so the bot's shared connection is never blocked."""
-        if self.path == ":memory:":
-            raise ValueError("cannot back up an in-memory database")
-        await asyncio.to_thread(_backup_file, self.path, dest)
+    # ------------------------------------------------------------------ meta (key/value)
+    async def get_meta(self, key: str) -> str | None:
+        row = await self._fetchone("SELECT value FROM meta WHERE key=?", (key,))
+        return row["value"] if row else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self._write(
+            "INSERT INTO meta(key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, time.time()),
+        )
 
     # ------------------------------------------------------------------ helpers
     async def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[aiosqlite.Row]:

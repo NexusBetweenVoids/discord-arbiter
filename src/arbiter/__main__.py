@@ -34,11 +34,20 @@ def load_settings() -> Settings | None:
 
 
 async def run_bot(settings: Settings) -> int:
+    from arbiter.backup import BackupError
     from arbiter.bot import ArbiterBot
     from arbiter.db import Database
 
     try:
-        db = await Database.open(settings.db_path)
+        db = await Database.open(settings.db_path, backup_dir=settings.backup_dir)
+    except BackupError as exc:
+        log.error(
+            "Not starting: %s. The database was NOT migrated. Backup dir: %s (must be writable "
+            "by the bot user, uid 10001 in Docker).",
+            exc,
+            settings.backup_dir,
+        )
+        return EXIT_STORAGE
     except Exception as exc:  # noqa: BLE001 - report any storage problem in one line
         log.error("Cannot open database at %s: %s", settings.db_path, exc)
         return EXIT_STORAGE
