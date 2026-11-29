@@ -1311,8 +1311,13 @@ class Pipeline:
             )
         await progress.status(f"📜 Reading {len(found)} old messages…")
         names = await self.display_names(req.guild_id, found)
-        rendered = prompts.render_messages(found, names, self.cfg.tz, with_dates=True)
+        now = datetime.fromtimestamp(self.clock(), self.cfg.tz)
+        rendered = prompts.render_messages(
+            found, names, self.cfg.tz, with_dates=True, today=now.date()
+        )
         payload = {
+            "now": now.strftime("%a %Y-%m-%d %H:%M"),
+            "timezone": str(self.cfg.tz),
             "summoner": prompts.escape_name(req.user_name),
             "question": prompts.escape_untrusted(query, 500),
             "excerpts": rendered.lines,

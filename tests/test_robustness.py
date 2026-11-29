@@ -281,7 +281,7 @@ async def test_skip_path_first_question_with_older_match_goes_to_recall(db, cloc
     arb = FakeLLM([answer_reply("12 Oct 2025 — Dex first suggested his uncle's barn.")])
     r = await _skip(db, clock, sel, arb).run(req(FIRST_Q), Rec())
     assert r.kind == "answer" and "barn" in r.text
-    assert "OLD history" in arb.calls[0]["messages"][0]["content"]  # recall answer prompt
+    assert "search excerpts" in arb.calls[0]["messages"][0]["content"]  # recall answer prompt
     assert 1 in r.selected_ids and max(r.selected_ids) >= lf.FIRST_ID  # old + window hits
 
 

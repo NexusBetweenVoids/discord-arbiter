@@ -26,7 +26,7 @@ def test_compact_rendering_with_short_ids_and_day_separator():
 
 def test_render_with_dates_for_recall():
     r = prompts.render_messages([msg("x", t=NOW, id=5)], {}, UTC, with_dates=True)
-    assert r.lines[0].startswith("#1 2025-11-24 ")
+    assert r.lines[0].startswith("#1 Mon 2025-11-24 16:00 ")
 
 
 def test_escape_untrusted_defangs_structure():

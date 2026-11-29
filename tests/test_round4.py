@@ -109,3 +109,54 @@ async def test_appeal_is_never_the_cached_verdict(db, clock):
     await p.run(req(), Rec())
     r = await p.appeal(GUILD, CHAN_A, 2, "Bob", "pineapple makes pizza soggy", Rec())
     assert r.kind == "verdict" and ALREADY_RULED.strip() not in r.text and "Bob wins" in r.text
+
+
+# ---------------------------------------------------------------- 3. recall cites date + time
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from arbiter import prompts  # noqa: E402
+from arbiter.pipeline import PipelineConfig  # noqa: E402
+
+from .conftest import NOW, msg  # noqa: E402
+
+
+def test_recall_rendering_has_full_timestamps_and_spells_out_today():
+    from datetime import datetime
+
+    tz = ZoneInfo("Europe/Amsterdam")
+    today = datetime.fromtimestamp(NOW, tz).date()
+    r = prompts.render_messages(
+        [msg("old", t=NOW - 400 * 86400, id=1), msg("new", t=NOW - 600, id=2)],
+        {},
+        tz,
+        with_dates=True,
+        today=today,
+    )
+    assert r.lines[0].startswith("#1 Sun 2024-10-20 18:00 ")
+    assert r.lines[1].startswith("#2 today 16:50 ")
+
+
+def test_recall_prompt_demands_date_and_time():
+    sys = prompts.arbiter_system("recall")
+    assert "date AND time" in sys and "today at 14:02" in sys
+    assert "Never give a date without a" in sys
+
+
+async def test_recall_payload_has_now_timezone_and_timed_excerpts(db, clock):
+    from .test_pipeline import Pipeline
+
+    await lf.seed(db)
+    sel = FakeLLM(['{"keywords":["garage"],"phrases":[],"authors":[]}'])
+    arb = FakeLLM([answer_reply("Today at 15:40 Bobby first suggested his garage.")])
+    p = Pipeline(
+        db,
+        PipelineConfig(tz=ZoneInfo("Europe/Amsterdam")),
+        selector=sel,
+        arbiter=arb,
+        clock=clock,
+    )
+    r = await p.run(req("when did Bobby first suggest his garage today?", mode="recall"), Rec())
+    user = arb.calls[0]["messages"][1]["content"]
+    assert '"timezone": "Europe/Amsterdam"' in user and '"now": ' in user
+    assert "today 16:" in user  # excerpts carry HH:MM, today spelled out
+    assert r.kind == "answer"
