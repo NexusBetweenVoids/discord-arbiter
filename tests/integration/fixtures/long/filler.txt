@@ -1,0 +1,196 @@
+# Earlier-in-the-day group chat used to fill a context's 24 h window (and as the unrelated
+# middle of scenario b). Deliberately avoids the scenario topics (GPUs, Elden Ring, LAN venue,
+# keyboards, buying games at launch). Format: <tag>|<Speaker>: <text>.
+misc|Tash: morning all, who else is awake way too early on a Saturday for no reason
+misc|Kenji: me, the neighbours started drilling at 7am, I think they're building a second house inside their house
+misc|Mara: I've been up since 6 because the cat decided my face was the breakfast button
+misc|Tash: Mochi strikes again. what did she do this time
+misc|Mara: sat on my chest and just stared at me until I opened my eyes, then screamed once. like a tiny landlord collecting rent
+misc|Sol: cats are just tiny landlords with fur, change my mind
+misc|Bobby: my dog does the same thing except he brings me one sock. never both socks. always one sock, and it's always a clean one from the drawer somehow
+misc|Kenji: Bobby your dog is running a long con, he's going to have a full collection of single socks by Christmas
+misc|Wren: anyone watching the F1 race later? I think it starts at 2 our time
+misc|Dex: I'll have it on in the background, but honestly the season is decided, it's just a procession now
+misc|Wren: there's still the constructors fight though, second place is only like 20 points apart
+misc|Dex: true, the midfield is way more fun to watch than the front this year
+misc|Priya: I don't follow F1 at all but I watched Drive to Survive and now I have very strong opinions about team principals I've never met
+misc|Sol: that's exactly how Netflix gets you, three episodes in and you're yelling at Guenther like he owes you money
+misc|Priya: he doesn't even work there anymore and I'm still mad at him
+misc|Mara: ok unrelated but I tried making focaccia yesterday and it came out like a frisbee. flat, dense, could have thrown it across the park
+misc|Tash: did you let it rise long enough? focaccia needs like a full overnight in the fridge for the good bubbles
+misc|Mara: I gave it two hours because the recipe said "or until doubled" and I got impatient after one and a half
+misc|Kenji: "or until doubled" is the biggest lie in baking, it never doubles, it just sits there judging you
+misc|Tash: put it in the oven with just the light on, it's like a proofing box. my mum taught me that and it changed my life
+misc|Mara: wait that actually works? I'm trying that next weekend, the frisbee era is over
+misc|Bobby: if it doesn't work you can just bring the frisbee to the park, two hobbies for the price of one
+misc|Sol: has anyone played the new Balatro update? I lost my entire evening to it and I regret nothing
+misc|Dex: I have 300 hours in Balatro and I still don't understand how the plasma deck works, I just press buttons and numbers go up
+misc|Sol: the plasma deck balances your chips and mult, so you want flat chips more than you'd think. it's actually kind of genius once it clicks
+misc|Dex: I'm going to pretend I understood that and keep pressing buttons
+misc|Wren: I've been playing Factorio again and I think I need someone to stage an intervention, I looked up and it was 3am and my factory was a spaghetti monster
+misc|Priya: the factory must grow, Wren. there's no saving you once the main bus gets started
+misc|Wren: I didn't even do a main bus, I just put belts wherever. there's a belt that goes around the entire base for no reason. I'm scared to touch it
+misc|Kenji: that one belt is load-bearing now. if you remove it the whole factory collapses, that's the rule
+misc|Tash: anyone want to do something IRL this week? there's a board game cafe that opened near the station and they have like 600 games
+misc|Mara: yes please, I've been inside for ten days straight, I need to see sunlight and other humans
+misc|Bobby: is it the one with the dragon on the sign? I walked past it, it looked pretty cool, they had a whole wall of Warhammer stuff
+misc|Tash: that's the one, they charge 5 per person for unlimited table time, plus snacks
+misc|Sol: I'm in if we don't play Monopoly. last time we played Monopoly Dex and Kenji didn't talk for a week
+misc|Dex: he put a hotel on Mayfair while I was in jail and then charged me the full rent, I will never forgive him
+misc|Kenji: that's literally how the game works Dex, you were in jail, I was in business
+misc|Priya: let's do something cooperative so nobody ends up hating each other. Pandemic or Spirit Island
+misc|Wren: Spirit Island is so good but the setup takes 45 minutes and then someone always reads a rule wrong halfway through
+misc|Priya: that someone is usually you Wren
+misc|Wren: rude. accurate, but rude
+misc|Mara: Wednesday after work? like 6:30 at the cafe?
+misc|Tash: Wednesday works for me, I'll book a big table for six
+misc|Bobby: I can do Wednesday but I'll be late, I have a dentist appointment at 5 and the guy always runs 30 minutes behind
+misc|Kenji: why do dentists always run late, it's like they schedule three people for every slot
+misc|Sol: because every patient goes "while I'm here can you look at this other tooth"
+misc|Dex: speaking of things running late, my package has been "out for delivery" since Tuesday. it's Saturday. it's been out for delivery for four days. it's on a journey
+misc|Priya: it's visiting family, give it some space
+misc|Dex: the tracking says it was in our town, then went back to the depot, then went to a different town, then came back. it's doing a road trip
+misc|Wren: my partner ordered a lamp once and the tracking said it was delivered to a city 400km away. then it showed up at our door three days later with no explanation. the lamp was fine
+misc|Mara: the lamp had a life before it got to you, respect its journey
+misc|Bobby: what was in your package Dex
+misc|Dex: a new mouse mat. a big one. like desk-sized. my old one has a hole worn into it where my wrist goes
+misc|Kenji: you wore a hole into a mouse mat? what are you doing to it
+misc|Dex: tracking flicks in Apex for six years apparently
+misc|Tash: speaking of Apex, did anyone play the new season? I heard they changed the movement again
+misc|Sol: they nerfed tap strafing again, the movement players are furious. the subreddit is on fire
+misc|Dex: the subreddit is always on fire, that's its natural state
+misc|Priya: I played two games and got third-partied both times within the first five minutes. so the season is the same as every season
+misc|Kenji: the Apex experience: land, find a purple shield, get beamed by a three stack from across the map, go back to lobby
+misc|Mara: and that's why I play Stardew Valley where the only thing that attacks me is a slime in the mines
+misc|Bobby: Mara your Stardew farm is the most organized thing I've ever seen, every crop in perfect rows, color coded
+misc|Mara: it's the only part of my life I have control over, let me have this
+misc|Wren: ok random question, does anyone know a good mechanic? my car is making a clunk noise when I go over speed bumps and I'm scared
+misc|Sol: probably sway bar links, they're cheap to replace. had the exact same noise on my old Golf
+misc|Wren: is that expensive? I have zero idea about cars, I just put fuel in and pray
+misc|Sol: like 80 to 150 with labour usually, depends on the car. don't let them sell you new shocks if it's just the links
+misc|Tash: there's a guy on Miller Street, Garage Dimitri, he's honest and he doesn't try to upsell. he fixed my brakes for way less than the dealer quoted
+misc|Wren: thank you, I'll call him Monday. if it's 80 I'll cry with happiness
+misc|Bobby: if it's 800 you'll just cry
+misc|Wren: Bobby I swear
+misc|Kenji: did anyone else watch the new season of that cooking show with the angry chef, the one where they have to cook with a mystery ingredient
+misc|Priya: yes and the episode where someone made ice cream out of fish sauce was the most cursed thing I've ever seen on television
+misc|Kenji: and the judges LIKED it. one of them said it was "brave". brave is not a flavour
+misc|Tash: I would try fish sauce ice cream once. for science. then never again
+misc|Mara: Tash would eat anything once, she ate the 2-year-old cheese from the back of my fridge to "see what would happen"
+misc|Tash: and nothing happened. that cheese was fine. cheese is just aged milk, it's all a spectrum
+misc|Sol: that's a dangerous philosophy Tash
+misc|Dex: my mouse mat has been delivered! it only took a scenic tour of the entire country
+misc|Bobby: how big is it
+misc|Dex: 120 by 60 centimetres. it covers the entire desk. my coffee mug is on it now. I live on the mouse mat
+misc|Priya: you're going to spill coffee on it within the week, I give it three days
+misc|Dex: I have never spilled anything on my desk
+misc|Kenji: Dex you spilled an entire energy drink into your old laptop last year, we were in voice, we heard it
+misc|Dex: that was ONE time and the can was defective
+misc|Wren: the can was defective lmao, the can wasn't holding itself right
+misc|Sol: going to make lunch, does anyone have a good quick recipe that isn't pasta, I've had pasta four days in a row
+misc|Mara: fried rice! leftover rice from the fridge, eggs, frozen peas, soy sauce, sesame oil, done in ten minutes
+misc|Priya: the trick is the rice has to be cold and day-old, fresh rice goes mushy. and high heat, don't be scared of the pan
+misc|Sol: I have rice from Thursday is that too old
+misc|Tash: Thursday rice is fine, rice is good for like four or five days in the fridge
+misc|Kenji: Tash is the last person who should be giving food safety advice, she ate the cheese
+misc|Tash: and I'm still alive Kenji, I'm the proof
+misc|Bobby: Sol add some chili crisp to it, it makes everything better. I put chili crisp on eggs, rice, noodles, pizza
+misc|Wren: pizza?? you put chili crisp on pizza?
+misc|Bobby: it's amazing, don't knock it until you try it
+misc|Priya: I'm with Bobby on this one, chili oil on pizza is common in a lot of places, it's basically the same thing
+misc|Sol: fried rice with chili crisp it is. if I die it's on Tash
+misc|Mara: has anyone been to the new climbing gym? the one in the old warehouse
+misc|Wren: yes! it's great, the bouldering walls are really well set, and the beginner routes are actually beginner level
+misc|Kenji: I went once and my forearms didn't work for three days, I couldn't open a jar
+misc|Wren: that's the forearm pump, it gets better after a few sessions. your grip gets stronger really fast
+misc|Mara: I'm going to try it on Sunday, does anyone want to come and laugh at me falling off the easy wall
+misc|Wren: I'll come! I'm going around 11 anyway, I'll show you the good routes and lend you some chalk
+misc|Bobby: I'll come and laugh. moral support laughing
+misc|Mara: thanks Bobby, very supportive
+misc|Dex: spilled coffee on the mouse mat. it's been four hours
+misc|Priya: I SAID THREE DAYS. you didn't even make it to dinner
+misc|Kenji: four hours. this is a new record even for you
+misc|Dex: the mug was defective
+misc|Sol: the mug was not holding itself right
+misc|Tash: Dex please never buy anything nice again for your own good
+misc|Priya: did the fried rice work Sol
+misc|Sol: it was incredible, chili crisp was the right call. Bobby is right about chili crisp, I apologize for doubting
+misc|Bobby: finally someone appreciates me
+misc|Wren: going back to the car thing, I just remembered it also makes a squeaky noise when I turn left in the car park. is that related
+misc|Sol: probably not, squeaky when turning at low speed is often the power steering or just dry suspension bushings. tell Dimitri about both
+misc|Wren: noted, I'm writing all of this down, I feel like a real car person now
+misc|Kenji: anyone know what time the big tournament final is tonight? the Valorant one
+misc|Priya: 8pm our time I think. the casters are the good ones too, not the guy who screams every round
+misc|Mara: I like the guy who screams every round, he makes everything sound like the most important moment in human history
+misc|Dex: he screamed for a 1v1 knife kill once and I nearly fell off my chair
+misc|Tash: honestly, the energy is what makes it fun to watch even if you don't play
+misc|Bobby: we should do a watch party on Discord, I'll stream it in the voice channel
+misc|Kenji: yes! I'll bring snacks to my own room and pretend we're all in the same place
+misc|Wren: cozy online watch party, I'm in
+misc|Sol: who are we cheering for, I need to know which team to be emotionally invested in
+misc|Priya: the underdog, always. the team nobody thought would make it out of groups
+misc|Mara: the underdog story is always better. remember last year when the team with the 17-year-old sniper won everything
+misc|Dex: that kid was insane, he hit shots that didn't look possible. I watched the clips like twenty times
+misc|Kenji: I tried to copy his crosshair settings and I got worse, so it's not the crosshair, it's the 17 years old part
+misc|Tash: our reaction times are gone Kenji, we're old now, we play for vibes
+misc|Kenji: I'm 29 Tash
+misc|Tash: exactly, ancient
+misc|Bobby: brb walking the dog, he brought me his leash and the sock at the same time, which I think is a demand
+misc|Mara: he's negotiating. the sock is a down payment
+misc|Wren: what is everyone reading right now? I just finished a fantasy book and I need something new
+misc|Priya: I'm reading Project Hail Mary again. it's the third time and it's still great, the friendship in it gets me every time
+misc|Sol: I'm halfway through the Expanse books, I just got to book five and everything is happening at once
+misc|Kenji: I'm reading the manual for my new coffee grinder, it's 40 pages, that's the most reading I've done in a year
+misc|Tash: a 40 page grinder manual? what does it do, achieve consciousness?
+misc|Kenji: it has 40 grind settings and each one has a paragraph about what kind of coffee you should make with it. I just want coffee
+misc|Mara: I'm reading a cozy mystery series where a cat solves crimes. it's ridiculous and I love it
+misc|Dex: of course you're reading about a cat detective, Mochi would never solve a crime, Mochi would cause the crime
+misc|Mara: Mochi would absolutely cause the crime and then sit on the evidence
+misc|Wren: thanks everyone, adding Project Hail Mary and the Expanse to my list. skipping the grinder manual
+misc|Bobby: back from the walk. the dog found a stick bigger than himself and refused to leave it, so now we own a branch
+misc|Sol: a branch is a perfectly reasonable thing to own
+misc|Priya: so is anyone actually doing that charity stream thing next month, the 24 hour one
+misc|Tash: I signed up! I'm going to play the whole of Ocarina of Time on stream, I've never finished it which is a crime
+misc|Kenji: the Water Temple is going to break you live on stream, I can't wait
+misc|Tash: everyone keeps saying that, how bad can a temple be
+misc|Dex: oh Tash. sweet summer child. the Iron Boots menu alone is going to take an hour
+misc|Wren: I'll donate every time Tash gets lost in the Water Temple, that's going to raise so much money
+misc|Mara: I'll do a donation per death, this is going to be the most successful charity stream of all time
+misc|Sol: I'll donate if she finishes it in under 24 hours, but I think the charity is safe from me
+misc|Tash: you all have so little faith, I'm going to speedrun it, watch me
+misc|Priya: what time is everyone doing dinner, I want to know if we have time for a couple of games before the final
+misc|Kenji: I'm eating around 6:30, so free from 7 until the stream starts
+misc|Bobby: I'm eating whenever the pizza arrives, so somewhere between 6 and the heat death of the universe
+misc|Mara: Bobby are you putting chili crisp on it
+misc|Bobby: of course I am
+misc|Wren: the chili crisp agenda is spreading
+misc|Dex: I'm going to make the fried rice Sol made, it sounded too good
+misc|Sol: day old rice, high heat, chili crisp. don't overthink it
+misc|Dex: what if I don't have day old rice
+misc|Priya: then you make rice now, spread it out on a plate, put it in the freezer for 20 minutes. not perfect but it works
+misc|Dex: Priya knows everything about everything, it's unsettling
+misc|Priya: I just watch a lot of cooking videos while procrastinating
+misc|Tash: has anyone noticed it's gotten super cold suddenly? I had to dig out the winter coat this morning
+misc|Kenji: my flat is like 16 degrees inside and I refuse to turn the heating on until December, it's a matter of principle
+misc|Mara: Kenji turning his home into a fridge to save 4 bucks on heating
+misc|Kenji: it's about discipline Mara. I have three hoodies on, it's fine
+misc|Wren: three hoodies is a cry for help
+misc|Sol: I just bought one of those heated blankets, it's the best thing I own. I live in it now, like a burrito
+misc|Bobby: the heated blanket gang is real, I got one last winter and I haven't been cold since
+misc|Priya: they use barely any electricity too, it's way cheaper than heating the whole room
+misc|Kenji: ok fine, I'll look at heated blankets. but only because I can't feel my toes
+misc|Tash: Kenji's principles lasted exactly three messages
+misc|Mara: ok I'm making tea, anyone want to discuss the tournament predictions before the final
+misc|Dex: the underdogs win 3-1, the sniper kid gets MVP, the screaming caster loses his voice by map three
+misc|Priya: bold, I'll say 3-2, it's going to go all five maps and be the best final in years
+misc|Kenji: favourites 3-0, the underdog story ends tonight, I'm sorry for being realistic
+misc|Wren: Kenji with the cold-hearted prediction, he's channeling his freezing apartment
+misc|Sol: whoever loses the predictions buys the snacks next Wednesday at the board game cafe
+misc|Bobby: deal, and I predict 3-2 underdogs, and I'll be bringing the chili crisp regardless
+misc|Tash: chili crisp at the board game cafe, the agenda continues
+misc|Mara: tea's ready, the cat is on my lap, I am not moving until the final ends
+misc|Wren: same, heated blanket acquired from my partner, I'm settled in for the night
+misc|Kenji: still three hoodies here, but I'm ordering the blanket now, it arrives Tuesday
+misc|Dex: I hope your blanket doesn't go on a road trip like my mouse mat
+misc|Priya: it will visit four towns and arrive in March
+misc|Sol: alright, stream link going up in the voice channel in a few minutes, get your snacks ready

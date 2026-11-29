@@ -1,0 +1,46 @@
+# Scenario (b): one argument in two parts with unrelated chat in between (the test inserts the
+# gap from filler.txt between the sections). Part 1 leans towards Tash; in part 2 Dex brings new
+# evidence and Tash partly concedes, so a fair verdict needs part 2.
+# Format: <tag>|<Speaker>: <text>; "## <name>" starts a section.
+## part1
+kb|Tash: hot take, everyone should be gaming on a 60% keyboard. I switched last year and my aim got better because my mouse finally has room to move. with a full board my mouse kept crashing into the side of it on big flicks
+kb|Dex: 60% is a meme. no arrow keys, no F-row, no nav cluster. a TKL already gives you the mouse room and you keep all the keys you actually use. there's no reason to go smaller than tenkeyless
+kb|Tash: the keys you "actually use" in a shooter are WASD, shift, ctrl, space, and a few numbers. everything else is on a function layer and you learn it in like a week. Fn plus IJKL for arrows becomes muscle memory fast
+kb|Dex: muscle memory for a key combo I didn't need to learn on a normal keyboard isn't really a selling point
+kb|Tash: it is if you play low sens. I'm at 40cm per 360, my mouse swipes basically take the whole desk. a TKL is still like 36cm wide, a 60 is 29. that 7cm is exactly where my mouse lives during a big turn
+kb|Kenji: I mean most of the pros in Valorant and CS are on 60 or 65 percent boards now, that's not a coincidence
+kb|Tash: exactly, Kenji gets it. pros optimise for the thing that matters, which is mouse space and angling the board. also it's so much easier to carry to someone's house, it fits in a backpack with the mouse
+kb|Dex: the pros also get paid to use whatever their sponsor sends them, that's not really evidence of anything
+kb|Tash: they're not all sponsored by keyboard companies Dex, and the ones who aren't still pick small boards. when the best players in the world all converge on the same thing, it's usually for a reason
+kb|Mara: honestly I don't care about any of this, I play Stardew with a controller
+kb|Dex: I just like having all the keys. when I'm editing a document or browsing I use the arrows and Home and End all the time
+kb|Tash: then use the Fn layer, it's two keys instead of one. your hand doesn't even leave the home row, it's honestly faster than reaching for the arrow cluster once you get used to it
+kb|Dex: "once you get used to it" is doing a lot of work in every one of your arguments
+kb|Priya: I've tried a 60% and I gave up after a week because I kept hitting the wrong layer, but I also wasn't really trying
+kb|Tash: a week isn't enough Priya, it took me about two weeks before it felt natural, and now I'd never go back. I've got more desk space, a cleaner setup, and better aim
+kb|Dex: you also spent 280 on a custom 60 with lubed switches, so you're financially obligated to like it
+kb|Tash: that's irrelevant, the board is better for gaming and that's the question. you haven't given me a single gaming reason for a TKL other than "I like having keys"
+kb|Dex: I'll think about it and come back with proper reasons, I'm not losing this to a guy with lubed switches
+kb|Tash: take your time, I'll be here with my extra 7 centimetres of mouse space
+kb|Sol: lol ok this is going to be a whole saga isn't it
+## part2
+kb|Dex: ok I'm back with the keyboard thing and I did homework. I ran WhatPulse for the last week of gaming. outside of WASD and the usual movement keys, 2,340 of my key presses were F-keys or arrow keys. that's about 11% of everything I pressed, because half of what I play is Baldur's Gate 3 and FFXIV, where my hotbars are on F1 to F6 and I use the arrows for the camera
+kb|Tash: ok but that's MMO and RPG stuff, I was talking about shooters
+kb|Dex: you said "everyone should be gaming on a 60% keyboard". everyone. not "everyone who only plays shooters". most people here play RPGs and MMOs too. putting 11% of my inputs behind a function layer is objectively worse, it's two keys instead of one 2,340 times a week
+kb|Dex: also I measured my desk like you did. my mouse pad is 90cm wide. with the TKL angled at 20 degrees the way the pros do it, my mouse never touches the board even on a full 180 flick at 38cm per 360. so the mouse space thing is solved by angling, which you said yourself is what the pros do
+kb|Kenji: ooh he used your own argument against you Tash
+kb|Dex: and about the pros, I checked the settings sites for the top 50 Valorant pros: 31 of them are on 65% or 75% boards that HAVE arrow keys. only 12 are on true 60%. so "the pros all use 60" was wrong, most of them use smaller boards that still have arrows
+kb|Tash: a 65 is basically a 60 with arrows, it's in the same spirit
+kb|Dex: it's literally the thing I've been saying. a board with arrows. you picked the one layout most pros don't use
+kb|Priya: Dex came back with receipts, I respect it
+kb|Tash: ok the WhatPulse thing is fair for RPGs. I'll admit that if you play a lot of MMOs and BG3, putting the F-row and arrows behind a layer is annoying. I don't play those, so it doesn't bother me
+kb|Dex: and you also told me last month that you kept fat-fingering Fn plus the arrows in Factorio and blew up half your rail network
+kb|Tash: that was one time and the train was going too fast anyway
+kb|Mara: the train was not holding itself right
+kb|Tash: fine. for shooters only, 60 is still great. for "everyone", I'll give you that a 65 or a TKL is the safer pick. and honestly my new board for the desktop is a 75 because I got tired of the layer for spreadsheets at work
+kb|Dex: so you're typing this on a 75. a keyboard with arrow keys and an F-row
+kb|Tash: ...yes
+kb|Kenji: lmaooo Tash
+kb|Sol: the 60% apostle has fallen
+kb|Tash: I said "for shooters" is still my hill. I'm just not dying on the "everyone" hill anymore
+kb|Dex: I'll take it

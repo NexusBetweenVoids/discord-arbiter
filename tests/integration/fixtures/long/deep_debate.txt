@@ -1,0 +1,42 @@
+# Scenario (c): a substantive ~40-message debate. Priya argues for buying games at launch,
+# Sol for waiting. Priya concedes the single-player point late on, and makes one factual error
+# that nobody corrects: Cyberpunk 2077 launched in December 2020 (not 2022), and it was buggy
+# on PC as well, not only on last-gen consoles.
+# Format: <tag>|<Speaker>: <text>.
+deb|Priya: controversial opinion maybe, but I think if you're excited about a game you should just buy it at launch. waiting for a sale to save 20 bucks is a false economy when you're going to play it either way
+deb|Sol: hard disagree. buying at launch is the worst value you can get. games are more expensive, buggier, and missing features they add in the first six months. waiting is better in basically every way except bragging rights
+deb|Priya: it's not bragging rights. launch is when the community is most alive. everyone's discovering things at the same time, the subreddit is full of discoveries, you can talk about it with your friends while it's fresh. you can't buy that experience six months later
+deb|Sol: you can absolutely still talk about a game six months later. and you get to play the version where the save-corruption bug is fixed
+deb|Priya: for multiplayer games it matters even more. player counts are highest in the first month. if you buy a co-op game a year later the matchmaking is dead and you're playing with bots
+deb|Sol: ok, that's a fair point for multiplayer, I'll grant that one. online games are the exception, if the community dies you lose most of the game. but most of the games we argue about here are single-player
+deb|Priya: also spoilers. if you wait six months for a big story game, it gets spoiled for you on Twitter, YouTube thumbnails, everywhere. I had the ending of a game spoiled by a meme in a group chat that wasn't even about games
+deb|Sol: mute words, don't watch YouTube for a bit. spoilers are a solvable problem. broken games aren't, you can't patch them yourself
+deb|Priya: games aren't that broken anymore at launch. that was a 2010s problem
+deb|Sol: Priya. Starfield, Jedi Survivor on PC, The Last of Us Part 1 on PC, Cities Skylines 2, Dragon's Dogma 2's frame rate. every year there's a list of big launches that ran badly and got fixed months later
+deb|Priya: those were mostly PC port problems. and look at Cyberpunk, it launched in 2022 and on PC it was totally fine, the whole controversy was just the old console versions being bad
+deb|Kenji: popcorn time
+deb|Sol: and even if you ignore performance, games get better content-wise. Cyberpunk itself got the 2.0 update which reworked the skill trees and police, plus Phantom Liberty. No Man's Sky at launch vs now is like two different games. waiting gets you the finished product
+deb|Priya: but then you're always waiting for the next update. there's always another patch coming. at some point you just have to play the game
+deb|Sol: sure, but there's a sweet spot. 6 to 12 months after launch, most of the big patches are out, the price has dropped 30 to 50 percent, and the game is the version the developers actually wanted to ship
+deb|Priya: price drops aren't guaranteed. Nintendo games never go on sale. Zelda Tears of the Kingdom is still 70 bucks, so waiting saves you nothing
+deb|Sol: Nintendo is the one exception everyone knows about. on PC and PlayStation, almost every big release is 30 to 40 percent off within the first year. Steam's own data shows that
+deb|Priya: there's also the argument that buying at launch supports the developers when it matters most. launch sales decide if a studio gets a sequel or gets shut down
+deb|Sol: that one I don't buy. publishers count lifetime sales too, and full-price launch sales mostly go to the publisher anyway. if you want to support a small studio, buy their game whenever and leave a good review
+deb|Priya: for small indie studios though, the first two weeks decide whether they survive. that's documented, the Steam algorithm pushes games that sell well in the first week
+deb|Sol: ok that's true for indies, I'll give you indies and multiplayer. but for big AAA single-player games, launch is objectively the worst time to buy them. more expensive, buggier, less content
+deb|Mara: honestly I just buy things when I want to play them and then forget I bought them
+deb|Priya: Mara has 400 unplayed games in her Steam library
+deb|Mara: 412 actually, and I regret nothing
+deb|Priya: anyway the "less content" argument is weird. the base game is the base game. DLC costs extra, you're not getting it free by waiting
+deb|Sol: free updates are free though. Cyberpunk 2.0, the Baldur's Gate 3 epilogue patch, Elden Ring's balance patches, Starfield's maps and vehicle updates. none of those cost anything and they were all after launch
+deb|Priya: ok but think about how much fun you lose by waiting. a year of hype, avoiding spoilers, watching everyone else enjoy it, and then you play it alone when nobody's talking about it anymore
+deb|Sol: that's FOMO, not fun. the game is just as fun in a year. honestly more fun, because it doesn't crash in the last boss fight
+deb|Kenji: Sol is relentless today
+deb|Priya: alright, I'll concede the single-player AAA stuff. if it's a single-player game from a big publisher and you don't care about the hype window, waiting 6 months is the smarter buy. I just think the hype window is worth something
+deb|Sol: I'll agree the hype window is worth something, but not 30 to 50 percent of the price plus being a beta tester
+deb|Priya: my position is still: multiplayer and indie, buy at launch. big single-player, fine, wait if you're patient
+deb|Sol: so basically my position with two exceptions, which I already gave you
+deb|Priya: I'm calling it a draw
+deb|Sol: it's not a draw if you conceded the main thing we were arguing about
+deb|Tash: lol you both want the ruling, I can feel it
+deb|Priya: fine, let's get a ruling then
