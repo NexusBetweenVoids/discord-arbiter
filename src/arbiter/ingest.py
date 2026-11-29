@@ -215,8 +215,11 @@ class Ingestor:
                 await self.on_thread_watched(thread)
         return newly
 
-    async def on_message(self, msg: Any) -> StoredMessage | None:
-        if not await self.channel_is_recorded(msg.channel):
+    async def on_message(self, msg: Any, *, recorded: bool | None = None) -> StoredMessage | None:
+        """Store a live message. ``recorded``: the caller already ran channel_is_recorded."""
+        if recorded is None:
+            recorded = await self.channel_is_recorded(msg.channel)
+        if not recorded:
             return None
         rec = self._record(msg)
         if rec is None:
@@ -330,7 +333,8 @@ FetchAfter = Callable[[int, int], AsyncIterator[Any]]
 @dataclass(slots=True)
 class ImportConfig:
     page_size: int = 100
-    page_delay: float = 0.3
+    # discord.py already paces requests by the rate-limit headers; this is only a courtesy gap.
+    page_delay: float = 0.05
     pages_per_turn: int = 5
     base_backoff: float = 30.0
     max_backoff: float = 3600.0
@@ -476,15 +480,25 @@ class HistoryImporter:
 
 
 async def gap_fill(
-    db: Database, ingestor: Ingestor, channel_id: int, fetch_after: FetchAfter, batch: int = 100
+    db: Database,
+    ingestor: Ingestor,
+    channel_id: int,
+    fetch_after: FetchAfter,
+    batch: int = 100,
+    *,
+    last_message_id: int | None = None,
 ) -> int:
     """Fetch messages newer than the channel's high-water mark (oldest-first) and advance it.
 
     The high-water mark only moves via import/gap-fill (or live messages once the channel is
-    in sync), so live traffic received before this runs can't hide missed messages."""
+    in sync), so live traffic received before this runs can't hide missed messages.
+    ``last_message_id`` (the gateway's newest id for the channel, if known) lets an idle
+    channel be skipped without any REST call."""
     high_water = await db.get_high_water(channel_id)
     if high_water is None:
         return 0
+    if last_message_id is not None and last_message_id <= high_water:
+        return 0  # nothing newer exists
     total = 0
     buf: list[Any] = []
 

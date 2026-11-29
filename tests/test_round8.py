@@ -649,3 +649,75 @@ async def test_short_ids_stay_stable_between_summons(db):
     assert a.index('"candidates"') < a.index('"summon"')  # stable content first
     arb_user = arb.calls[0]["messages"][1]["content"]
     assert arb_user.index('"messages"') < arb_user.index('"request"')
+
+
+# ---------------------------------------------------------------- startup gap-fill (#12 #13)
+async def test_gap_fill_skips_rest_call_when_gateway_says_nothing_new(db):
+    from arbiter.ingest import Ingestor, gap_fill
+
+    from .conftest import BOT_ID
+
+    await db.watch_channel(CHAN_A, GUILD)
+    await db.insert_message(msg("old", id=100))
+    await db.advance_high_water(CHAN_A, 100)
+    calls = []
+
+    async def fetch_after(cid, after):
+        calls.append(after)
+        return
+        yield
+
+    ing = Ingestor(db, bot_user_id=BOT_ID)
+    assert await gap_fill(db, ing, CHAN_A, fetch_after, last_message_id=100) == 0
+    assert await gap_fill(db, ing, CHAN_A, fetch_after, last_message_id=90) == 0
+    assert calls == []
+    await gap_fill(db, ing, CHAN_A, fetch_after, last_message_id=101)
+    await gap_fill(db, ing, CHAN_A, fetch_after)  # unknown: fetch to be safe
+    assert calls == [100, 100]
+
+
+def test_import_page_delay_is_small():
+    from arbiter.ingest import ImportConfig
+
+    assert ImportConfig().page_delay <= 0.05
+
+
+async def test_startup_sync_is_concurrent_bounded_and_uses_last_message_id(
+    bot_factory, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from arbiter import bot as bot_mod
+
+    b = await bot_factory()
+    channels = list(range(5000, 5012))
+    for cid in channels:
+        await b.db.watch_channel(cid, GUILD)
+        await b.db.insert_message(msg("old", id=cid * 10, channel=cid))
+        await b.db.advance_high_water(cid, cid * 10)
+    idle = set(channels[:4])  # gateway: newest message == high-water mark
+    monkeypatch.setattr(
+        b,
+        "get_channel",
+        lambda cid: SimpleNamespace(
+            id=cid, last_message_id=cid * 10 if cid in idle else cid * 10 + 1
+        ),
+    )
+    state = {"now": 0, "max": 0}
+    fetched = []
+
+    async def fetch_after(cid, after):
+        state["now"] += 1
+        state["max"] = max(state["max"], state["now"])
+        fetched.append(cid)
+        await asyncio.sleep(0.02)
+        state["now"] -= 1
+        return
+        yield
+
+    b._fetch_after = fetch_after
+    await b.startup_sync()
+    assert sorted(fetched) == sorted(set(channels) - idle)  # idle ones: no REST call
+    assert 1 < state["max"] <= bot_mod.SYNC_CONCURRENCY
+    assert set(channels) <= b.ingestor.synced

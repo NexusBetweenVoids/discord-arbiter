@@ -35,6 +35,7 @@ from arbiter.summon import decide_summon
 log = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL = 30
+SYNC_CONCURRENCY = 4  # channels gap-filled in parallel after (re)connecting
 BACKUP_HOUR_UTC = 3
 COUNT_CACHE_TTL = 300.0
 # Progress edits are spaced at least this far apart: with the final edit that keeps a summon
@@ -396,16 +397,29 @@ class ArbiterBot(discord.Client):
                         await self.discover_threads(parent)
                     except Exception:
                         log.exception("thread discovery failed for %s", w.channel_id)
-        for w in await self.db.list_watched():
-            if w.gone is not None:
-                continue  # lost access earlier: retried on the next /watch, not every restart
-            await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+        sem = asyncio.Semaphore(SYNC_CONCURRENCY)
+
+        async def one(w: Any) -> None:
+            async with sem:
+                await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+
+        # Lost access earlier: retried on the next /watch, not every restart.
+        await asyncio.gather(*(one(w) for w in await self.db.list_watched() if w.gone is None))
 
     async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
         n = 0
         if not archived and kind != "forum":
             try:
-                n = await gap_fill(self.db, self.ingestor, channel_id, self._fetch_after)
+                # The gateway cache knows each channel's newest message id: channels with
+                # nothing new since the high-water mark need no REST call at all.
+                cached = self.get_channel(channel_id)
+                n = await gap_fill(
+                    self.db,
+                    self.ingestor,
+                    channel_id,
+                    self._fetch_after,
+                    last_message_id=getattr(cached, "last_message_id", None),
+                )
                 if n:
                     log.info("Gap-filled %d messages in channel %s", n, channel_id)
             except ChannelGoneError:
@@ -475,7 +489,7 @@ class ArbiterBot(discord.Client):
         if message.guild is None or self.user is None:
             return
         recorded = await self.ingestor.channel_is_recorded(message.channel)
-        stored = await self.ingestor.on_message(message) if recorded else None
+        stored = await self.ingestor.on_message(message, recorded=True) if recorded else None
         trusted = message.author.id in self.settings.trusted_bot_id_set
         ref = message.reference
         reply_to_id = ref.message_id if ref is not None else None
