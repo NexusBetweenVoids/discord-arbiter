@@ -259,6 +259,9 @@ deletes, so the cleaned-up messages also leave its database (intended).
 Images on GHCR are multi-arch (`linux/amd64`, `linux/arm64`), signed with cosign keyless signing by
 the `Publish image` workflow, and carry a BuildKit SBOM and SLSA provenance (`mode=max`).
 
+Verification needs **cosign v3 or newer**: v3 stores the signature as a Sigstore bundle attached as
+an OCI referrer, and cosign v2 doesn't find it (it reports "no signatures found").
+
 ```sh
 IMG=ghcr.io/nexusbetweenvoids/discord-arbiter:sha-XXXXXXX
 cosign verify "$IMG" \
