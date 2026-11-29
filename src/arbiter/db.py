@@ -496,6 +496,15 @@ class Database:
         )
         return n > 0
 
+    async def reactivate_threads(self, parent_id: int) -> int:
+        """Re-watch of a parent: its threads/forum posts (deactivated together with it by
+        /unwatch) are watched again, except those deleted on Discord."""
+        return await self._write(
+            "UPDATE watched_channels SET active=1 WHERE parent_id=? AND active=0 "
+            "AND gone IS NOT 'deleted'",
+            (parent_id,),
+        )
+
     async def mark_gone(self, channel_id: int, status: str) -> bool:
         """'deleted': the channel/thread no longer exists on Discord; stop watching it (its
         stored messages are kept). 'inaccessible': we lost access; skip it on startup until
@@ -992,12 +1001,24 @@ class Database:
         )
         return _row_to_verdict(row) if row else None
 
-    async def last_verdict(self, channel_id: int) -> VerdictRecord | None:
-        row = await self._fetchone(
-            "SELECT * FROM verdicts WHERE channel_id=? ORDER BY created_at DESC, id DESC LIMIT 1",
-            (channel_id,),
-        )
+    async def last_verdict(
+        self, channel_id: int, *, kind: str | None = None
+    ) -> VerdictRecord | None:
+        """Newest verdict row in a channel (optionally only of ``kind``: verdict | appeal)."""
+        sql = "SELECT * FROM verdicts WHERE channel_id=?"
+        params: list[Any] = [channel_id]
+        if kind is not None:
+            sql += " AND kind=?"
+            params.append(kind)
+        row = await self._fetchone(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", params)
         return _row_to_verdict(row) if row else None
+
+    async def has_appeal_ruling(self, verdict_id: int) -> bool:
+        """Whether an appeal of this verdict has already been ruled on."""
+        row = await self._fetchone(
+            "SELECT 1 FROM verdicts WHERE appeal_of=? LIMIT 1", (verdict_id,)
+        )
+        return row is not None
 
     async def verdict_by_bot_message(
         self, channel_id: int, bot_message_id: int

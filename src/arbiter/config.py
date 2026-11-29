@@ -121,6 +121,14 @@ class Settings(BaseSettings):
             raise ValueError("GUILD_DAILY_CAP_MAX must be >= 1")
         return v
 
+    @field_validator("trusted_bot_ids")
+    @classmethod
+    def _valid_trusted_ids(cls, v: str) -> str:
+        for part in v.replace(" ", "").split(","):
+            if part and not part.isdigit():
+                raise ValueError("TRUSTED_BOT_IDS must be comma-separated numeric user ids")
+        return v
+
     @field_validator("display_timezone")
     @classmethod
     def _valid_tz(cls, v: str) -> str:

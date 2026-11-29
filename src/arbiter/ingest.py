@@ -10,6 +10,7 @@ import contextlib
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -30,6 +31,10 @@ class ChannelGoneError(PermissionError):
 # Alias heuristic: who else is "active" in the conversation around a message.
 ACTIVE_WINDOW_SECONDS = 1800
 ACTIVE_MESSAGES = 30
+
+# Ids deleted on Discord are remembered for a while: a history page (import / gap-fill) fetched
+# before the delete event but stored after it must not bring the message back.
+DELETED_MEMORY = 20_000
 
 # Discord message types that carry user content (default, reply, thread starter, slash).
 _CONTENT_TYPES = {0, 19, 20, 21, 23}
@@ -173,6 +178,14 @@ class Ingestor:
         self.on_thread_watched = on_thread_watched
         self.aliases = aliases or AliasStore(db)
         self.synced: set[int] = set()
+        self._deleted: OrderedDict[int, None] = OrderedDict()
+
+    def _remember_deleted(self, ids: Iterable[int]) -> None:
+        for i in ids:
+            self._deleted[i] = None
+            self._deleted.move_to_end(i)
+        while len(self._deleted) > DELETED_MEMORY:
+            self._deleted.popitem(last=False)
 
     def _record(self, msg: Any) -> StoredMessage | None:
         guild = getattr(msg, "guild", None) or getattr(msg.channel, "guild", None)
@@ -278,11 +291,14 @@ class Ingestor:
         if content is None:
             return False
         if not content:
+            self._remember_deleted([message_id])
             return bool(await self.db.delete_messages([message_id]))
         return await self.db.update_message_content(message_id, content, time.time())
 
     async def on_raw_delete(self, message_ids: Iterable[int]) -> int:
-        return await self.db.delete_messages(message_ids)
+        ids = list(message_ids)
+        self._remember_deleted(ids)
+        return await self.db.delete_messages(ids)
 
     async def store_many(self, msgs: Iterable[Any]) -> StoreResult:
         """Store fetched history (skipping bots/system messages)."""
@@ -297,7 +313,7 @@ class Ingestor:
             if newest_id is None or m.id > newest_id:
                 newest_id = m.id
             r = self._record(m)
-            if r is not None:
+            if r is not None and r.id not in self._deleted:
                 recs.append(r)
         n = await self.db.insert_messages(recs)
         seen: set[tuple[int, int]] = set()

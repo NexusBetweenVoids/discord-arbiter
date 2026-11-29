@@ -129,6 +129,18 @@ def backup_keep_from_env() -> int:
         return DEFAULT_BACKUP_KEEP
 
 
+def parse_cap(raw: str) -> int | None | bool:
+    """set-cap value: a positive integer, or 'default' (None). False if invalid — a cap of 0
+    or below would silently refuse every summon in the guild."""
+    if raw.strip().lower() == "default":
+        return None
+    try:
+        cap = int(raw)
+    except ValueError:
+        return False
+    return cap if cap >= 1 else False
+
+
 async def _run(args: argparse.Namespace) -> int:
     db_path = args.db or os.environ.get("DB_PATH", "/data/arbiter.sqlite3")
     if args.cmd == "verify-backup":
@@ -153,7 +165,10 @@ async def _run(args: argparse.Namespace) -> int:
             n = await db.purge_channel(args.channel_id)
             print(f"Purged {n} messages from channel {args.channel_id} and its threads.")
         elif args.cmd == "set-cap":
-            cap = None if args.cap == "default" else int(args.cap)
+            cap = parse_cap(args.cap)
+            if cap is False:
+                print(f"Invalid cap {args.cap!r}: give a positive number or 'default'.")
+                return 2
             await db.set_daily_cap(args.guild_id, cap)
             print(f"Daily cap for guild {args.guild_id}: {cap if cap is not None else 'default'}")
         elif args.cmd == "backup":
