@@ -1,0 +1,1054 @@
+"""The AI pipeline (SPEC §4): candidate window -> selector -> arbiter -> filter.
+
+Everything here is Discord-free and testable with fake LLMs.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Literal, Protocol
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from arbiter import prompts
+from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
+from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
+from arbiter.llm import ChatModel, LLMError
+from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
+
+log = logging.getLogger(__name__)
+
+CLARIFY_TTL_SECONDS = 300
+LOW_CONFIDENCE = 0.5
+CLARIFY_DEFAULT = "🤔 What should I rule on?"
+ALREADY_RULED = " (already ruled)"
+
+
+# ---------------------------------------------------------------------------
+# Config, requests, results
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class PipelineConfig:
+    window_hours: float = 24
+    max_context_tokens: int = 30000
+    selector_skip_messages: int = 100
+    selector_skip_tokens: int = 10000
+    verdict_cache_minutes: float = 10
+    recall_max_tokens: int = 15000
+    tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
+    stream_after_seconds: float = 2.0
+    stream_interval_seconds: float = 1.5
+
+
+Mode = Literal["ask", "tldr", "summary", "recall"]
+
+
+@dataclass(slots=True)
+class SummonRequest:
+    guild_id: int
+    channel_id: int
+    user_id: int
+    user_name: str
+    text: str
+    mode: Mode = "ask"
+    topic: str | None = None
+    reply_to_id: int | None = None
+    reply_to_bot_message_id: int | None = None
+    clarified: bool = False
+
+
+@dataclass(slots=True)
+class PipelineResult:
+    text: str
+    kind: str  # verdict | answer | clarify | cached | error | info
+    verdict_id: int | None = None
+    selected_ids: list[int] = field(default_factory=list)
+    selector_skipped: bool | None = None
+
+
+class Progress(Protocol):
+    async def status(self, text: str) -> None: ...
+
+    async def partial(self, text: str) -> None: ...
+
+
+class NullProgress:
+    async def status(self, text: str) -> None:  # pragma: no cover - trivial
+        return None
+
+    async def partial(self, text: str) -> None:  # pragma: no cover - trivial
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) -> bool:
+    """SPEC §4.2: skip call 1 when the window is small by messages OR by tokens."""
+    return n_messages <= cfg.selector_skip_messages or n_tokens <= cfg.selector_skip_tokens
+
+
+def message_tokens(m: StoredMessage) -> int:
+    return prompts.estimate_tokens(m.content) + 6
+
+
+def trim_to_budget(newest_first: Sequence[StoredMessage], budget: int) -> list[StoredMessage]:
+    """Keep newest messages until the token budget is used; return chronological order."""
+    out: list[StoredMessage] = []
+    used = 0
+    for m in newest_first:
+        t = message_tokens(m)
+        if out and used + t > budget:
+            break
+        out.append(m)
+        used += t
+    out.reverse()
+    return out
+
+
+class EditThrottle:
+    """Stream edits only once generation has run ``first_after`` s, then at most every
+    ``interval`` s (SPEC §3.4)."""
+
+    def __init__(self, start: float, first_after: float = 2.0, interval: float = 1.5) -> None:
+        self.start = start
+        self.first_after = first_after
+        self.interval = interval
+        self.last: float | None = None
+        self.edits = 0
+
+    def ready(self, now: float) -> bool:
+        if now - self.start < self.first_after:
+            return False
+        if self.last is not None and now - self.last < self.interval:
+            return False
+        self.last = now
+        self.edits += 1
+        return True
+
+
+class SelectorOutput(BaseModel):
+    intent: Literal["verdict", "question", "tldr", "summary", "recall", "unclear"]
+    topic: str = ""
+    confidence: float = 0.5
+    message_ids: list[str] = Field(default_factory=list, max_length=5000)
+    aliases: AliasFeedback = Field(default_factory=AliasFeedback)
+
+    @field_validator("aliases", mode="before")
+    @classmethod
+    def _aliases(cls, v: Any) -> AliasFeedback:
+        # Alias slips must never cost us the intent or message ids.
+        return v if isinstance(v, AliasFeedback) else parse_alias_feedback(v)
+
+    @field_validator("topic", mode="before")
+    @classmethod
+    def _topic(cls, v: Any) -> str:
+        return str(v or "")[:200]
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _conf(cls, v: Any) -> float:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        return min(1.0, max(0.0, f))
+
+    @field_validator("message_ids", mode="before")
+    @classmethod
+    def _ids(cls, v: Any) -> list[str]:
+        if not isinstance(v, list):
+            raise ValueError("message_ids must be a list")
+        return [str(x).strip().lstrip("#") for x in v if isinstance(x, str | int)]
+
+
+class SelectorError(ValueError):
+    pass
+
+
+def extract_json_object(raw: str) -> dict[str, Any]:
+    """Parse the first JSON object in a model response (tolerates code fences / chatter)."""
+    s = raw.strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        start, end = s.find("{"), s.rfind("}")
+        if start < 0 or end <= start:
+            raise SelectorError("no JSON object in response") from None
+        try:
+            obj = json.loads(s[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise SelectorError("invalid JSON") from exc
+    if not isinstance(obj, dict):
+        raise SelectorError("JSON is not an object")
+    return obj
+
+
+def parse_selector_output(raw: str) -> SelectorOutput:
+    try:
+        return SelectorOutput.model_validate(extract_json_object(raw))
+    except ValidationError as exc:
+        raise SelectorError(f"schema validation failed: {exc.error_count()} errors") from exc
+
+
+def validate_ids(ids: Iterable[str], short_to_id: Mapping[str, int]) -> list[int]:
+    """Map short ids back to message ids; ids not in the candidate set are dropped."""
+    out: list[int] = []
+    for sid in ids:
+        real = short_to_id.get(str(sid).strip().lstrip("#"))
+        if real is not None and real not in out:
+            out.append(real)
+    return out
+
+
+_FENCE_OPEN = re.compile(r"^```(?:json)?[ \t]*\n?")
+_DECODER = json.JSONDecoder()
+
+
+def _strip_fence(s: str) -> str:
+    return _FENCE_OPEN.sub("", s, count=1) if s.startswith("```") else s
+
+
+def _drop_jsonish_prefix(text: str) -> str:
+    """Last resort for a broken header: drop leading lines that look like JSON/fences."""
+    lines = text.strip().split("\n")
+    while lines and (not lines[0].strip() or lines[0].strip()[0] in '{}"[]`'):
+        lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
+    """Split the arbiter's leading JSON header (one line or pretty-printed over several,
+    optionally fenced) from the reply body. A header is never returned as body text."""
+    s = _strip_fence(text.lstrip())
+    if not s.startswith("{"):
+        return None, text.strip()
+    try:
+        header, end = _DECODER.raw_decode(s)
+    except json.JSONDecodeError:
+        return None, _drop_jsonish_prefix(s)
+    rest = re.sub(r"^\s*```[ \t]*", "", s[end:])
+    if not isinstance(header, dict):
+        return None, rest.strip()
+    return header, rest.strip()
+
+
+def header_state(buf: str) -> str:
+    """'pending' while the stream may still be inside a leading JSON header, 'complete' once
+    the header object has fully arrived, 'none' if the reply has no header."""
+    s = buf.lstrip()
+    if not s:
+        return "pending"
+    if s.startswith("`"):
+        if len(s) < 8 and "\n" not in s:
+            return "pending"
+        s = _strip_fence(s)
+        if not s:
+            return "pending"
+    if not s.startswith("{"):
+        return "none"
+    try:
+        _DECODER.raw_decode(s)
+    except json.JSONDecodeError:
+        return "pending"
+    return "complete"
+
+
+def mark_already_ruled(text: str) -> str:
+    lines = text.split("\n")
+    if ALREADY_RULED.strip() not in lines[0]:
+        lines[0] = lines[0].rstrip() + ALREADY_RULED
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Clarify flow (SPEC §4.5)
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class PendingClarify:
+    channel_id: int
+    user_id: int
+    bot_message_id: int
+    original_text: str
+    expires_at: float
+
+
+class ClarifyRegistry:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock = clock
+        self._pending: dict[int, PendingClarify] = {}
+
+    def register(self, channel_id: int, user_id: int, bot_message_id: int, text: str) -> None:
+        self._gc()
+        self._pending[bot_message_id] = PendingClarify(
+            channel_id, user_id, bot_message_id, text, self.clock() + CLARIFY_TTL_SECONDS
+        )
+
+    def peek(self, channel_id: int, user_id: int, reply_to_id: int | None) -> PendingClarify | None:
+        if reply_to_id is None:
+            return None
+        p = self._pending.get(reply_to_id)
+        if p is None or p.channel_id != channel_id or p.user_id != user_id:
+            return None
+        if self.clock() > p.expires_at:
+            self._pending.pop(reply_to_id, None)
+            return None
+        return p
+
+    def consume(
+        self, channel_id: int, user_id: int, reply_to_id: int | None
+    ) -> PendingClarify | None:
+        p = self.peek(channel_id, user_id, reply_to_id)
+        if p is not None:
+            self._pending.pop(p.bot_message_id, None)
+        return p
+
+    def _gc(self) -> None:
+        now = self.clock()
+        for k in [k for k, v in self._pending.items() if v.expires_at < now]:
+            del self._pending[k]
+
+
+def continue_clarified(original: str, reply: str) -> str:
+    original = original.strip()
+    return f"{original} — clarification: {reply.strip()}" if original else reply.strip()
+
+
+# ---------------------------------------------------------------------------
+# Recall (SPEC §4.6)
+# ---------------------------------------------------------------------------
+class RecallPlan(BaseModel):
+    keywords: list[str] = Field(default_factory=list)
+    phrases: list[str] = Field(default_factory=list)
+    date_from: str | None = None
+    date_to: str | None = None
+    authors: list[str] = Field(default_factory=list)
+
+    @field_validator("keywords", "phrases", "authors", mode="before")
+    @classmethod
+    def _strs(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            raise ValueError("expected a list")
+        return [str(x)[:60] for x in v if isinstance(x, str | int) and str(x).strip()][:16]
+
+    @field_validator("date_from", "date_to", mode="before")
+    @classmethod
+    def _date(cls, v: Any) -> str | None:
+        if v in (None, "", "null"):
+            return None
+        try:
+            datetime.strptime(str(v)[:10], "%Y-%m-%d")
+        except ValueError:
+            return None
+        return str(v)[:10]
+
+
+_FTS_STRIP = re.compile(r"[^\w\s'\-]", re.UNICODE)
+_QUERY_STOP = frozenset(
+    """a an the and or but of in on at to for with about from by is are was were be been did do
+    does what who whom when where why how which that this these those we us our you your they
+    them their he she it his her its i me my first last time ever argue argued argument
+    mention mentioned talk talked say said discuss discussed happen happened""".split()
+)
+
+
+def fts_term(term: str, *, prefix: bool) -> str | None:
+    t = _FTS_STRIP.sub(" ", term).strip()
+    t = re.sub(r"\s+", " ", t)
+    if not t or len(t) < 2:
+        return None
+    quoted = '"' + t.replace('"', '""') + '"'
+    return quoted + ("*" if prefix and " " not in t else "")
+
+
+def build_fts_query(keywords: Iterable[str], phrases: Iterable[str] = ()) -> str | None:
+    """Build a safe FTS5 MATCH expression: quoted terms OR-ed together (no user operators)."""
+    terms: list[str] = []
+    for k in keywords:
+        q = fts_term(k, prefix=True)
+        if q and q not in terms:
+            terms.append(q)
+    for p in phrases:
+        q = fts_term(p, prefix=False)
+        if q and q not in terms:
+            terms.append(q)
+    return " OR ".join(terms[:24]) or None
+
+
+def fallback_keywords(query: str) -> list[str]:
+    words = re.findall(r"[\w'\-]{3,}", query.lower())
+    return [w for w in words if w not in _QUERY_STOP and not w.isdigit()][:8]
+
+
+def resolve_people(
+    names: Iterable[str],
+    members: Mapping[int, tuple[str, str]],
+    aliases: Mapping[int, Iterable[str]],
+) -> set[int]:
+    wanted = {normalize(n) for n in names if n}
+    out: set[int] = set()
+    for uid, (username, display) in members.items():
+        cands = {normalize(username), normalize(display)} | {
+            normalize(a) for a in aliases.get(uid, [])
+        }
+        if wanted & cands:
+            out.add(uid)
+    return out
+
+
+def expand_aliases(
+    keywords: Iterable[str],
+    members: Mapping[int, tuple[str, str]],
+    aliases: Mapping[int, Iterable[str]],
+) -> list[str]:
+    """If a keyword is someone's name or alias, also search their other names."""
+    out = list(dict.fromkeys(keywords))
+    norm_kw = {normalize(k) for k in out}
+    for uid, (username, display) in members.items():
+        names = [display, username, *aliases.get(uid, [])]
+        if norm_kw & {normalize(n) for n in names if n}:
+            for n in names:
+                if n and n not in out:
+                    out.append(n)
+    return out
+
+
+def format_import_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 10_000:
+        return f"{n // 1000}k"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline
+# ---------------------------------------------------------------------------
+HeaderHook = Callable[[dict[str, Any]], Awaitable[str | None]]
+
+
+class Pipeline:
+    def __init__(
+        self,
+        db: Database,
+        cfg: PipelineConfig,
+        *,
+        selector: ChatModel,
+        arbiter: ChatModel,
+        aliases: AliasStore | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.db = db
+        self.cfg = cfg
+        self.selector = selector
+        self.arbiter = arbiter
+        self.aliases = aliases or AliasStore(db)
+        self.clock = clock
+        self.monotonic = monotonic
+        self.clarify = ClarifyRegistry(clock)
+
+    # ----------------------------------------------------------------- shared helpers
+    async def load_window(self, channel_id: int) -> list[StoredMessage]:
+        since = self.clock() - self.cfg.window_hours * 3600
+        newest_first = await self.db.get_window(channel_id, since)
+        return trim_to_budget(newest_first, self.cfg.max_context_tokens)
+
+    async def display_names(self, guild_id: int, msgs: Iterable[StoredMessage]) -> dict[int, str]:
+        msgs = list(msgs)
+        names = {m.author_id: m.author_name for m in msgs}
+        members = await self.db.get_members(guild_id, names.keys())
+        for uid, (username, display) in members.items():
+            names[uid] = display or username or names.get(uid, "unknown")
+        return names
+
+    async def _generate(
+        self,
+        system: str,
+        user: str,
+        progress: Progress,
+        *,
+        limits_kind: str,
+        allowed_urls: set[str],
+        names: Mapping[int, str],
+        on_header: HeaderHook | None = None,
+        max_tokens: int = 400,
+    ) -> tuple[dict[str, Any] | None, str, str | None]:
+        """Stream the arbiter. Returns (header, filtered body, early_result_from_hook)."""
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        throttle = EditThrottle(
+            self.monotonic(), self.cfg.stream_after_seconds, self.cfg.stream_interval_seconds
+        )
+        buf = ""
+        header: dict[str, Any] | None = None
+        header_done = False
+        limits = LIMITS_BY_KIND.get(limits_kind, LIMITS_BY_KIND["answer"])
+        gen = self.arbiter.stream(messages, max_tokens=max_tokens)
+        try:
+            async for chunk in gen:
+                buf += chunk
+                if not header_done:
+                    state = header_state(buf)
+                    if state == "pending":
+                        continue
+                    header_done = True
+                    header = parse_header(buf)[0] if state == "complete" else None
+                    if header is not None and on_header is not None:
+                        early = await on_header(header)
+                        if early is not None:
+                            return header, "", early
+                if throttle.ready(self.monotonic()):
+                    _, body = parse_header(buf)
+                    partial = filter_output(body, limits, allowed_urls=allowed_urls, names=names)
+                    if partial:
+                        await progress.partial(partial + " ▌")
+        finally:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        header, body = parse_header(buf)
+        if header is not None and not header_done and on_header is not None:
+            early = await on_header(header)
+            if early is not None:
+                return header, "", early
+        kind = limits_kind
+        if header is not None and header.get("kind") == "clarify":
+            kind = "clarify"
+        return (
+            header,
+            filter_output(
+                body,
+                LIMITS_BY_KIND.get(kind, limits),
+                allowed_urls=allowed_urls,
+                names=names,
+            ),
+            None,
+        )
+
+    async def find_cached_verdict(
+        self, channel_id: int, ids: Iterable[int]
+    ) -> VerdictRecord | None:
+        """Verdict for exactly this message set in this channel within the cache window."""
+        ids = list(ids)
+        if not ids:
+            return None
+        since = self.clock() - self.cfg.verdict_cache_minutes * 60
+        return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
+
+    # ----------------------------------------------------------------- selector
+    async def run_selector(
+        self,
+        req: SummonRequest,
+        window: Sequence[StoredMessage],
+        rendered: prompts.RenderedWindow,
+        names: Mapping[int, str],
+        replied: StoredMessage | None,
+    ) -> tuple[SelectorOutput, list[int]]:
+        user_ids = list(dict.fromkeys([req.user_id, *(m.author_id for m in window)]))
+        user_keys = {uid: f"u{i}" for i, uid in enumerate(user_ids, start=1)}
+        confirmed = await self.aliases.injectable(req.guild_id, user_ids)
+        cands = await self.aliases.candidates_for(req.guild_id, user_ids)
+        all_names = dict(names)
+        all_names.setdefault(req.user_id, req.user_name)
+        payload = {
+            "summon": {
+                "by": prompts.escape_name(req.user_name),
+                "text": prompts.escape_untrusted(req.text, 600),
+                "command": req.mode,
+                "topic": prompts.escape_untrusted(req.topic or "", 200) or None,
+            },
+            "replied_to": _replied_line(replied, rendered),
+            "people": prompts.people_block(user_keys, all_names, confirmed),
+            "candidate_aliases": [
+                {"alias": prompts.escape_name(r["alias"]), "user": user_keys[r["user_id"]]}
+                for r in cands
+                if r["user_id"] in user_keys
+            ],
+            "nearby": [ln for ln in rendered.lines if ln.startswith("#")][-5:],
+            "candidates": rendered.lines,
+        }
+        messages = [
+            {"role": "system", "content": prompts.SELECTOR_SYSTEM},
+            {"role": "user", "content": prompts.data_block(payload)},
+        ]
+        raw = await self.selector.complete(messages, json_mode=True, max_tokens=1500)
+        out = parse_selector_output(raw)
+        ids = validate_ids(out.message_ids, rendered.short_to_id)
+        try:
+            stats = await self.aliases.apply_ai(
+                req.guild_id,
+                out.aliases,
+                allowed_users={v: k for k, v in user_keys.items()},
+                allowed_messages=rendered.short_to_id,
+                message_authors={m.id: m.author_id for m in window},
+            )
+            if any(stats.values()):
+                log.info("alias feedback applied: %s", stats)
+        except Exception:  # alias bookkeeping must never break a summon
+            log.exception("failed to apply alias feedback")
+        return out, ids
+
+    # ----------------------------------------------------------------- main entry
+    async def run(self, req: SummonRequest, progress: Progress) -> PipelineResult:
+        try:
+            if req.mode == "recall":
+                return await self.recall(req, progress, query=req.text)
+            return await self._run(req, progress)
+        except LLMError as exc:
+            return PipelineResult(exc.user_message, "error")
+
+    async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:
+        watched = await self.db.get_watched(req.channel_id)
+        verdicts_enabled = watched.verdicts_enabled if watched else True
+        window = await self.load_window(req.channel_id)
+
+        prev_verdict: VerdictRecord | None = None
+        if req.reply_to_bot_message_id is not None:
+            prev_verdict = await self.db.verdict_by_bot_message(
+                req.channel_id, req.reply_to_bot_message_id
+            )
+        replied: StoredMessage | None = None
+        if req.reply_to_id is not None:
+            replied = await self.db.get_message(req.channel_id, req.reply_to_id)
+
+        if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
+            hours = int(self.cfg.window_hours)
+            return PipelineResult(f"📭 Nothing to summarise from the last {hours} h here.", "info")
+
+        await progress.status(f"🔍 Reading {len(window)} messages…")
+        names = await self.display_names(req.guild_id, window)
+        names.setdefault(req.user_id, req.user_name)
+        rendered = prompts.render_messages(window, names, self.cfg.tz)
+        skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
+
+        mode = "auto" if req.mode == "ask" else req.mode
+        selected: list[StoredMessage] = list(window)
+        topic = req.topic
+        if not skip:
+            try:
+                sel, ids = await self.run_selector(req, window, rendered, names, replied)
+            except (LLMError, SelectorError) as exc:
+                log.warning(
+                    "selector failed (%s); falling back to recent window", type(exc).__name__
+                )
+                sel, ids = None, []
+                selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+            if sel is not None:
+                topic = topic or sel.topic or None
+                if ids:
+                    idset = set(ids)
+                    selected = [m for m in window if m.id in idset]
+                else:
+                    selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+                if req.mode == "ask":
+                    if (
+                        sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
+                    ) and not req.clarified:
+                        return PipelineResult(CLARIFY_DEFAULT, "clarify", selector_skipped=False)
+                    if sel.intent == "recall":
+                        return await self.recall(req, progress, query=req.text)
+                    mode = {
+                        "verdict": "verdict",
+                        "question": "question",
+                        "tldr": "tldr",
+                        "summary": "summary",
+                    }.get(sel.intent, "auto")
+                    if mode == "verdict" and not verdicts_enabled:
+                        return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+                    if mode == "verdict":
+                        cached = await self.find_cached_verdict(
+                            req.channel_id, [m.id for m in selected]
+                        )
+                        if cached is not None:
+                            return PipelineResult(
+                                mark_already_ruled(cached.answer),
+                                "cached",
+                                verdict_id=cached.id,
+                                selected_ids=cached.message_ids,
+                                selector_skipped=False,
+                            )
+
+        # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
+        prev_payload = None
+        if prev_verdict is not None:
+            still_there = {
+                m.id
+                for m in await self.db.get_messages_by_ids(req.channel_id, prev_verdict.message_ids)
+            }
+            prev_payload = {
+                "verdict": prompts.escape_untrusted(prev_verdict.answer, 600),
+                "based_on": [
+                    _snapshot_line(s, self.cfg.tz)
+                    for s in prev_verdict.snapshot
+                    if s["id"] in still_there
+                ],
+            }
+
+        sel_rendered = prompts.render_messages(
+            selected, names, self.cfg.tz, short_ids=rendered.id_to_short
+        )
+        user_keys_names = {m.author_id: names.get(m.author_id, m.author_name) for m in selected}
+        confirmed = await self.aliases.injectable(req.guild_id, user_keys_names.keys())
+        payload: dict[str, Any] = {
+            "summoner": prompts.escape_name(req.user_name),
+            "request": prompts.escape_untrusted(req.text, 600) or "(no text: infer what is wanted)",
+            "topic": prompts.escape_untrusted(topic or "", 200) or None,
+            "span": sel_rendered.span or None,
+            "people": prompts.people_block(
+                {uid: prompts.escape_name(n) for uid, n in user_keys_names.items()},
+                names,
+                confirmed,
+            ),
+            "replied_to": _replied_line(replied, rendered),
+            "previous_verdict": prev_payload,
+            "messages": sel_rendered.lines,
+        }
+        if not selected and prev_payload is None:
+            payload["messages"] = []
+            payload["note"] = f"No stored messages in the last {int(self.cfg.window_hours)} h."
+
+        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled)
+        user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
+        allowed_urls = extract_urls(m.content for m in selected)
+        if replied is not None:
+            allowed_urls |= extract_urls([replied.content])
+        limits_kind = {"tldr": "tldr", "summary": "summary"}.get(mode, "verdict")
+
+        await progress.status("⚖️ Deliberating…")
+
+        cache_hit: dict[str, VerdictRecord] = {}
+
+        # Cache key: the exact message set — the selected messages, or the whole window when
+        # the selector was skipped (never the model-controlled header ids).
+        cache_ids = [m.id for m in selected]
+
+        async def on_header(header: dict[str, Any]) -> str | None:
+            if header.get("kind") != "verdict" or not skip or not verdicts_enabled:
+                return None
+            cached = await self.find_cached_verdict(req.channel_id, cache_ids)
+            if cached is None:
+                return None
+            cache_hit["v"] = cached
+            return mark_already_ruled(cached.answer)
+
+        header, body, early = await self._generate(
+            system,
+            user,
+            progress,
+            limits_kind=limits_kind,
+            allowed_urls=allowed_urls,
+            names=names,
+            on_header=on_header,
+            max_tokens=500 if mode == "summary" else 350,
+        )
+        if early is not None:
+            v = cache_hit["v"]
+            return PipelineResult(
+                early, "cached", verdict_id=v.id, selected_ids=v.message_ids, selector_skipped=skip
+            )
+
+        kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
+        if kind == "clarify":
+            if req.clarified:
+                kind = "answer"
+            else:
+                return PipelineResult(body or CLARIFY_DEFAULT, "clarify", selector_skipped=skip)
+        if not body:
+            return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
+
+        if mode in ("tldr", "summary") or kind != "verdict" or not verdicts_enabled:
+            return PipelineResult(
+                body, "answer", selected_ids=[m.id for m in selected], selector_skipped=skip
+            )
+
+        # Verdict: decide which messages it was based on and snapshot them.
+        based_ids = [m.id for m in selected]
+        if skip and header and header.get("ids"):
+            hdr_ids = validate_ids([str(i) for i in header["ids"]], sel_rendered.short_to_id)
+            if hdr_ids:
+                based_ids = hdr_ids
+        based = [m for m in selected if m.id in set(based_ids)]
+        verdict_id = await self.db.insert_verdict(
+            VerdictRecord(
+                id=0,
+                guild_id=req.guild_id,
+                channel_id=req.channel_id,
+                kind="verdict",
+                message_ids=based_ids,
+                question=req.text[:500],
+                answer=body,
+                winner=str(header.get("winner"))[:100] if header and header.get("winner") else None,
+                parties=sorted({m.author_id for m in based}),
+                snapshot=[_snapshot(m, names) for m in based],
+                created_at=self.clock(),
+                cache_key=message_set_key(cache_ids),
+            )
+        )
+        return PipelineResult(
+            body, "verdict", verdict_id=verdict_id, selected_ids=based_ids, selector_skipped=skip
+        )
+
+    # ----------------------------------------------------------------- appeal
+    async def appeal(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user_id: int,
+        user_name: str,
+        argument: str,
+        progress: Progress,
+    ) -> PipelineResult:
+        watched = await self.db.get_watched(channel_id)
+        if watched is not None and not watched.verdicts_enabled:
+            return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+        last = await self.db.last_verdict(channel_id)
+        if last is None:
+            return PipelineResult("There's no verdict to appeal in this channel.", "info")
+        if last.kind == "appeal" or last.final:
+            return PipelineResult("That ruling came from an appeal and is final.", "info")
+        if user_id not in last.parties:
+            return PipelineResult("Only a party in the last verdict can appeal it.", "info")
+        if not await self.db.record_appeal(last.id, user_id):
+            return PipelineResult("You already appealed this verdict.", "info")
+        try:
+            existing = {
+                m.id for m in await self.db.get_messages_by_ids(channel_id, last.message_ids)
+            }
+            snap = [s for s in last.snapshot if s["id"] in existing]  # deleted msgs never reach AI
+            await progress.status(f"🔍 Re-reading {len(snap)} messages…")
+            payload = {
+                "appellant": prompts.escape_name(user_name),
+                "appeal_argument": prompts.escape_untrusted(argument or "(no argument given)", 800),
+                "original_verdict": prompts.escape_untrusted(last.answer, 600),
+                "original_question": prompts.escape_untrusted(last.question, 300),
+                "messages": [_snapshot_line(s, self.cfg.tz) for s in snap],
+            }
+            await progress.status("⚖️ Reconsidering…")
+            names = {s["author_id"]: s["author"] for s in snap}
+            header, body, _ = await self._generate(
+                prompts.arbiter_system("appeal"),
+                prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
+                progress,
+                limits_kind="verdict",
+                allowed_urls=extract_urls(s["text"] for s in snap),
+                names=names,
+            )
+        except LLMError as exc:
+            await self.db.release_appeal(last.id, user_id)
+            return PipelineResult(exc.user_message, "error")
+        if not body:
+            await self.db.release_appeal(last.id, user_id)
+            return PipelineResult("⚠️ I couldn't reach a ruling, try again.", "error")
+        if "final" not in body.split("\n")[0].lower():
+            body = "⚖️ Final ruling: " + body.removeprefix("⚖️").lstrip()
+        # Re-apply the filter so the prefix can't push the reply past the caps.
+        body = filter_output(
+            body,
+            LIMITS_BY_KIND["verdict"],
+            allowed_urls=extract_urls(s["text"] for s in snap),
+            names=names,
+        )
+        rid = await self.db.insert_verdict(
+            VerdictRecord(
+                id=0,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                kind="appeal",
+                message_ids=last.message_ids,
+                question=last.question,
+                answer=body,
+                winner=str(header.get("winner"))[:100] if header and header.get("winner") else None,
+                parties=last.parties,
+                snapshot=snap,
+                created_at=self.clock(),
+                appeal_of=last.id,
+                final=True,
+                cache_key=last.cache_key,
+            )
+        )
+        await self.db.complete_appeal(last.id, user_id, rid)
+        return PipelineResult(body, "verdict", verdict_id=rid, selected_ids=last.message_ids)
+
+    # ----------------------------------------------------------------- recall
+    async def plan_recall(
+        self,
+        query: str,
+        members: Mapping[int, tuple[str, str]],
+        aliases: Mapping[int, Iterable[str]],
+    ) -> RecallPlan:
+        alias_map = {
+            prompts.escape_name(a): prompts.escape_name(members.get(uid, ("", "unknown"))[1])
+            for uid, al in aliases.items()
+            for a in al
+        }
+        payload = {
+            "today": datetime.fromtimestamp(self.clock(), self.cfg.tz).strftime("%Y-%m-%d"),
+            "question": prompts.escape_untrusted(query, 500),
+            "members": sorted({prompts.escape_name(d or u) for u, d in members.values()}),
+            "aliases": alias_map,
+        }
+        messages = [
+            {"role": "system", "content": prompts.RECALL_PLANNER_SYSTEM},
+            {"role": "user", "content": prompts.data_block(payload)},
+        ]
+        try:
+            raw = await self.selector.complete(messages, json_mode=True, max_tokens=400)
+            return RecallPlan.model_validate(extract_json_object(raw))
+        except (SelectorError, ValidationError) as exc:
+            log.warning(
+                "recall planner output invalid (%s); using keyword fallback", type(exc).__name__
+            )
+            return RecallPlan(keywords=fallback_keywords(query))
+
+    async def channel_people(
+        self, guild_id: int, channel_id: int
+    ) -> tuple[dict[int, tuple[str, str]], dict[int, list[str]]]:
+        """Names and aliases of people who posted in this channel only (not the whole guild)."""
+        author_ids = await self.db.channel_author_ids(channel_id)
+        members = await self.db.get_members(guild_id, author_ids)
+        aliases = await self.aliases.injectable(guild_id, author_ids)
+        return members, aliases
+
+    def _date_ts(self, d: str | None) -> float | None:
+        if not d:
+            return None
+        dt = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=self.cfg.tz)
+        return dt.timestamp()
+
+    async def recall_search(
+        self, channel_id: int, guild_id: int, plan: RecallPlan
+    ) -> list[StoredMessage]:
+        """Local search (no AI): FTS5 hits with context, or busiest bursts. One channel only."""
+        members, aliases = await self.channel_people(guild_id, channel_id)
+        author_ids = sorted(resolve_people(plan.authors, members, aliases)) or None
+        start, end = self._date_ts(plan.date_from), self._date_ts(plan.date_to)
+        if start is not None and end is not None and end <= start:
+            end = start + 86400
+        keywords = expand_aliases(plan.keywords, members, aliases)
+        match = build_fts_query(keywords, plan.phrases)
+        collected: dict[int, StoredMessage] = {}
+        budget = self.cfg.recall_max_tokens
+        used = 0
+
+        def add(msgs: Iterable[StoredMessage]) -> bool:
+            nonlocal used
+            for m in msgs:
+                if m.id in collected:
+                    continue
+                t = message_tokens(m)
+                if used + t > budget:
+                    return False
+                collected[m.id] = m
+                used += t
+            return True
+
+        if match:
+            hits = await self.db.search_fts(
+                channel_id, match, start=start, end=end, author_ids=author_ids, limit=15
+            )
+            if not hits and author_ids:
+                hits = await self.db.search_fts(channel_id, match, start=start, end=end, limit=15)
+            for h in hits:
+                if not add(await self.db.get_context_around(channel_id, h.id, before=3, after=3)):
+                    break
+        else:
+            buckets = await self.db.busiest_buckets(
+                channel_id, start=start, end=end, author_ids=author_ids, limit=3
+            )
+            for b_start, _n in buckets:
+                if not add(await self.db.get_range(channel_id, b_start, b_start + 3600, limit=80)):
+                    break
+        return sorted(collected.values(), key=lambda m: (m.created_at, m.id))
+
+    async def recall(self, req: SummonRequest, progress: Progress, *, query: str) -> PipelineResult:
+        await progress.status("🔎 Searching this channel's history…")
+        members, aliases = await self.channel_people(req.guild_id, req.channel_id)
+        plan = await self.plan_recall(query, members, aliases)
+        found = await self.recall_search(req.channel_id, req.guild_id, plan)
+        if not found:
+            return PipelineResult(
+                "🔎 I couldn't find anything about that in this channel's history.", "answer"
+            )
+        await progress.status(f"📜 Reading {len(found)} old messages…")
+        names = await self.display_names(req.guild_id, found)
+        rendered = prompts.render_messages(found, names, self.cfg.tz, with_dates=True)
+        payload = {
+            "summoner": prompts.escape_name(req.user_name),
+            "question": prompts.escape_untrusted(query, 500),
+            "excerpts": rendered.lines,
+        }
+        _, body, _ = await self._generate(
+            prompts.arbiter_system("recall"),
+            prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
+            progress,
+            limits_kind="recall",
+            allowed_urls=extract_urls(m.content for m in found),
+            names=names,
+        )
+        if not body:
+            return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
+        return PipelineResult(body, "answer", selected_ids=[m.id for m in found])
+
+
+# ---------------------------------------------------------------------------
+def _replied_line(replied: StoredMessage | None, rendered: prompts.RenderedWindow) -> str | None:
+    if replied is None:
+        return None
+    sid = rendered.id_to_short.get(replied.id)
+    prefix = f"#{sid} " if sid else ""
+    name = prompts.escape_name(replied.author_name)
+    return f"{prefix}{name}: {prompts.escape_untrusted(replied.content, 600)}"
+
+
+def _snapshot(m: StoredMessage, names: Mapping[int, str]) -> dict[str, Any]:
+    return {
+        "id": m.id,
+        "author_id": m.author_id,
+        "author": names.get(m.author_id, m.author_name),
+        "t": m.created_at,
+        "text": m.content,
+    }
+
+
+def _snapshot_line(s: Mapping[str, Any], tz: ZoneInfo) -> str:
+    stamp = datetime.fromtimestamp(float(s["t"]), tz).strftime("%d %b %H:%M")
+    name = prompts.escape_name(str(s["author"]))
+    return f"{stamp} {name}: {prompts.escape_untrusted(str(s['text']))}"
+
+
+def import_notice(count: int, oldest_at: float | None, tz: ZoneInfo) -> str:
+    if count == 0 or oldest_at is None:
+        return "📥 History import finished — nothing older to import."
+    year = datetime.fromtimestamp(oldest_at, tz).year
+    noun = "message" if count == 1 else "messages"
+    return f"📥 Imported {format_import_count(count)} {noun} back to {year}."
+
+
+__all__ = [
+    "ClarifyRegistry",
+    "EditThrottle",
+    "Pipeline",
+    "PipelineConfig",
+    "PipelineResult",
+    "RecallPlan",
+    "SelectorOutput",
+    "SummonRequest",
+    "build_fts_query",
+    "import_notice",
+    "parse_header",
+    "parse_selector_output",
+    "should_skip_selector",
+    "validate_ids",
+]

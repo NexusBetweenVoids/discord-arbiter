@@ -1,0 +1,124 @@
+"""Usage limits: per-user and per-channel cooldowns, per-guild daily cap (SPEC §5).
+
+Protocol: ``acquire`` (refusal string or a :class:`Ticket`) then ``finish(ticket, ok)``.
+Cooldown slots are claimed synchronously before any ``await`` so concurrent summons can't
+race past them. The daily quota is charged only for requests that complete successfully;
+refused requests cost nothing, and a failed request also gives the cooldown back so the user
+can simply retry.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from arbiter.db import Database
+
+
+@dataclass(frozen=True, slots=True)
+class LimitConfig:
+    enabled: bool = True
+    user_cooldown: float = 20
+    channel_cooldown: float = 5
+    guild_daily_cap: int = 200
+
+
+@dataclass(slots=True)
+class Ticket:
+    guild_id: int
+    channel_id: int
+    user_id: int
+    at: float
+    prev_user: float | None
+    prev_channel: float | None
+    exempt: bool
+    done: bool = False
+
+
+class Limiter:
+    """Cooldowns are in memory (reset on restart is fine); daily counts live in SQLite."""
+
+    def __init__(
+        self, db: Database, cfg: LimitConfig, clock: Callable[[], float] = time.time
+    ) -> None:
+        self.db = db
+        self.cfg = cfg
+        self.clock = clock
+        self._user_last: dict[tuple[int, int], float] = {}
+        self._channel_last: dict[int, float] = {}
+        self._inflight: dict[int, int] = defaultdict(int)
+
+    async def daily_cap(self, guild_id: int) -> int:
+        _, override = await self.db.get_guild_settings(guild_id)
+        return override if override is not None else self.cfg.guild_daily_cap
+
+    def claim_cooldown(
+        self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
+    ) -> str | Ticket:
+        """Synchronous: check and claim the cooldown slots (no awaits)."""
+        now = self.clock()
+        ukey = (guild_id, user_id)
+        prev_user = self._user_last.get(ukey)
+        prev_chan = self._channel_last.get(channel_id)
+        if self.cfg.enabled and not exempt:
+            if prev_user is not None and now - prev_user < self.cfg.user_cooldown:
+                wait = math.ceil(self.cfg.user_cooldown - (now - prev_user))
+                return f"⏳ Slow down — you can summon me again in {wait}s."
+            if prev_chan is not None and now - prev_chan < self.cfg.channel_cooldown:
+                wait = math.ceil(self.cfg.channel_cooldown - (now - prev_chan))
+                return f"⏳ Still on cooldown in this channel, try again in {wait}s."
+        self._user_last[ukey] = now
+        self._channel_last[channel_id] = now
+        return Ticket(guild_id, channel_id, user_id, now, prev_user, prev_chan, exempt)
+
+    async def acquire(
+        self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
+    ) -> str | Ticket:
+        """Cooldowns (unless ``exempt``) and the daily cap (always). Exempt: clarify replies,
+        follow-ups on a verdict and appeals."""
+        claimed = self.claim_cooldown(guild_id, channel_id, user_id, exempt=exempt)
+        if isinstance(claimed, str):
+            return claimed
+        self._inflight[guild_id] += 1
+        if self.cfg.enabled:
+            cap = await self.daily_cap(guild_id)
+            used = await self.db.usage_today(guild_id, claimed.at)
+            if used + self._inflight[guild_id] > cap:
+                await self.finish(claimed, ok=False)
+                return (
+                    f"🛑 Daily limit reached for this server ({cap} requests). Resets at 00:00 UTC."
+                )
+        return claimed
+
+    async def finish(self, ticket: Ticket, ok: bool) -> None:
+        if ticket.done:
+            return
+        ticket.done = True
+        self._inflight[ticket.guild_id] = max(0, self._inflight[ticket.guild_id] - 1)
+        if ok:
+            await self.db.increment_usage(ticket.guild_id, ticket.at)
+            return
+        # Give the cooldown back unless a newer request has claimed it since.
+        ukey = (ticket.guild_id, ticket.user_id)
+        if self._user_last.get(ukey) == ticket.at:
+            _restore(self._user_last, ukey, ticket.prev_user)
+        if self._channel_last.get(ticket.channel_id) == ticket.at:
+            _restore(self._channel_last, ticket.channel_id, ticket.prev_channel)
+
+    # Back-compat convenience used by tests / simple callers.
+    async def check_and_record(self, guild_id: int, channel_id: int, user_id: int) -> str | None:
+        t = await self.acquire(guild_id, channel_id, user_id)
+        if isinstance(t, str):
+            return t
+        await self.finish(t, ok=True)
+        return None
+
+
+def _restore(d: dict, key: object, prev: float | None) -> None:
+    if prev is None:
+        d.pop(key, None)
+    else:
+        d[key] = prev

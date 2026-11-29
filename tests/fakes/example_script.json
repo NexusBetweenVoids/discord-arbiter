@@ -1,0 +1,17 @@
+[
+  {
+    "match": "context selector",
+    "response": "{\"intent\": \"verdict\", \"topic\": \"pineapple pizza\", \"confidence\": 0.9, \"message_ids\": [\"1\", \"2\"], \"aliases\": {}}"
+  },
+  {
+    "match": "query plan|full-text search plan",
+    "response": "{\"keywords\": [\"pizza\"], \"phrases\": [], \"date_from\": null, \"date_to\": null, \"authors\": []}"
+  },
+  {
+    "match": "pineapple",
+    "response": "{\"kind\":\"verdict\",\"winner\":\"Kim\",\"ids\":[1,2]}\n⚖️ Kim wins — pineapple is a valid topping and Bob offered no argument beyond disgust."
+  },
+  {
+    "response": "{\"kind\":\"answer\",\"winner\":null,\"ids\":[]}\nFake answer from the scripted server."
+  }
+]

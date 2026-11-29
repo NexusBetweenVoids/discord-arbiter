@@ -1,0 +1,760 @@
+"""Discord client: events, summons, progress messages, background tasks (thin layer)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import math
+import time
+from collections.abc import AsyncIterator, Coroutine, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import discord
+from discord import app_commands
+
+from arbiter import commands
+from arbiter.aliases import AliasStore
+from arbiter.config import Settings, build_info
+from arbiter.db import Database, ImportJob
+from arbiter.ingest import (
+    HistoryImporter,
+    Ingestor,
+    gap_fill,
+    is_thread,
+    root_import_finished,
+)
+from arbiter.limits import LimitConfig, Limiter, Ticket
+from arbiter.llm import LLMClient
+from arbiter.output import NO_MENTIONS, STATUS, filter_output
+from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
+from arbiter.summon import decide_summon
+
+log = logging.getLogger(__name__)
+
+HEARTBEAT_INTERVAL = 30
+BACKUP_HOUR_UTC = 3
+COUNT_CACHE_TTL = 300.0
+
+
+def make_intents() -> discord.Intents:
+    intents = discord.Intents.none()
+    intents.guilds = True
+    intents.guild_messages = True
+    intents.message_content = True
+    intents.members = True
+    return intents
+
+
+class MessageProgress:
+    """Status reply to a mention summon, edited in place into the final answer."""
+
+    def __init__(self, source: discord.Message) -> None:
+        self.source = source
+        self.message: discord.Message | None = None
+
+    async def _show(self, text: str) -> None:
+        if self.message is None:
+            self.message = await self.source.reply(
+                text, mention_author=False, allowed_mentions=NO_MENTIONS
+            )
+        else:
+            await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
+
+    async def status(self, text: str) -> None:
+        await self._show(filter_output(text, STATUS))
+
+    async def partial(self, text: str) -> None:
+        with contextlib.suppress(discord.HTTPException):
+            await self._show(text)
+
+    async def final(self, text: str) -> int | None:
+        await self._show(text)
+        return self.message.id if self.message else None
+
+
+class InteractionProgress:
+    """Deferred slash-command response, edited in place."""
+
+    def __init__(self, interaction: discord.Interaction) -> None:
+        self.interaction = interaction
+
+    async def status(self, text: str) -> None:
+        await self.interaction.edit_original_response(
+            content=filter_output(text, STATUS), allowed_mentions=NO_MENTIONS
+        )
+
+    async def partial(self, text: str) -> None:
+        with contextlib.suppress(discord.HTTPException):
+            await self.interaction.edit_original_response(
+                content=text, allowed_mentions=NO_MENTIONS
+            )
+
+    async def final(self, text: str) -> int | None:
+        msg = await self.interaction.edit_original_response(
+            content=text, allowed_mentions=NO_MENTIONS
+        )
+        return msg.id
+
+
+class ArbiterBot(discord.Client):
+    def __init__(self, settings: Settings, db: Database) -> None:
+        # Voice is out of scope (SPEC §14): silence discord.py's missing-voice-deps warnings.
+        discord.VoiceClient.warn_nacl = False
+        discord.VoiceClient.warn_dave = False
+        super().__init__(
+            intents=make_intents(),
+            allowed_mentions=NO_MENTIONS,
+            member_cache_flags=discord.MemberCacheFlags.from_intents(make_intents()),
+        )
+        self.settings = settings
+        self.db = db
+        self.tree = app_commands.CommandTree(self)
+        self.aliases = AliasStore(db)
+        self.selector_llm = LLMClient(
+            base_url=settings.effective_selector_base_url,
+            api_key=settings.effective_selector_api_key.get_secret_value(),
+            model=settings.effective_selector_model,
+            timeout=settings.llm_timeout_seconds,
+            provider_prefs=settings.provider_prefs,
+        )
+        same = (
+            settings.effective_selector_base_url == settings.llm_base_url
+            and settings.effective_selector_api_key.get_secret_value()
+            == settings.llm_api_key.get_secret_value()
+            and settings.effective_selector_model == settings.llm_model
+        )
+        self.arbiter_llm = (
+            self.selector_llm
+            if same
+            else LLMClient(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key.get_secret_value(),
+                model=settings.llm_model,
+                timeout=settings.llm_timeout_seconds,
+                provider_prefs=settings.provider_prefs,
+            )
+        )
+        self.pipeline = Pipeline(
+            db,
+            PipelineConfig(
+                window_hours=settings.context_window_hours,
+                max_context_tokens=settings.max_context_tokens,
+                selector_skip_messages=settings.selector_skip_messages,
+                selector_skip_tokens=settings.selector_skip_tokens,
+                verdict_cache_minutes=settings.verdict_cache_minutes,
+                recall_max_tokens=settings.recall_max_tokens,
+                tz=settings.tz,
+            ),
+            selector=self.selector_llm,
+            arbiter=self.arbiter_llm,
+            aliases=self.aliases,
+        )
+        self.limiter = Limiter(
+            db,
+            LimitConfig(
+                enabled=settings.limits_enabled,
+                user_cooldown=settings.user_cooldown_seconds,
+                channel_cooldown=settings.channel_cooldown_seconds,
+                guild_daily_cap=settings.guild_daily_request_cap,
+            ),
+        )
+        self.ingestor = Ingestor(
+            db,
+            bot_user_id=0,
+            trusted_bot_ids=settings.trusted_bot_id_set,
+            aliases=self.aliases,
+            role_ids_for=self.bot_role_ids_for,
+            on_thread_watched=self._on_thread_watched,
+        )
+        self.importer = HistoryImporter(
+            db, self.ingestor, self._fetch_page, on_finished=self._import_finished
+        )
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._count_cache: dict[int, tuple[float, int]] = {}
+        commands.register(self)
+
+    # ------------------------------------------------------------------ tasks
+    def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        """Start a background task, keep a reference and log (never swallow) its failure."""
+        task = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("background task %s failed", task.get_name(), exc_info=exc)
+
+    # ------------------------------------------------------------------ lifecycle
+    async def setup_hook(self) -> None:
+        # Runs after login: our user id is known before any history is imported, so past
+        # summons in imported history are recognised and kept out of context windows.
+        if self.user is not None:
+            self.ingestor.bot_user_id = self.user.id
+        if self.settings.dev_guild_id:
+            guild = discord.Object(self.settings.dev_guild_id)
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            log.info("Synced %d commands to dev guild %s", len(synced), self.settings.dev_guild_id)
+        else:
+            synced = await self.tree.sync()
+            log.info("Synced %d global commands", len(synced))
+        self.spawn(self._heartbeat_loop(), "heartbeat")
+        self.spawn(self._backup_loop(), "backup")
+        self.spawn(self.importer.run_forever(), "importer")
+
+    async def close(self) -> None:
+        for t in list(self._tasks):
+            t.cancel()
+        for t in list(self._tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        await super().close()
+        await self.selector_llm.aclose()
+        if self.arbiter_llm is not self.selector_llm:
+            await self.arbiter_llm.aclose()
+
+    async def on_ready(self) -> None:
+        assert self.user is not None  # noqa: S101
+        self.ingestor.bot_user_id = self.user.id
+        log.info("Logged in as %s (%s) in %d guilds", self.user, self.user.id, len(self.guilds))
+        # New gateway session: nothing is known to be continuous until gap-filled again.
+        self.ingestor.synced.clear()
+        self.write_heartbeat()
+        self.importer.wake()
+        self.spawn(self.startup_sync(), "startup-sync")
+
+    def bot_role_ids_for(self, guild_id: int) -> list[int]:
+        guild = self.get_guild(guild_id)
+        if guild is None:
+            return []
+        role = guild.self_role
+        return [role.id] if role is not None else []
+
+    # ------------------------------------------------------------------ heartbeat / backup
+    def gateway_healthy(self) -> bool:
+        """Connected right now: is_ready() stays true while reconnecting, so also require an
+        open websocket and a finite heartbeat latency."""
+        ws = getattr(self, "ws", None)
+        return (
+            self.is_ready()
+            and not self.is_closed()
+            and ws is not None
+            and bool(getattr(ws, "open", False))
+            and math.isfinite(self.latency)
+        )
+
+    def write_heartbeat(self) -> None:
+        path = self.settings.effective_heartbeat_path
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{time.time():.0f}\n")
+        except OSError as exc:
+            log.warning("cannot write heartbeat file %s: %s", path, exc)
+
+    async def _heartbeat_loop(self) -> None:
+        while True:
+            if self.gateway_healthy():
+                self.write_heartbeat()
+            await asyncio.sleep(HEARTBEAT_INTERVAL)
+
+    async def _backup_loop(self) -> None:
+        while True:
+            now = datetime.now(UTC)
+            nxt = now.replace(hour=BACKUP_HOUR_UTC, minute=0, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            await asyncio.sleep((nxt - now).total_seconds())
+            try:
+                path = await run_backup(
+                    self.db, self.settings.backup_dir, self.settings.backup_keep
+                )
+                log.info("Nightly backup written to %s", path)
+            except Exception:
+                log.exception("Nightly backup failed")
+
+    # ------------------------------------------------------------------ startup sync
+    async def startup_sync(self) -> None:
+        """After (re)connecting: discover threads created while offline, then gap-fill every
+        watched channel from its high-water mark and mark it in sync."""
+        watched = await self.db.list_watched()
+        for w in watched:
+            if w.parent_id is None:
+                parent = self.get_channel(w.channel_id)
+                if parent is not None:
+                    try:
+                        await self.discover_threads(parent)
+                    except Exception:
+                        log.exception("thread discovery failed for %s", w.channel_id)
+        for w in await self.db.list_watched():
+            await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+
+    async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
+        n = 0
+        if not archived and kind != "forum":
+            try:
+                n = await gap_fill(self.db, self.ingestor, channel_id, self._fetch_after)
+                if n:
+                    log.info("Gap-filled %d messages in channel %s", n, channel_id)
+            except PermissionError:
+                log.warning("No access to channel %s for gap-fill", channel_id)
+            except Exception:
+                log.exception("gap-fill failed for channel %s", channel_id)
+                return 0
+        self.ingestor.synced.add(channel_id)
+        return n
+
+    async def discover_threads(self, parent: Any) -> int:
+        """Watch threads/forum posts under ``parent`` that we haven't seen (e.g. created while
+        offline) and refresh archived flags. Returns the number of newly watched threads."""
+        since = await self.db.get_threads_synced_at(parent.id)
+        started = time.time()
+        known = {t.channel_id: t for t in await self.db.list_threads(parent.id)}
+        found: dict[int, Any] = {t.id: t for t in getattr(parent, "threads", [])}
+        cutoff = since - 86400 if since else None
+        for private in (False, True):
+            try:
+                async for t in parent.archived_threads(limit=None, private=private):
+                    found[t.id] = t
+                    ts = getattr(t, "archive_timestamp", None)
+                    if cutoff is not None and ts is not None and ts.timestamp() < cutoff:
+                        break
+            except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError):
+                continue
+        new = 0
+        for t in found.values():
+            k = known.get(t.id)
+            if k is None:
+                if await self.ingestor.watch_thread(t):
+                    new += 1
+            elif k.archived != bool(t.archived):
+                await self.db.set_archived(t.id, bool(t.archived))
+        await self.db.set_threads_synced_at(parent.id, started)
+        return new
+
+    async def _on_thread_watched(self, thread: Any) -> None:
+        """Every newly watched thread gets an import job (cheap for brand-new threads)."""
+        stop_before = self._stop_before()
+        await self.db.upsert_import_job(
+            thread.id,
+            thread.guild.id,
+            thread.parent_id,
+            stop_before=stop_before,
+            notice_channel_id=None,
+        )
+        self.importer.wake()
+
+    def _stop_before(self) -> float | None:
+        if self.settings.import_full_history:
+            return None
+        return time.time() - self.settings.context_window_hours * 3600
+
+    # ------------------------------------------------------------------ ingestion events
+    async def on_message(self, message: discord.Message) -> None:
+        if message.guild is None or self.user is None:
+            return
+        recorded = await self.ingestor.channel_is_recorded(message.channel)
+        stored = await self.ingestor.on_message(message) if recorded else None
+        trusted = message.author.id in self.settings.trusted_bot_id_set
+        ref = message.reference
+        reply_to_id = ref.message_id if ref is not None else None
+        reply_author = None
+        if ref is not None and isinstance(ref.resolved, discord.Message):
+            reply_author = ref.resolved.author.id
+        decision = decide_summon(
+            content=message.content or "",
+            author_id=message.author.id,
+            author_is_bot=message.author.bot and not trusted,
+            channel_id=message.channel.id,
+            bot_user_id=self.user.id,
+            bot_role_ids=self.bot_role_ids_for(message.guild.id),
+            reply_to_id=reply_to_id,
+            reply_to_author_id=reply_author,
+            clarify=self.pipeline.clarify,
+        )
+        if not decision.summon:
+            return
+        if stored is not None and not stored.is_summon:
+            await self.db.mark_summon(stored.id)
+        if not recorded:
+            with contextlib.suppress(discord.HTTPException):
+                await message.reply(
+                    commands.NOT_WATCHED_HINT, mention_author=False, allowed_mentions=NO_MENTIONS
+                )
+            return
+        paused, _ = await self.db.get_guild_settings(message.guild.id)
+        if paused:
+            return  # paused: record, but stay silent
+        follow_up = reply_to_id is not None and (
+            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id) is not None
+        )
+        # Clarify replies and follow-ups on a verdict continue an earlier summon: no cooldown
+        # (they still count toward the daily cap).
+        ticket = await self.limiter.acquire(
+            message.guild.id,
+            message.channel.id,
+            message.author.id,
+            exempt=decision.clarify is not None or follow_up,
+        )
+        if isinstance(ticket, str):
+            with contextlib.suppress(discord.HTTPException):
+                await message.reply(ticket, mention_author=False, allowed_mentions=NO_MENTIONS)
+            return
+        if decision.clarify is not None:
+            self.pipeline.clarify.consume(message.channel.id, message.author.id, reply_to_id)
+        req = SummonRequest(
+            guild_id=message.guild.id,
+            channel_id=message.channel.id,
+            user_id=message.author.id,
+            user_name=getattr(message.author, "display_name", message.author.name),
+            text=decision.text,
+            # Both lookups are channel-scoped and simply find nothing when not applicable.
+            reply_to_id=reply_to_id,
+            reply_to_bot_message_id=reply_to_id,
+            clarified=decision.clarify is not None,
+        )
+        await self.run_summon(req, MessageProgress(message), ticket, typing_channel=message.channel)
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self.ingestor.on_raw_delete([payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        await self.ingestor.on_raw_delete(payload.message_ids)
+
+    async def on_thread_create(self, thread: discord.Thread) -> None:
+        if thread.parent_id and await self.db.is_watched(thread.parent_id):
+            await self.ingestor.watch_thread(thread)
+
+    async def on_thread_join(self, thread: discord.Thread) -> None:
+        # Bot added to a (private) thread: same as discovering it.
+        await self.on_thread_create(thread)
+
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
+        archived = (payload.data.get("thread_metadata") or {}).get("archived")
+        if archived is None:
+            return
+        await self.apply_thread_archive_state(payload.thread_id, bool(archived), payload.thread)
+
+    async def apply_thread_archive_state(
+        self, thread_id: int, archived: bool, thread: Any = None
+    ) -> None:
+        w = await self.db.get_watched(thread_id)
+        if w is None:
+            if thread is not None and not archived:
+                await self.on_thread_create(thread)
+            return
+        if w.archived == archived:
+            return
+        await self.db.set_archived(thread_id, archived)
+        if not archived and w.active:
+            self.spawn(self.sync_channel(thread_id), f"unarchive-{thread_id}")
+
+    async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if before.display_name != after.display_name or before.name != after.name:
+            await self.db.upsert_member(after.guild.id, after.id, after.name, after.display_name)
+
+    # ------------------------------------------------------------------ summons
+    async def gate(
+        self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
+    ) -> str | Ticket:
+        paused, _ = await self.db.get_guild_settings(guild_id)
+        if paused:
+            return "⏸️ Arbiter is paused in this server."
+        return await self.limiter.acquire(guild_id, channel_id, user_id, exempt=exempt)
+
+    async def run_summon(
+        self,
+        req: SummonRequest,
+        progress: MessageProgress | InteractionProgress,
+        ticket: Ticket | None,
+        *,
+        typing_channel: Any = None,
+    ) -> PipelineResult:
+        cm = typing_channel.typing() if typing_channel is not None else contextlib.nullcontext()
+        try:
+            async with cm:
+                result = await self.pipeline.run(req, progress)
+        except discord.HTTPException as exc:
+            log.warning("Discord error during summon: %s", exc.status)
+            result = PipelineResult("⚠️ Discord error, try again", "error")
+        except Exception:
+            log.exception("summon failed")
+            result = PipelineResult("⚠️ Something went wrong, try again", "error")
+        await self._deliver(req.channel_id, req.user_id, req.text, result, progress, ticket)
+        return result
+
+    async def _deliver(
+        self,
+        channel_id: int,
+        user_id: int,
+        text: str,
+        result: PipelineResult,
+        progress: MessageProgress | InteractionProgress,
+        ticket: Ticket | None,
+    ) -> None:
+        delivered = True
+        msg_id = None
+        try:
+            msg_id = await progress.final(result.text)
+        except discord.HTTPException as exc:
+            log.warning("could not deliver answer: %s", exc.status)
+            delivered = False
+        if ticket is not None:
+            # Only completed requests use quota; failures also hand the cooldown back.
+            await self.limiter.finish(ticket, ok=delivered and result.kind not in ("error", "info"))
+        if msg_id is None:
+            return
+        if result.kind == "verdict" and result.verdict_id is not None:
+            await self.db.set_verdict_message(result.verdict_id, msg_id)
+        elif result.kind == "clarify":
+            self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
+
+    async def run_interaction_summon(
+        self, interaction: discord.Interaction, req: SummonRequest, ticket: Ticket | None
+    ) -> None:
+        await self.run_summon(req, InteractionProgress(interaction), ticket)
+
+    async def run_interaction_appeal(
+        self, interaction: discord.Interaction, argument: str, ticket: Ticket | None
+    ) -> None:
+        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        progress = InteractionProgress(interaction)
+        try:
+            result = await self.pipeline.appeal(
+                interaction.guild_id,
+                interaction.channel_id,
+                interaction.user.id,
+                getattr(interaction.user, "display_name", interaction.user.name),
+                argument,
+                progress,
+            )
+        except Exception:
+            log.exception("appeal failed")
+            result = PipelineResult("⚠️ Something went wrong, try again", "error")
+        await self._deliver(
+            interaction.channel_id, interaction.user.id, argument, result, progress, ticket
+        )
+
+    # ------------------------------------------------------------------ watch / import
+    async def post_watch_notice(self, target: Any) -> int | None:
+        """Post the consent notice *in the watched channel*. Returns the id of the channel it
+        was posted in (a new post for forums), or None if that isn't possible."""
+        try:
+            if isinstance(target, discord.ForumChannel):
+                created = await target.create_thread(
+                    name="Arbiter is logging this forum",
+                    content=commands.WATCH_NOTICE,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return created.thread.id
+            if hasattr(target, "send"):
+                await target.send(commands.WATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+                return target.id
+        except discord.HTTPException as exc:
+            log.warning("cannot post watch notice in %s: %s", target.id, exc.status)
+        return None
+
+    async def watch(self, target: Any, by: int, *, notice_channel_id: int | None) -> bool:
+        """Start watching. Returns True if newly watched (False: already active)."""
+        guild = target.guild
+        previous = await self.db.get_watched(target.id)
+        if previous is not None and previous.active:
+            return False
+        if is_thread(target):
+            await self.db.watch_channel(
+                target.id,
+                guild.id,
+                kind="thread",
+                name=target.name,
+                parent_id=target.parent_id,
+                by=by,
+                archived=bool(target.archived),
+            )
+        else:
+            kind = "forum" if isinstance(target, discord.ForumChannel) else "channel"
+            await self.db.watch_channel(target.id, guild.id, kind=kind, name=target.name, by=by)
+        self.ingestor.synced.add(target.id)
+        if previous is None:
+            self.spawn(self._enqueue_imports(target, notice_channel_id), f"enqueue-{target.id}")
+        else:
+            # Re-watch after an /unwatch period: catch up from the newest stored message.
+            self.spawn(self.catch_up(target), f"rewatch-{target.id}")
+        return True
+
+    async def catch_up(self, target: Any) -> None:
+        if not is_thread(target):
+            await self.discover_threads(target)
+        ids = [target.id] + [t.channel_id for t in await self.db.list_threads(target.id)]
+        for cid in ids:
+            w = await self.db.get_watched(cid)
+            if w is None or not w.active:
+                continue
+            await self.db.upsert_import_job(
+                cid,
+                target.guild.id,
+                target.id,
+                stop_before=self._stop_before(),
+                notice_channel_id=None,
+            )  # no-op unless missing / previously skipped
+            await self.sync_channel(cid, archived=w.archived, kind=w.kind)
+        self.importer.wake()
+
+    def unwatch_local(self, channel_id: int) -> None:
+        self.ingestor.synced.discard(channel_id)
+
+    async def _enqueue_imports(self, target: Any, notice_channel_id: int | None) -> None:
+        stop_before = self._stop_before()
+        root = target.id
+        guild_id = target.guild.id
+        if not isinstance(target, discord.ForumChannel):
+            await self.db.upsert_import_job(
+                target.id,
+                guild_id,
+                root,
+                stop_before=stop_before,
+                notice_channel_id=notice_channel_id,
+            )
+            self.importer.wake()
+        if is_thread(target):
+            return
+        for thread in await self._all_threads(target):
+            # Job first (carries the notice channel), then watch (its hook is then a no-op).
+            await self.db.upsert_import_job(
+                thread.id,
+                guild_id,
+                root,
+                stop_before=stop_before,
+                notice_channel_id=notice_channel_id,
+            )
+            await self.ingestor.watch_thread(thread)
+        await self.db.set_threads_synced_at(target.id, time.time())
+        self.importer.wake()
+
+    async def _all_threads(self, channel: Any) -> list[Any]:
+        threads: dict[int, Any] = {t.id: t for t in getattr(channel, "threads", [])}
+        for private in (False, True):
+            try:
+                async for t in channel.archived_threads(limit=None, private=private):
+                    threads[t.id] = t
+            except (discord.Forbidden, discord.HTTPException, AttributeError, TypeError):
+                continue
+        return list(threads.values())
+
+    async def _resolve_channel(self, channel_id: int) -> Any:
+        ch = self.get_channel(channel_id)
+        if ch is None:
+            try:
+                ch = await self.fetch_channel(channel_id)
+            except (discord.Forbidden, discord.NotFound) as exc:
+                raise PermissionError(str(channel_id)) from exc
+        return ch
+
+    async def _fetch_page(
+        self, channel_id: int, before_id: int | None, limit: int
+    ) -> Sequence[Any]:
+        ch = await self._resolve_channel(channel_id)
+        if not hasattr(ch, "history"):
+            return []
+        before = discord.Object(before_id) if before_id else None
+        try:
+            return [m async for m in ch.history(limit=limit, before=before)]
+        except (discord.Forbidden, discord.NotFound) as exc:
+            raise PermissionError(str(channel_id)) from exc
+
+    async def _fetch_after(self, channel_id: int, after_id: int) -> AsyncIterator[Any]:
+        ch = await self._resolve_channel(channel_id)
+        if not hasattr(ch, "history"):
+            return
+        try:
+            async for m in ch.history(
+                limit=None, after=discord.Object(after_id), oldest_first=True
+            ):
+                yield m
+        except discord.Forbidden as exc:
+            raise PermissionError(str(channel_id)) from exc
+
+    async def _import_finished(self, job: ImportJob) -> None:
+        done, total, oldest = await root_import_finished(self.db, job.root_id)
+        if not done:
+            return
+        jobs = await self.db.list_import_jobs(root_id=job.root_id)
+        notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
+        if not notice_ids:
+            return  # already announced, or a background (startup/thread) import
+        await self.db.clear_import_notice(job.root_id)  # persist: announce once
+        text = import_notice(total, oldest, self.settings.tz)
+        log.info("Import finished for root %s: %d messages", job.root_id, total)
+        ch = self.get_channel(min(notice_ids))
+        if ch is not None and hasattr(ch, "send"):
+            with contextlib.suppress(discord.HTTPException):
+                await ch.send(text, allowed_mentions=NO_MENTIONS)
+
+    # ------------------------------------------------------------------ text for commands
+    def version_text(self) -> str:
+        version, commit = build_info()
+        return commands.version_text(
+            version, commit, self.settings.llm_model, self.settings.effective_selector_model
+        )
+
+    async def cached_count(self, channel_id: int, ttl: float = COUNT_CACHE_TTL) -> int:
+        now = time.monotonic()
+        hit = self._count_cache.get(channel_id)
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+        n = await self.db.count_messages(channel_id)
+        self._count_cache[channel_id] = (now, n)
+        return n
+
+    async def status_text(self, guild: discord.Guild) -> str:
+        paused, _ = await self.db.get_guild_settings(guild.id)
+        rows = []
+        for w in await self.db.list_watched(guild.id):
+            ch = guild.get_channel_or_thread(w.channel_id)
+            name = f"#{ch.name}" if ch is not None else f"#{w.name or w.channel_id}"
+            rows.append(
+                (
+                    w,
+                    name,
+                    await self.cached_count(w.channel_id),
+                    await self.db.get_import_job(w.channel_id),
+                )
+            )
+        return commands.status_text(
+            paused=paused,
+            limits_enabled=self.settings.limits_enabled,
+            usage=await self.db.usage_today(guild.id),
+            cap=await self.limiter.daily_cap(guild.id),
+            model=self.settings.llm_model,
+            selector_model=self.settings.effective_selector_model,
+            channels=rows,
+            tz=self.settings.tz,
+        )
+
+
+def prune_backups(backup_dir: Path, keep: int) -> list[Path]:
+    """Delete all but the newest ``keep`` backups; returns removed paths."""
+    backups = sorted(backup_dir.glob("arbiter-*.sqlite3"))
+    removed = backups[:-keep] if keep > 0 else []
+    for old in removed:
+        with contextlib.suppress(OSError):
+            old.unlink()
+    return removed
+
+
+async def run_backup(db: Database, backup_dir: Path, keep: int = 7) -> Path:
+    """`.backup` to the data volume (stepwise, separate connection), keep ``keep`` files."""
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    dest = backup_dir / f"arbiter-{stamp}.sqlite3"
+    await db.backup_to(str(dest))
+    await asyncio.to_thread(prune_backups, backup_dir, keep)
+    return dest

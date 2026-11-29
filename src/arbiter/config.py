@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Pinned exact OpenRouter id (verified against https://openrouter.ai/api/v1/models at build time).
+# "DeepSeek V4.1 Flash 1017" is the 2026-10-17 snapshot served by DeepSeek as `deepseek-flash`.
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+DEFAULT_PROVIDER_PREFS = '{"data_collection": "deny"}'
 
 
 class Settings(BaseSettings):
@@ -16,14 +25,14 @@ class Settings(BaseSettings):
 
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_api_key: SecretStr
-    # Exact DeepSeek "flash" id is pinned and verified on OpenRouter at build time.
-    llm_model: str = ""
+    llm_model: str = DEFAULT_MODEL
 
     selector_base_url: str | None = None
     selector_api_key: SecretStr | None = None
     selector_model: str | None = None
 
-    openrouter_provider_prefs: str = '{"data_collection": "deny"}'
+    # Empty means the default (deny data collection); "{}" sends no provider preferences.
+    openrouter_provider_prefs: str = DEFAULT_PROVIDER_PREFS
     llm_timeout_seconds: float = 30
 
     context_window_hours: int = 24
@@ -42,6 +51,50 @@ class Settings(BaseSettings):
     db_path: str = "/data/arbiter.sqlite3"
     log_level: str = "INFO"
 
+    # --- additions beyond SPEC §5 (all optional) ---
+    # Timezone used when rendering HH:MM timestamps for the model and in answers.
+    display_timezone: str = "UTC"
+    # Heartbeat file touched by the bot and checked by `python -m arbiter.healthcheck`.
+    heartbeat_path: str | None = None
+    # Comma-separated bot user ids whose messages are treated like human ones (integration
+    # tester bot). Empty in production.
+    trusted_bot_ids: str = ""
+    backup_keep: int = 7
+
+    @field_validator(
+        "dev_guild_id",
+        "selector_base_url",
+        "selector_api_key",
+        "selector_model",
+        "heartbeat_path",
+        mode="before",
+    )
+    @classmethod
+    def _empty_is_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @field_validator("display_timezone")
+    @classmethod
+    def _valid_tz(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone {v!r}") from exc
+        return v
+
+    @field_validator("openrouter_provider_prefs")
+    @classmethod
+    def _valid_prefs(cls, v: str) -> str:
+        if not v.strip():
+            # Compose passes unset variables as "": never silently drop data-collection deny.
+            return DEFAULT_PROVIDER_PREFS
+        parsed = json.loads(v)
+        if not isinstance(parsed, dict):
+            raise ValueError("OPENROUTER_PROVIDER_PREFS must be a JSON object")
+        return v
+
     @property
     def effective_selector_base_url(self) -> str:
         return self.selector_base_url or self.llm_base_url
@@ -53,6 +106,30 @@ class Settings(BaseSettings):
     @property
     def effective_selector_model(self) -> str:
         return self.selector_model or self.llm_model
+
+    @property
+    def provider_prefs(self) -> dict[str, Any]:
+        return json.loads(self.openrouter_provider_prefs)
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.display_timezone)
+
+    @property
+    def effective_heartbeat_path(self) -> Path:
+        return Path(self.heartbeat_path or default_heartbeat_path(self.db_path))
+
+    @property
+    def backup_dir(self) -> Path:
+        return Path(self.db_path).parent / "backups"
+
+    @property
+    def trusted_bot_id_set(self) -> frozenset[int]:
+        return frozenset(int(x) for x in self.trusted_bot_ids.replace(" ", "").split(",") if x)
+
+
+def default_heartbeat_path(db_path: str) -> str:
+    return str(Path(db_path).parent / "heartbeat")
 
 
 def build_info() -> tuple[str, str]:
