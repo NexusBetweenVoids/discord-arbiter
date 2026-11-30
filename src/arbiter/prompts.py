@@ -345,7 +345,8 @@ Respond with ONE JSON object and nothing else:
 ARBITER_ALIAS_DUTIES = """\
 ALIAS DUTIES (trailer only, never mention them in the reply): "alias_review" maps user keys
 (u1 …) to members and lists "candidate_aliases" (guesses that a nickname means a member).
-Report in the trailer as "aliases":{"confirm":[{"alias":"Al","user":"u1"}],"reject":[],\
+Report them as "aliases" in the SAME one-line trailer object (never a second trailer line):
+"aliases":{"confirm":[{"alias":"Al","user":"u1"}],"reject":[],\
 "new":[{"alias":"Al","user":"u1","message_id":"3"}],"abuse":[]}
 - confirm / reject: a candidate the chat clearly uses / clearly does not use for that member.
 - new: a message clearly addresses or refers to a member by a nickname (or a member calls
@@ -357,6 +358,13 @@ TRAILER_IDS = """\
 Last line: a compact one-line JSON trailer with the short ids you based this on (a run of
 consecutive ids may be one string "a-b"), exactly like:
 {"ids":[<short ids>]}
+Do not pretty-print or fence the header or the trailer."""
+TRAILER_IDS_ALIASES = """\
+Last line: ONE compact one-line JSON trailer with the short ids you based this on (a run of
+consecutive ids may be one string "a-b") and, when ALIAS DUTIES have something to report,
+"aliases" in the same object, exactly like:
+{"ids":[3],"aliases":{"confirm":[],"reject":[],"new":[{"alias":"Al","user":"u1","message_id":"3"}],\
+"abuse":[]}}
 Do not pretty-print or fence the header or the trailer."""
 TRAILER_ALIASES = """\
 Last line, only if ALIAS DUTIES have something to report: a compact one-line JSON trailer
@@ -385,7 +393,10 @@ def arbiter_system(
     trailer request, then add-ons. ``want_ids`` asks for the {"ids": …} trailer (only useful
     when the reply may become a verdict on the selector-skip path); ``alias_duties`` adds the
     selector's alias duties (skip path)."""
-    trailer = TRAILER_IDS if want_ids else TRAILER_ALIASES if alias_duties else TRAILER_NONE
+    if want_ids:
+        trailer = TRAILER_IDS_ALIASES if alias_duties else TRAILER_IDS
+    else:
+        trailer = TRAILER_ALIASES if alias_duties else TRAILER_NONE
     parts = [_mode_prompt(mode), f"Reply text limit: {limit_text(mode)}.\n{trailer}"]
     if not verdicts_enabled and mode in ("auto", "verdict", "question"):
         parts.append(ARBITER_NO_VERDICTS)

@@ -603,15 +603,16 @@ class Pipeline:
         ]
         out: SelectorOutput | None = None
         raw = ""
+        # The retry (reasoning off) gets twice the first attempt's effective budget, as the
+        # arbiter's does: never less than the attempt that just failed.
+        budget = output_budget(self.selector, SELECTOR_MAX_TOKENS)
         for attempt in (1, 2):
             info = CallInfo()
             try:
                 raw = await self.selector.complete(
                     messages,
                     json_mode=True,
-                    max_tokens=SELECTOR_MAX_TOKENS
-                    if attempt > 1
-                    else output_budget(self.selector, SELECTOR_MAX_TOKENS),
+                    max_tokens=budget if attempt == 1 else budget * RETRY_BUDGET_FACTOR,
                     reasoning_off=attempt > 1,
                     info=info,
                 )

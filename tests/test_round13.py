@@ -11,13 +11,14 @@ from arbiter.llm import REASONING_OFF
 from arbiter.pipeline import (
     ARBITER_MAX_TOKENS,
     REASONING_ALLOWANCE,
+    RETRY_BUDGET_FACTOR,
     SELECTOR_MAX_TOKENS,
     output_budget,
 )
 
 from .conftest import GUILD
 from .fakes.llm import FakeLLM
-from .test_pipeline import Rec, make, req, seed_dispute
+from .test_pipeline import Rec, make, req, seed_dispute, selector_reply, verdict_reply
 
 MODES = ("auto", "verdict", "question", "tldr", "summary", "appeal", "recall")
 
@@ -57,7 +58,12 @@ def test_fact_check_rule_is_in_judging_prompts():
 
 def test_trailer_variants():
     ids = prompts.arbiter_system("auto", want_ids=True, alias_duties=True)
-    assert '{"ids":[<short ids>]}' in ids and "ALIAS DUTIES" in ids
+    # one combined trailer line: ids and aliases in the same object
+    assert prompts.TRAILER_IDS_ALIASES in ids and "ALIAS DUTIES" in ids
+    assert '{"ids":[3],"aliases":{' in ids and "never a second trailer line" in ids
+    assert '{"ids":[<short ids>]}' not in ids
+    plain = prompts.arbiter_system("auto", want_ids=True)
+    assert '{"ids":[<short ids>]}' in plain and "aliases" not in plain
     alias_only = prompts.arbiter_system("tldr", want_ids=False, alias_duties=True)
     assert '{"ids"' not in alias_only and '{"aliases":{…}}' in alias_only
     assert "ALIAS DUTIES" in alias_only
@@ -88,7 +94,7 @@ async def test_auto_skip_path_still_asks_for_ids(db, clock):
     arb = FakeLLM(['{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fair.\n{"ids":["1-2"]}'])
     r = await make(db, clock, arbiter=arb).run(req(), Rec())
     assert r.kind == "verdict"
-    assert '{"ids":[<short ids>]}' in arb.calls[0]["messages"][0]["content"]
+    assert prompts.TRAILER_IDS_ALIASES in arb.calls[0]["messages"][0]["content"]
     assert arb.calls[0]["max_tokens"] <= 2 * ARBITER_MAX_TOKENS
 
 
@@ -132,3 +138,31 @@ def test_based_relaxes_the_fact_check_and_other_personalities_keep_it():
     stable, fragment = prompts.split_cacheable(verdict)
     assert stable == prompts.arbiter_system("verdict")
     assert fragment == prompts.PERSONALITY_FRAGMENTS["based"]
+
+
+async def test_selector_retry_doubles_the_first_attempts_effective_budget(db, clock):
+    """With reasoning on, attempt 1 is SELECTOR_MAX_TOKENS + the allowance; the retry
+    (reasoning off) gets RETRY_BUDGET_FACTOR times that, never less than attempt 1."""
+
+    class Reasoning(FakeLLM):
+        reasoning = {"effort": "low", "exclude": True}  # noqa: RUF012
+
+    await seed_dispute(db, n_filler=150)
+    sel = Reasoning(["not json at all", selector_reply(ids=("1", "2"))])
+    r = await make(db, clock, sel, FakeLLM([verdict_reply()]), selector_skip_tokens=10).run(
+        req(), Rec()
+    )
+    assert r.kind == "verdict" and len(sel.calls) == 2
+    first, retry = sel.calls
+    assert first["max_tokens"] == SELECTOR_MAX_TOKENS + REASONING_ALLOWANCE
+    assert retry["reasoning_off"] is True
+    assert retry["max_tokens"] == RETRY_BUDGET_FACTOR * first["max_tokens"]
+    # Reasoning off: no allowance, and the retry still doubles.
+    sel2 = FakeLLM(["nope", selector_reply(ids=("1", "2"))])
+    await make(db, clock, sel2, FakeLLM([verdict_reply()]), selector_skip_tokens=10).run(
+        req("judge it again"), Rec()
+    )
+    assert [c["max_tokens"] for c in sel2.calls] == [
+        SELECTOR_MAX_TOKENS,
+        RETRY_BUDGET_FACTOR * SELECTOR_MAX_TOKENS,
+    ]

@@ -210,9 +210,7 @@ def test_split_cacheable_separates_personality_fragment():
 # ---------------------------------------------------------------- pipeline composition
 def _old_system(mode: str, *, skip: bool, cfg_reason: bool = False, cfg_links: bool = False):
     """The arbiter system prompt exactly as it was built before personalities existed."""
-    s = prompts.arbiter_system(mode, want_ids=skip)
-    if skip:
-        s += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
+    s = prompts.arbiter_system(mode, want_ids=skip, alias_duties=skip)
     if cfg_links and mode in ("auto", "verdict"):
         s += "\n\n" + evidence.KEY_PROMPT
     if cfg_reason and mode in ("auto", "verdict"):
