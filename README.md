@@ -43,7 +43,7 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
   "(already ruled)". Each party of a verdict may `/appeal` once; the appeal ruling is final.
 - **Has a personality** (per server, `/arbiter personality`): `neutral` (the original terse
-  referee), `spicy` (blunt gamer banter), `roast` (spicy + roasts the loser) or `based` (roast +
+  referee), `spicy` (blunt, dry wit), `roast` (spicy + roasts the loser) or `based` (roast +
   may rule on vibes over facts — and says so).
 - **Learns nicknames** per server ("Al" = Alice) without extra AI calls; admins can correct
   them with `/alias`.
@@ -60,7 +60,8 @@ Images: `ghcr.io/nexusbetweenvoids/discord-arbiter` (multi-arch, signed; tags `m
 `main`.
 
 1. Set up the Discord application ([Discord setup](#discord-setup)) and get an
-   [OpenRouter](https://openrouter.ai) (or other OpenAI-compatible) API key.
+   [OpenRouter](https://openrouter.ai) (or other OpenAI-compatible) API key, or an
+   [Anthropic API](https://platform.claude.com) key for `LLM_PROVIDER=anthropic`.
 2. Create the data folder, owned by the container's non-root uid **10001**:
 
    ```sh
@@ -68,7 +69,8 @@ Images: `ghcr.io/nexusbetweenvoids/discord-arbiter` (multi-arch, signed; tags `m
    ```
 
 3. Deploy [deploy/compose.yaml](deploy/compose.yaml) with at least `ARBITER_TAG`,
-   `DISCORD_TOKEN` and `LLM_API_KEY` set:
+   `DISCORD_TOKEN` and `LLM_API_KEY` set (or `LLM_PROVIDER=anthropic` and
+   `ANTHROPIC_API_KEY`):
 
    ```sh
    cd deploy && cp ../.env.example .env   # fill in ARBITER_TAG, DISCORD_TOKEN, LLM_API_KEY
@@ -111,9 +113,10 @@ The container runs as uid 10001 with a read-only root filesystem, no capabilitie
 ## Configuration
 
 Settings come from the environment (or a `.env` file next to the process; see
-[.env.example](.env.example)). Empty values mean the default. Only `DISCORD_TOKEN` and
-`LLM_API_KEY` are required. An invalid value stops the bot at start with exit code 2 and the
-name of the offending setting (never its value).
+[.env.example](.env.example)). Empty values mean the default. Only `DISCORD_TOKEN` and the
+provider's key are required: `LLM_API_KEY` with `LLM_PROVIDER=openrouter` (the default),
+`ANTHROPIC_API_KEY` with `LLM_PROVIDER=anthropic`. An invalid value stops the bot at start with
+exit code 2 and the name of the offending setting (never its value).
 
 ### Discord and AI provider
 
@@ -122,14 +125,35 @@ name of the offending setting (never its value).
 | `DISCORD_TOKEN` | required | Bot token |
 | `DEV_GUILD_ID` | empty | Register slash commands in this server only (instant); empty = global |
 | `WELCOME_MESSAGE` | `false` | Post one ≤ 4-line, ping-free welcome per server (what is stored and for how long, how to summon, `/arbiter pause`): when the bot joins (system channel, else the first channel it can post in) or, failing that, on the server's first `/watch` (in that channel). Remembered in the `meta` table, so never twice |
-| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call |
-| `LLM_API_KEY` | required | Key for `LLM_BASE_URL` |
-| `LLM_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | Arbiter model (pinned snapshot of DeepSeek V4.1 Flash) |
-| `SELECTOR_BASE_URL` | empty | Selector / recall-planner endpoint; empty = `LLM_BASE_URL` |
-| `SELECTOR_API_KEY` | empty | Selector key; empty = `LLM_API_KEY` |
-| `SELECTOR_MODEL` | empty | Selector model; empty = `LLM_MODEL` |
+| `LLM_PROVIDER` | `openrouter` | `openrouter`: any OpenAI-compatible endpoint at `LLM_BASE_URL` (OpenRouter by default). `anthropic`: the Anthropic API directly through the official `anthropic` SDK ([Anthropic provider](#anthropic-provider)); the selector and the fallback model use it too |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call (`openrouter` only) |
+| `LLM_API_KEY` | empty | Key for `LLM_BASE_URL`; required with `LLM_PROVIDER=openrouter` |
+| `ANTHROPIC_API_KEY` | empty | Anthropic API key; required with `LLM_PROVIDER=anthropic` |
+| `LLM_MODEL` | empty | Arbiter model; empty = `deepseek/deepseek-v4.1-flash-1017` (`openrouter`, a pinned snapshot of DeepSeek V4.1 Flash) or `claude-opus-5-5` (`anthropic`). With `anthropic` an OpenRouter-style `vendor/model` id is a config error |
+| `LLM_EFFORT` | `low` | `anthropic` only: `output_config.effort` of the arbiter call and the fallback: `low`, `medium`, `high`, `xhigh`, `max`. `low` keeps replies fast (chat bot); `medium` is better quality but slower |
+| `SELECTOR_BASE_URL` | empty | Selector / recall-planner endpoint; empty = `LLM_BASE_URL` (`openrouter` only) |
+| `SELECTOR_API_KEY` | empty | Selector key; empty = `LLM_API_KEY` (`openrouter` only) |
+| `SELECTOR_MODEL` | empty | Selector model; empty = `LLM_MODEL` (e.g. `claude-haiku-5-5` for a cheaper, faster selector) |
+| `SELECTOR_EFFORT` | empty | `anthropic` only: effort of the selector / recall planner; empty = `LLM_EFFORT` |
 | `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` | OpenRouter `provider` routing object (JSON). Empty = the default; `{}` = send none. Sent only to `LLM_BASE_URL` and OpenRouter URLs |
-| `LLM_REASONING` | `off` | OpenRouter `reasoning` control for both calls: `off`, `minimal`/`low`/`medium`/`high`, a reasoning-token cap (e.g. `512`), or `default` (send nothing). Reasoning tokens count against each call's output budget; models with mandatory reasoning need `minimal` or a cap |
+| `LLM_REASONING` | `off` | OpenRouter `reasoning` control for both calls: `off`, `minimal`/`low`/`medium`/`high`, a reasoning-token cap (e.g. `512`), or `default` (send nothing). Reasoning tokens count against each call's output budget; models with mandatory reasoning need `minimal` or a cap. Ignored with `anthropic` (use `LLM_EFFORT`) |
+
+#### Anthropic provider
+
+`LLM_PROVIDER=anthropic` calls the Anthropic Messages API with the official SDK
+(`AsyncAnthropic`), never through an OpenAI-compatible shim. Recommended models:
+`claude-opus-5-5` (the default), `claude-sonnet-5-5`, `claude-haiku-5-5` (exact ids, no date
+suffix). Every request sets `output_config.effort` explicitly (`LLM_EFFORT` / `SELECTOR_EFFORT`)
+and sends no `temperature`/`top_p`/`top_k` and no `thinking` field: these models think
+adaptively, thinking can't be disabled, and only text reaches Discord. The stable system prompt
+is sent first with a prompt-cache breakpoint; a server's personality comes after it, so all
+servers share the cached prefix (the summon log line's `cached_tokens` counts cache reads).
+`claude-opus-5-5` and `claude-sonnet-5-5` requests opt in to Anthropic's server-side refusal
+fallback (`fallbacks: "default"`); `claude-haiku-5-5` has none. A refusal that still comes back
+is a one-line error in Discord. Cost is computed from the response's token usage with a price
+table for these three models (another model id: cost unknown, nothing breaks). Retries, the
+deadlines, the circuit breaker and `LLM_FALLBACK_MODEL` (another Claude model) work exactly as
+with OpenRouter; the SDK's own retries are off.
 
 ### Resilience
 
@@ -139,8 +163,8 @@ name of the offending setting (never its value).
 | `SELECTOR_TIMEOUT_SECONDS` | `10` | Idle timeout of the selector / recall planner (no HTTP retries; the pipeline retries once, then falls back) |
 | `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget. The selector gets max(30 s, 3 × its timeout) |
 | `LLM_FALLBACK_MODEL` | empty | Fallback model for the arbiter call on provider-side failures (5xx, 429, 404, timeouts, unreachable); never on 400/401/403/413. Empty = off |
-| `LLM_FALLBACK_BASE_URL` | empty | Fallback endpoint; empty = `LLM_BASE_URL` |
-| `LLM_FALLBACK_API_KEY` | empty | Fallback key; empty = `LLM_API_KEY` |
+| `LLM_FALLBACK_BASE_URL` | empty | Fallback endpoint; empty = `LLM_BASE_URL` (`openrouter` only; with `anthropic` the fallback is another Claude model on the same API) |
+| `LLM_FALLBACK_API_KEY` | empty | Fallback key; empty = `LLM_API_KEY` (`openrouter` only) |
 | `LLM_FALLBACK_REASONING` | empty | Fallback's reasoning control (values as `LLM_REASONING`); empty = inherit on `LLM_BASE_URL`/OpenRouter URLs, none elsewhere |
 | `LLM_BREAKER_THRESHOLD` | `5` | Consecutive provider failures that open the circuit breaker; `0` disables it |
 | `LLM_BREAKER_WINDOW_SECONDS` | `120` | Window in which those failures must happen |
@@ -252,8 +276,9 @@ is stored in the `meta` table (no schema change).
 **Personality** (`/arbiter personality [mode]`, default `PERSONALITY_DEFAULT=neutral`) sets
 the tone of every reply in the server — verdicts, answers, tl;drs, summaries, clarifying
 questions, appeal rulings, `/recall` answers and the **Why?** reason. `neutral` is the original
-voice (its prompts are unchanged). `spicy` is blunt, confident gamer banter (slang, swearing,
-no both-sidesing); `roast` adds trash talk at the loser and a closing roast line. Both still
+voice (its prompts are unchanged). `spicy` is a sharp, dry-witted friend in the group chat:
+confident, no both-sidesing, swearing allowed, humour from what people actually said rather than
+memes or stock slang; `roast` adds a roast of the loser and a closing roast line. Both still
 pick the evidence-backed winner — only the wording changes. `based` is roast's tone and may
 pick the more based, funny or contrarian side even when it is factually wrong, but must say
 so in the verdict (e.g. "⚖️ Bob wins (factually wrong, spiritually correct)"); such verdicts

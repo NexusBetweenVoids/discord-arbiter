@@ -55,10 +55,13 @@ def load_settings() -> Settings | None:
     try:
         return Settings()  # type: ignore[call-arg]
     except ValidationError as exc:
+        # Messages only, never the input values (they may be secrets).
         problems = ", ".join(
-            f"{str(e['loc'][0]).upper()} ({e['msg']})"
-            if e["type"] != "missing"
+            str(e["msg"]).removeprefix("Value error, ")
+            if not e["loc"]
             else f"{str(e['loc'][0]).upper()} (missing)"
+            if e["type"] == "missing"
+            else f"{str(e['loc'][0]).upper()} ({e['msg']})"
             for e in exc.errors()
         )
         log.error("Invalid configuration (check .env): %s", problems)
@@ -254,9 +257,10 @@ def main() -> int:
         return EXIT_CONFIG
     logs.configure(settings.log_level, settings.log_format)
     log.info(
-        "Arbiter %s (%s) starting; model %s; log format %s",
+        "Arbiter %s (%s) starting; provider %s; model %s; log format %s",
         version,
         commit,
+        settings.llm_provider,
         settings.llm_model,
         settings.log_format,
     )

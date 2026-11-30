@@ -9,15 +9,18 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Pinned exact OpenRouter id (verified against https://openrouter.ai/api/v1/models at build time).
 # "DeepSeek V4.1 Flash 1017" is the 2026-10-17 snapshot served by DeepSeek as `deepseek-flash`.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+# LLM_PROVIDER=anthropic: the Anthropic Messages API directly (arbiter.anthropic_llm).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+PROVIDERS = ("openrouter", "anthropic")
 DEFAULT_PROVIDER_PREFS = '{"data_collection": "deny"}'
 
 
@@ -29,9 +32,20 @@ class Settings(BaseSettings):
     # One short welcome per guild (on join, or on its first /watch) — see arbiter.welcome.
     welcome_message: bool = False
 
+    # openrouter (default): any OpenAI-compatible endpoint at LLM_BASE_URL (arbiter.llm);
+    # anthropic: the Anthropic API through the official SDK (arbiter.anthropic_llm).
+    llm_provider: str = "openrouter"
     llm_base_url: str = "https://openrouter.ai/api/v1"
-    llm_api_key: SecretStr
-    llm_model: str = DEFAULT_MODEL
+    # Required with LLM_PROVIDER=openrouter (checked in _provider_settings).
+    llm_api_key: SecretStr | None = None
+    # Required with LLM_PROVIDER=anthropic.
+    anthropic_api_key: SecretStr | None = None
+    # Empty = the provider's default: DEFAULT_MODEL (openrouter) / DEFAULT_ANTHROPIC_MODEL.
+    llm_model: str = ""
+    # Anthropic only: output_config.effort for the arbiter call (and the fallback model) and for
+    # the selector / recall planner (empty = LLM_EFFORT). low | medium | high | xhigh | max.
+    llm_effort: str = "low"
+    selector_effort: str | None = None
 
     selector_base_url: str | None = None
     selector_api_key: SecretStr | None = None
@@ -140,6 +154,9 @@ class Settings(BaseSettings):
         "llm_fallback_base_url",
         "llm_fallback_api_key",
         "llm_fallback_reasoning",
+        "llm_api_key",
+        "anthropic_api_key",
+        "selector_effort",
         mode="before",
     )
     @classmethod
@@ -181,6 +198,57 @@ class Settings(BaseSettings):
         if isinstance(v, str) and not v.strip():
             return False
         return v
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _valid_provider(cls, v: Any) -> Any:
+        v = "openrouter" if v is None or not str(v).strip() else str(v).strip().lower()
+        if v not in PROVIDERS:
+            raise ValueError("LLM_PROVIDER must be openrouter or anthropic")
+        return v
+
+    @field_validator("llm_effort", mode="before")
+    @classmethod
+    def _valid_effort(cls, v: Any) -> Any:
+        from arbiter.anthropic_llm import DEFAULT_EFFORT, validate_effort
+
+        return validate_effort(None if v is None else str(v)) or DEFAULT_EFFORT
+
+    @field_validator("selector_effort")
+    @classmethod
+    def _valid_selector_effort(cls, v: str | None) -> str | None:
+        from arbiter.anthropic_llm import validate_effort
+
+        return validate_effort(v, "SELECTOR_EFFORT")
+
+    @field_validator("llm_model", mode="before")
+    @classmethod
+    def _strip_model(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+    @model_validator(mode="after")
+    def _provider_settings(self) -> Self:
+        """The provider's key must be set (its value is never echoed), and an Anthropic model id
+        must not be an OpenRouter-style ``vendor/model`` id left over from before a switch."""
+        if self.llm_provider == "anthropic":
+            if self.anthropic_api_key is None:
+                raise ValueError("LLM_PROVIDER=anthropic needs ANTHROPIC_API_KEY")
+            self.llm_model = self.llm_model or DEFAULT_ANTHROPIC_MODEL
+            for name, model in (
+                ("LLM_MODEL", self.llm_model),
+                ("SELECTOR_MODEL", self.selector_model),
+                ("LLM_FALLBACK_MODEL", self.llm_fallback_model),
+            ):
+                if model and "/" in model:
+                    raise ValueError(
+                        f"{name} looks like an OpenRouter id; LLM_PROVIDER=anthropic needs an "
+                        "Anthropic model id such as claude-opus-5-5 (or leave LLM_MODEL empty)"
+                    )
+        else:
+            if self.llm_api_key is None:
+                raise ValueError("LLM_PROVIDER=openrouter needs LLM_API_KEY")
+            self.llm_model = self.llm_model or DEFAULT_MODEL
+        return self
 
     @field_validator("db_startup_check", mode="before")
     @classmethod
@@ -289,11 +357,20 @@ class Settings(BaseSettings):
 
     @property
     def effective_selector_api_key(self) -> SecretStr:
-        return self.selector_api_key or self.llm_api_key
+        return self.selector_api_key or self.openrouter_api_key
 
     @property
     def effective_selector_model(self) -> str:
         return self.selector_model or self.llm_model
+
+    @property
+    def effective_selector_effort(self) -> str:
+        return self.selector_effort or self.llm_effort
+
+    @property
+    def openrouter_api_key(self) -> SecretStr:
+        """LLM_API_KEY (validated present with LLM_PROVIDER=openrouter)."""
+        return self.llm_api_key or SecretStr("")
 
     @property
     def effective_fallback_base_url(self) -> str:
@@ -301,7 +378,7 @@ class Settings(BaseSettings):
 
     @property
     def effective_fallback_api_key(self) -> SecretStr:
-        return self.llm_fallback_api_key or self.llm_api_key
+        return self.llm_fallback_api_key or self.openrouter_api_key
 
     def endpoint_params(
         self, base_url: str, reasoning_override: str | None = None

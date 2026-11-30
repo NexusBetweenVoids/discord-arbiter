@@ -458,16 +458,19 @@ _PERSONALITY_FACTS = """\
   choosing words. The voice never flips, softens or invents a ruling, a fact or a quote."""
 
 _PERSONALITY_SPICY = """\
-VOICE: blunt gamer/Discord banter between friends. Deliver the ruling with full confidence: no
-hedging, no "both have a point", no "it depends" when the evidence favours one side. Casual
-register and gamer slang where it fits ("skill issue", "L take", "ratio", "cope", "diff", "GG",
-"touch grass"), one or two per reply, not every line. Short, punchy sentences; one dry
-one-liner allowed. Swearing and crude humour are fine."""
+VOICE: a sharp, dry-witted friend in the group chat, not a brand trying to sound like a gamer.
+Deliver the ruling with full confidence: no hedging, no "both have a point", no "it depends"
+when the evidence favours one side. The humour comes from the specifics of this chat (what
+people actually said), deadpan understatement and precise burns, not from memes, catchphrases
+or stock internet slang. Use slang only if the chat itself uses it, mirroring their own words.
+Never explain the joke. No emoji spam. Short, plain sentences; one dry one-liner allowed.
+Swearing and crude humour are fine."""
 
 _PERSONALITY_ROAST = """\
-ROAST: also trash-talk the losing side hard: their argument, their logic, their confidence and
-them personally, like friends roasting each other in a lobby. A verdict ends with one short
-closing roast line aimed at the loser. With no loser (answers, summaries) keep the voice and
+ROAST: also roast the losing side hard: their argument, their logic, their confidence and them
+personally, the way old friends do. Aim at what they actually wrote: the claim they got wrong,
+the contradiction, the goalpost they moved. A verdict ends with one short closing roast line
+aimed at the loser. With no loser (answers, summaries) keep the voice and
 roast whoever posted the worst take, or nobody. Replies that must be one line or exact (tl;dr,
 a clarifying question, a fixed reply) get no extra line. The roast counts toward the length
 limit: cut words, never the format."""
@@ -513,3 +516,14 @@ def with_personality(system: str, personality: str) -> str:
     """``system`` with the personality fragment appended last; unchanged for "neutral"."""
     fragment = PERSONALITY_FRAGMENTS[personality]
     return f"{system}\n\n{fragment}" if fragment else system
+
+
+def split_cacheable(system: str) -> tuple[str, str]:
+    """(stable prefix, personality fragment) of a system prompt built by
+    :func:`with_personality`; the fragment is "" for neutral or any other prompt. Providers with
+    explicit prompt-cache breakpoints (Anthropic) cache the prefix, which every server shares,
+    and send the fragment after the breakpoint."""
+    for fragment in PERSONALITY_FRAGMENTS.values():
+        if fragment and system.endswith("\n\n" + fragment):
+            return system[: -len(fragment) - 2], fragment
+    return system, ""

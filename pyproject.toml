@@ -9,6 +9,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "discord.py>=2.4,<3",
     "openai>=1.50",
+    "anthropic>=2.14",  # LLM_PROVIDER=anthropic (server-side fallback params, httpx2)
     "aiosqlite>=0.20",
     "pydantic>=2.7",  # imported directly (models, validators), not only via pydantic-settings
     "pydantic-settings>=2.4",

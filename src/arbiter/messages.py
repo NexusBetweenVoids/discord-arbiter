@@ -73,6 +73,8 @@ LLM_UNREACHABLE = "⚠️ Couldn't reach the AI provider — try again."
 LLM_ERROR = "⚠️ The AI provider had an error — try again."
 LLM_UNEXPECTED = "⚠️ Something went wrong talking to the AI — try again."
 LLM_CIRCUIT_OPEN = "⚠️ The AI provider is failing right now — try again in a minute."
+# The model (or the provider's safety classifier) declined: stop_reason "refusal" (Anthropic).
+LLM_REFUSED = "⚠️ The AI declined to answer that one — try rephrasing."
 DISCORD_ERROR = "⚠️ Discord had an error — try again."
 INTERNAL_ERROR = "⚠️ Something went wrong — try again."
 NO_ANSWER = "⚠️ I couldn't come up with an answer — try rephrasing."
@@ -347,7 +349,7 @@ def catalogue() -> dict[str, str]:
         "no_record": no_record("Alice"),
         "version": version("1.0.0", "abc123def456", "m", "same"),
         "evidence_line": evidence_line("https://discord.com/channels/1/2/3"),
-        "personality_view": personality_view("spicy", "blunt gamer banter"),
+        "personality_view": personality_view("spicy", "blunt, dry wit"),
         "personality_set_ok": personality_set_ok("based", "neutral"),
         "help_text": help_text("roast"),
         "verdict_reason": verdict_reason("Kim cited the actual rule; Bob only repeated himself."),

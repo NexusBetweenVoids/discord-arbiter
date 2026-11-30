@@ -586,7 +586,9 @@ async def test_wait_unless_closed_times_out():
 
 def test_main_returns_0_on_ctrl_c(monkeypatch):
     monkeypatch.setattr(entry, "harden_process", lambda: None)
-    settings = SimpleNamespace(log_level="INFO", log_format="text", llm_model="m")
+    settings = SimpleNamespace(
+        log_level="INFO", log_format="text", llm_model="m", llm_provider="openrouter"
+    )
     monkeypatch.setattr(entry, "load_settings", lambda: settings)
     monkeypatch.setattr(entry.logs, "configure", lambda *a, **k: None)
 

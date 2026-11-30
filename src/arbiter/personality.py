@@ -25,7 +25,7 @@ CHANGED_KEY = "personality:changed:{guild_id}"
 # One-line descriptions for the slash-command choices and docs.
 DESCRIPTIONS: Final[dict[Personality, str]] = {
     "neutral": "terse referee (original)",
-    "spicy": "blunt gamer banter",
+    "spicy": "blunt, dry wit",
     "roast": "spicy + roasts the loser",
     "based": "roast + may rule on vibes",
 }

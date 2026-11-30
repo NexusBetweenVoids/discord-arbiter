@@ -5,6 +5,7 @@ every other one, only `based` may override the facts), header/trailer parsing un
 from __future__ import annotations
 
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -193,7 +194,37 @@ def test_tone_progression():
     roast = prompts.PERSONALITY_FRAGMENTS["roast"]
     assert "VOICE:" in spicy and "ROAST:" not in spicy
     assert "VOICE:" in roast and "ROAST:" in roast and "closing roast line" in roast
-    assert "skill issue" in spicy and "Swearing and crude humour are fine" in spicy
+    assert "Swearing and crude humour are fine" in spicy
+    assert "no hedging" in spicy and "full confidence" in spicy
+
+
+# Owner feedback 2026-11-30: the first voice was "a bit too cringe" (a forced gamer-slang list).
+FORCED_SLANG = ("skill issue", "L take", "ratio", "cope", "diff", "GG", "touch grass", "lobby")
+
+
+@pytest.mark.parametrize("name", ["spicy", "roast", "based"])
+def test_voice_is_dry_wit_not_forced_slang(name):
+    frag = prompts.PERSONALITY_FRAGMENTS[name]
+    flat = " ".join(frag.split())
+    for word in FORCED_SLANG:
+        assert not re.search(rf"\b{re.escape(word)}\b", frag), word
+    assert "sharp, dry-witted friend in the group chat" in flat
+    assert "not a brand trying to sound like a gamer" in flat
+    assert "specifics of this chat (what people actually said)" in flat
+    assert "deadpan understatement and precise burns" in flat
+    assert "not from memes, catchphrases" in flat
+    assert "slang only if the chat itself uses it, mirroring their own words" in flat
+    assert "Never explain the joke" in flat and "No emoji spam" in flat
+    # Still functional: format, mentions and length rules are kept in every non-neutral voice.
+    assert "No @mentions" in flat and "OUTPUT FORMAT" in flat and "length limits" in flat
+
+
+def test_split_cacheable_separates_personality_fragment():
+    base = prompts.arbiter_system("auto")
+    assert prompts.split_cacheable(base) == (base, "")
+    for name in ("spicy", "roast", "based"):
+        stable, frag = prompts.split_cacheable(prompts.with_personality(base, name))
+        assert stable == base and frag == prompts.PERSONALITY_FRAGMENTS[name]
 
 
 # ---------------------------------------------------------------- pipeline composition
@@ -297,23 +328,23 @@ async def test_header_and_trailer_parse_with_personality(db, clock, name):
     await seed_dispute(db)
     await personality.set_(db, GUILD, name)
     head = json.dumps(
-        {"kind": "verdict", "winner": "Kim", "why": "Kim brought receipts; Bob brought cope."}
+        {"kind": "verdict", "winner": "Kim", "why": "Kim brought receipts; Bob brought vibes."}
     )
-    body = "⚖️ Kim wins — skill issue, Bob. Fruit on savoury food is fine, she linked it.\nGG."
+    body = "⚖️ Kim wins — Bob's source was his uncle. Fruit on savoury food is fine, she linked it."
     arb = FakeLLM([f"{head}\n{body}\n" + json.dumps({"ids": [1, 2]})])
     r = await make(db, clock, arbiter=arb, verdict_reason=True).run(req(), Rec())
     assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins")
     assert '"ids"' not in r.text and '"kind"' not in r.text
     v = await db.last_verdict(CHAN_A)
     assert v is not None and v.winner == "Kim"
-    assert await verdict_extras.get_reason(db, v.id) == "Kim brought receipts; Bob brought cope."
+    assert await verdict_extras.get_reason(db, v.id) == "Kim brought receipts; Bob brought vibes."
 
 
 async def test_based_vibes_ruling_keeps_wink_and_header_winner(db, clock):
     await seed_dispute(db)
     await personality.set_(db, GUILD, "based")
     head = json.dumps({"kind": "verdict", "winner": "Bob"})
-    body = f"⚖️ Bob wins {WINK} — pineapple is a crime against Naples. Kim, touch grass."
+    body = f"⚖️ Bob wins {WINK} — pineapple is a crime against Naples. Kim cited a menu."
     arb = FakeLLM([f"{head}\n{body}\n" + json.dumps({"ids": [1, 2]})])
     r = await make(db, clock, arbiter=arb).run(req(), Rec())
     assert r.text.startswith(f"⚖️ Bob wins {WINK}")

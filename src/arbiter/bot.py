@@ -33,6 +33,8 @@ from arbiter import (
 )
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
+from arbiter.anthropic_llm import AnthropicClient
+from arbiter.anthropic_llm import build_clients as build_anthropic_clients
 from arbiter.config import Settings, build_info, is_openrouter
 from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, WatchedChannel, classify_sqlite_error
 from arbiter.ingest import (
@@ -133,55 +135,64 @@ class ArbiterBot(discord.Client):
         self.db = db
         self.tree = app_commands.CommandTree(self)
         self.aliases = AliasStore(db)
-        reasoning = settings.reasoning
-        self.arbiter_llm = LLMClient(
-            base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key.get_secret_value(),
-            model=settings.llm_model,
-            timeout=settings.llm_timeout_seconds,
-            provider_prefs=settings.provider_prefs,
-            reasoning=reasoning,
-            max_retries=0,  # arbiter.resilience retries (bounded, jittered, Retry-After)
-            deadline=settings.llm_deadline_seconds or None,
-            usage_accounting=is_openrouter(settings.llm_base_url),
-        )
-        same_endpoint = (
-            settings.effective_selector_base_url == settings.llm_base_url
-            and settings.effective_selector_api_key.get_secret_value()
-            == settings.llm_api_key.get_secret_value()
-        )
-        # Selector + recall planner fail fast (own timeout, no HTTP retries: the pipeline
-        # retries once and falls back). On the same endpoint it shares the arbiter's
-        # connection pool, so the selector call leaves a warm connection for the arbiter.
-        self.selector_llm = LLMClient(
-            base_url=settings.effective_selector_base_url,
-            api_key=settings.effective_selector_api_key.get_secret_value(),
-            model=settings.effective_selector_model,
-            timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
-            **settings.endpoint_params(settings.effective_selector_base_url),
-            client=self.arbiter_llm.client if same_endpoint else None,
-            max_retries=0,
-            deadline=settings.selector_deadline,
-        )
-        self.fallback_llm: LLMClient | None = None
-        if settings.llm_fallback_model:
-            fb_same = (
-                settings.effective_fallback_base_url == settings.llm_base_url
-                and settings.effective_fallback_api_key.get_secret_value()
-                == settings.llm_api_key.get_secret_value()
-            )
-            self.fallback_llm = LLMClient(
-                base_url=settings.effective_fallback_base_url,
-                api_key=settings.effective_fallback_api_key.get_secret_value(),
-                model=settings.llm_fallback_model,
+        self.arbiter_llm: LLMClient | AnthropicClient
+        self.selector_llm: LLMClient | AnthropicClient
+        self.fallback_llm: LLMClient | AnthropicClient | None = None
+        if settings.llm_provider == "anthropic":
+            # One provider, one key, one connection pool; the fallback is another Claude model.
+            clients = build_anthropic_clients(settings)
+            self.arbiter_llm, self.selector_llm = clients.arbiter, clients.selector
+            self.fallback_llm = clients.fallback
+            same_endpoint = True
+        else:
+            reasoning = settings.reasoning
+            self.arbiter_llm = LLMClient(
+                base_url=settings.llm_base_url,
+                api_key=settings.openrouter_api_key.get_secret_value(),
+                model=settings.llm_model,
                 timeout=settings.llm_timeout_seconds,
-                **settings.endpoint_params(
-                    settings.effective_fallback_base_url, settings.llm_fallback_reasoning
-                ),
-                client=self.arbiter_llm.client if fb_same else None,
-                max_retries=0,
+                provider_prefs=settings.provider_prefs,
+                reasoning=reasoning,
+                max_retries=0,  # arbiter.resilience retries (bounded, jittered, Retry-After)
                 deadline=settings.llm_deadline_seconds or None,
+                usage_accounting=is_openrouter(settings.llm_base_url),
             )
+            same_endpoint = (
+                settings.effective_selector_base_url == settings.llm_base_url
+                and settings.effective_selector_api_key.get_secret_value()
+                == settings.openrouter_api_key.get_secret_value()
+            )
+            # Selector + recall planner fail fast (own timeout, no HTTP retries: the pipeline
+            # retries once and falls back). On the same endpoint it shares the arbiter's
+            # connection pool, so the selector call leaves a warm connection for the arbiter.
+            self.selector_llm = LLMClient(
+                base_url=settings.effective_selector_base_url,
+                api_key=settings.effective_selector_api_key.get_secret_value(),
+                model=settings.effective_selector_model,
+                timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
+                **settings.endpoint_params(settings.effective_selector_base_url),
+                client=self.arbiter_llm.client if same_endpoint else None,
+                max_retries=0,
+                deadline=settings.selector_deadline,
+            )
+            if settings.llm_fallback_model:
+                fb_same = (
+                    settings.effective_fallback_base_url == settings.llm_base_url
+                    and settings.effective_fallback_api_key.get_secret_value()
+                    == settings.openrouter_api_key.get_secret_value()
+                )
+                self.fallback_llm = LLMClient(
+                    base_url=settings.effective_fallback_base_url,
+                    api_key=settings.effective_fallback_api_key.get_secret_value(),
+                    model=settings.llm_fallback_model,
+                    timeout=settings.llm_timeout_seconds,
+                    **settings.endpoint_params(
+                        settings.effective_fallback_base_url, settings.llm_fallback_reasoning
+                    ),
+                    client=self.arbiter_llm.client if fb_same else None,
+                    max_retries=0,
+                    deadline=settings.llm_deadline_seconds or None,
+                )
 
         def breaker(name: str) -> CircuitBreaker:
             return CircuitBreaker(

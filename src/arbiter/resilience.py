@@ -26,11 +26,19 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-import openai
-
 from arbiter import messages as msg
 from arbiter import telemetry
-from arbiter.llm import CallInfo, ChatMessages, ChatModel, DeadlineExceeded, LLMError, http_status
+from arbiter.llm import (
+    CONNECTION_ERRORS,
+    SDK_API_ERRORS,
+    SDK_TIMEOUT_ERRORS,
+    CallInfo,
+    ChatMessages,
+    ChatModel,
+    DeadlineExceeded,
+    LLMError,
+    http_status,
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +49,7 @@ DEFAULT_THRESHOLD = 5
 DEFAULT_WINDOW = 120.0
 DEFAULT_COOLDOWN = 60.0
 # Provider-side HTTP statuses: 404 covers OpenRouter's "model gone / no endpoints available".
+# Both providers' SDK exceptions carry ``status_code`` (Anthropic's 529 overloaded is >= 500).
 PROVIDER_STATUSES = frozenset({404, 408, 409, 425, 429})
 RETRYABLE_STATUSES = frozenset({408, 409, 425, 429})
 
@@ -62,13 +71,13 @@ def is_provider_failure(exc: BaseException) -> bool:
     if status is not None:
         return status in PROVIDER_STATUSES or status >= 500
     cause = exc.__cause__
-    if isinstance(cause, openai.APIConnectionError | TimeoutError | DeadlineExceeded):
-        return True  # incl. openai.APITimeoutError (idle timeout) and our hard deadline
+    if isinstance(cause, (*CONNECTION_ERRORS, TimeoutError, DeadlineExceeded)):
+        return True  # incl. the SDKs' APITimeoutError (idle timeout) and our hard deadline
     if exc.user_message == msg.LLM_EMPTY:
         return True
     # Garbage the SDK could not parse (APIResponseValidationError, JSON errors) is the
     # provider's fault too; anything else unexpected is more likely ours.
-    return isinstance(cause, openai.APIError | ValueError)
+    return isinstance(cause, (*SDK_API_ERRORS, ValueError))
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -79,9 +88,7 @@ def is_retryable(exc: BaseException) -> bool:
     if status is not None:
         return status in RETRYABLE_STATUSES or status >= 500
     cause = exc.__cause__
-    return isinstance(cause, openai.APIConnectionError) and not isinstance(
-        cause, openai.APITimeoutError
-    )
+    return isinstance(cause, CONNECTION_ERRORS) and not isinstance(cause, SDK_TIMEOUT_ERRORS)
 
 
 def retry_after(exc: BaseException, now: float | None = None) -> float | None:
