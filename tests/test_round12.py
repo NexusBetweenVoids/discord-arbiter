@@ -694,7 +694,7 @@ async def test_background_loops_are_supervised(bot):  # noqa: F811
     bot.sync_commands = no_sync
     bot.spawn = lambda coro, name: coro.close()
     await bot.setup_hook()
-    assert set(names) == {"heartbeat", "backup", "importer"}
+    assert set(names) == {"heartbeat", "backup", "importer", "metrics"}
 
 
 async def test_heartbeat_write_failure_logs_once(bot, caplog, tmp_path):  # noqa: F811
@@ -933,6 +933,7 @@ async def test_r4_openrouter_params_only_for_openrouter_endpoints(monkeypatch, t
     assert b.arbiter_llm._extra_body() == {
         "provider": {"data_collection": "deny"},
         "reasoning": {"effort": "high", "exclude": True},
+        "usage": {"include": True},  # round 15: OpenRouter usage accounting (usage.cost)
     }
     for c in (b.fallback_llm, b.selector_llm):
         assert c._extra_body() is None  # no provider object, no reasoning

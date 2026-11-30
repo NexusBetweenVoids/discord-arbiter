@@ -29,6 +29,7 @@ from typing import Any
 import openai
 
 from arbiter import messages as msg
+from arbiter import telemetry
 from arbiter.llm import CallInfo, ChatMessages, ChatModel, DeadlineExceeded, LLMError, http_status
 
 log = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ class CircuitOpenError(LLMError):
     """Failing fast: the provider failed repeatedly and is cooling off."""
 
     def __init__(self, retry_in: float) -> None:
-        super().__init__(msg.LLM_CIRCUIT_OPEN)
+        super().__init__(msg.LLM_CIRCUIT_OPEN, kind="circuit_open")
         self.retry_in = retry_in
 
 
@@ -137,7 +138,9 @@ class CircuitBreaker:
         self.opened_at: float | None = None
         self._probing = False
         self.trips = 0
+        self.trip_times: deque[float] = deque(maxlen=256)  # clock() of each trip (24 h stats)
         self.last_failure: str | None = None
+        self.last_failure_at: float | None = None  # clock() of last_failure
 
     @property
     def state(self) -> str:
@@ -175,6 +178,7 @@ class CircuitBreaker:
             return
         now = self.clock()
         self.last_failure = reason or self.last_failure
+        self.last_failure_at = now
         if self.opened_at is not None:
             # A failed probe (or a call that started before the circuit opened): stay open.
             if self._probing or self.state != "open":
@@ -188,6 +192,7 @@ class CircuitBreaker:
         if len(self._failures) >= self.threshold:
             self.opened_at = now
             self.trips += 1
+            self.trip_times.append(now)
             self._failures.clear()
             log.error(
                 "LLM circuit %s OPEN after %d consecutive provider failures within %.0fs "
@@ -206,6 +211,10 @@ class CircuitBreaker:
     @property
     def recent_failures(self) -> int:
         return len(self._failures)
+
+    def trips_within(self, seconds: float) -> int:
+        now = self.clock()
+        return sum(1 for t in self.trip_times if now - t <= seconds)
 
 
 @dataclass(slots=True)
@@ -266,7 +275,9 @@ class ResilientChat:
         hinted = retry_after(exc, self.wall())
         if hinted is not None:
             if hinted > MAX_RETRY_AFTER:
-                log.info("LLM %s: Retry-After %.0fs is too long; not retrying", self.name, hinted)
+                log.warning(
+                    "LLM %s: Retry-After %.0fs is too long; not retrying", self.name, hinted
+                )
                 return None
             return hinted + self.rand() * 0.25
         return backoff(attempt - 1, self.rand)
@@ -275,6 +286,7 @@ class ResilientChat:
         self.fallback_use.count += 1
         self.fallback_use.last_at = self.wall()
         self.fallback_use.last_reason = reason
+        telemetry.note_fallback(getattr(self.fallback, "model", "?"))
         log.warning(
             "LLM %s: answered by fallback model %s (primary %s: %s)",
             self.name,
@@ -318,7 +330,7 @@ class ResilientChat:
                         attempt += 1
                         delay = await self._retry_delay(exc, attempt)
                         if delay is not None:
-                            log.info(
+                            log.warning(
                                 "LLM %s %s: %s; retry %d in %.1fs",
                                 self.name,
                                 client.model,
@@ -386,7 +398,7 @@ class ResilientChat:
                         attempt += 1
                         delay = await self._retry_delay(exc, attempt)
                         if delay is not None:
-                            log.info(
+                            log.warning(
                                 "LLM %s %s: %s; retry %d in %.1fs",
                                 self.name,
                                 client.model,
@@ -441,6 +453,32 @@ class ResilientChat:
                 f"(last {_ago(now - use.last_at)} ago)"
             )
         return f"LLM: {' · '.join(parts)}" if parts else ""
+
+    def status_line(self, now: float | None = None, recent: float = 86400.0) -> str:
+        """Always one line for /arbiter status: breaker state, trips and last provider
+        error in the last 24 h, and the fallback model (configured / used)."""
+        now = self.wall() if now is None else now
+        degraded = self.health_line(now, recent)
+        parts = [degraded.removeprefix("LLM: ")] if degraded else ["✓ ok"]
+        trips = sum(b.trips_within(recent) for _, b, _ in self._targets())
+        if trips:
+            parts.append(f"breaker tripped {trips}× in 24 h")
+        last = max(
+            (b for _, b, _ in self._targets() if b.last_failure_at is not None),
+            key=lambda b: b.last_failure_at or 0.0,
+            default=None,
+        )
+        if last is not None and last.last_failure_at is not None:
+            age = last.clock() - last.last_failure_at
+            if age <= recent:
+                parts.append(f"last error {last.last_failure or '?'} ({_ago(age)} ago)")
+        if self.fallback is None:
+            parts.append("no fallback")
+        elif not (
+            self.fallback_use.last_at is not None and now - self.fallback_use.last_at <= recent
+        ):
+            parts.append(f"fallback `{self.fallback.model}` unused")
+        return "LLM: " + " · ".join(parts)
 
 
 def _reason(exc: BaseException | None) -> str:

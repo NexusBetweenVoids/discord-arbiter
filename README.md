@@ -75,7 +75,7 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 | `/alias set member alias` / `/alias remove member alias` | yourself; Manage Server for others | Manual alias correction |
 | `/alias ignore word` | Manage Server | Never treat a word as a nickname |
 | `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
-| `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused, last backup, DB/WAL size, free disk |
+| `/arbiter status` | Manage Server (ephemeral) | Version/uptime, gateway latency, usage/cap, 24 h summons/latency, tokens & cost today/7 d, LLM + DB health, last backup/maintenance, DB/WAL size, free disk, watched channels + import progress ([Operations](#arbiter-status)) |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`, 1000); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
 | `/arbiter pause` / `/arbiter resume` | Manage Server (public confirmation) | Stop/resume answering in this server (still records) |
 | `/arbiter verdicts on\|off` | Manage Server (public confirmation) | Per-channel no-verdicts mode |
@@ -110,6 +110,7 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `LLM_FALLBACK_MODEL` | empty (off) |
 | `LLM_BREAKER_THRESHOLD` / `_WINDOW_SECONDS` / `_COOLDOWN_SECONDS` | 5 / 120 / 60 |
 | `DB_STARTUP_CHECK` | `quick` |
+| `LOG_LEVEL` / `LOG_FORMAT` | `INFO` / `text` (`json`: one object per line, see [Operations](#operations)) |
 
 **Selector skip rule.** The selector call *runs* when the candidate window has more than
 `SELECTOR_SKIP_MESSAGES` (100) messages **or** more than `SELECTOR_SKIP_TOKENS` (10 000) tokens
@@ -186,7 +187,9 @@ Every external call is bounded; failures end in one line for the user, never a h
   `(BACKUP_KEEP + 1) × database size` plus one copy per schema upgrade and per restore.
 - Nothing is sent to the AI except during a summon/command. The selector sees the candidate
   window (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages.
-- No message content is logged at INFO level.
+- No message content, member names or channel names are logged, at any level (DEBUG adds
+  per-call token counts and timings only; the HTTP/SQL/gateway libraries stay at INFO even
+  with `LOG_LEVEL=DEBUG`). See [Operations](#operations).
 
 ## Discord application setup
 
@@ -320,6 +323,84 @@ docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/
 docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
 docker exec discord-arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
 ```
+
+## Operations
+
+### Logs
+
+One logger per module (`arbiter.<module>`), written to stderr (`docker logs`). Levels:
+**DEBUG** detail (each LLM call's tokens/finish reason, per-channel gap-fill), **INFO**
+lifecycle (start, login, command sync, backups, maintenance, migrations) plus exactly **one
+`summon` line per summon/command**, **WARNING** degraded but working (LLM retry/fallback,
+selector fallback, failed copy), **ERROR** needs attention (auth failure, circuit open, backup
+failed, storage errors). Identical WARNING/ERROR lines within 60 s are collapsed: the next one
+after the minute says `(N similar suppressed)`.
+
+`LOG_FORMAT=text` (default): `2026-11-30 01:29:07,865 INFO arbiter.telemetry: summon …`.
+`LOG_FORMAT=json`: one JSON object per line with `ts` (UTC ISO 8601), `level`, `logger`, `msg`,
+any structured fields and `exc` (traceback) — e.g. for Loki/Vector/`jq`.
+
+The summon line (logger `arbiter.telemetry`) is the single source for the metrics below:
+
+```
+summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `verdict`, `question`, `tldr`, `summary`, `recall`, `appeal`, `clarify` (Arbiter asked back), `follow-up` (question about an earlier verdict). For refusals: what was asked for |
+| `path` | `skip` (window went straight to the arbiter), `selector`, `rejudge` (reply to a verdict: its messages are reused), `cached` (an earlier verdict on the same messages), `direct` (`/recall`, `/appeal`), `none` (refused before any work) |
+| `guild`, `channel` | ids only — never names or content |
+| `window_msgs`, `window_tokens` | candidate window (recall: excerpts found; appeal: messages re-read) |
+| `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon incl. delivery (ms from the start of the summon) |
+| `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over every LLM call of the summon (selector, retries, arbiter) |
+| `cost` | USD, when the provider reports it (OpenRouter `usage.cost`; `-` otherwise) |
+| `model`, `fallback`, `llm_calls` | model that answered, whether `LLM_FALLBACK_MODEL` did, number of calls |
+| `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
+
+Requests to OpenRouter URLs carry `usage: {"include": true}` (usage accounting) so the
+response reports `usage.cost`; other endpoints never get that field.
+
+### `/arbiter status`
+
+Ephemeral, Manage Server only. A compact block; lines without anything to say are left out:
+
+```
+**Arbiter status** · ▶️ active · limits on · v0.1.0 (abc1234) · up 3 h 05 min
+Usage today: 37/200 · model `deepseek/deepseek-v4.1-flash-1017`
+Gateway 87 ms · watching 3 channel(s) + 12 thread(s) · here: watched
+Summons 24 h: 30 (verdict 6, question 6, tldr 6, summary 6) · 28 ok · ⚠️ 1 failed (llm_timeout 1) · 1 refused · 1 via fallback · verdict cache 2/6
+Latency p50/p95: 5.2 s / 7.2 s · first token 1.5 s / 2.0 s
+Tokens today: 270k in (44% cached) / 9.0k out · $0.03 · 7 d: 1.9M in (41% cached) / 61k out · $0.21
+LLM: ✓ ok · last error HTTP 503 (2 h ago) · fallback `other/model` unused
+DB: ✓ writes ok
+Last backup: 2026-11-30 03:00 UTC ✓ 12.3 MB · copy ✓ · maintenance 11-30 03:00 UTC ✓
+Storage: DB 1.2 GB (+WAL 3.1 MB) · 412,345 msgs · free 50.0 GB (42%)
+• #general: 400,000 msgs
+• 🔒 (a channel you can't view): 12,000 msgs · verdicts off
+• 12 threads/posts: 345 msgs
+```
+
+- **Header**: paused/active, limits, version (commit) and uptime.
+- **Usage today**: this server's summons against its daily cap (`/arbiter cap`), models.
+- **Gateway** heartbeat latency, watched channels/threads, and the state of the channel the
+  command ran in.
+- **Summons 24 h** (this server, in memory, last 24 h, at most 5000 events): by kind and
+  outcome, top error kinds, answers by the fallback model, verdict-cache hits / verdicts.
+  **Latency** p50/p95 of successful summons (total and time to first token).
+- **Tokens** today and over 7 days (UTC days, this server): prompt (share served from the
+  provider's prompt cache) / completion tokens and cost when reported. Persisted as daily
+  rollups (table `metrics_daily`, schema v7, written every minute and on shutdown, kept 400
+  days), so they survive restarts.
+- **LLM**: circuit breaker state (`✓ ok`, `⚠️ provider failing — fast-fail for Ns more`,
+  `recovering`), breaker trips and the last provider error in 24 h, fallback model state.
+- **DB**: `✓ writes ok` or the storage problem (full / read-only / I/O) since when.
+- **Backup / maintenance / storage** as before ([Backups & restore](#backups--restore)).
+- **Channels**: the first 5 watched channels by name, the rest counted. Channels the invoking
+  admin can't view are listed without their name.
+
+The Docker healthcheck is unchanged: `python -m arbiter.healthcheck` only checks that the
+heartbeat file is fresh (the bot is connected to the gateway).
 
 ## Development
 

@@ -42,6 +42,22 @@ class Ticket:
 PRUNE_AT = 4096
 
 
+class Refusal(str):
+    """A refusal line for the user (still a plain ``str``) with a short ``reason`` code for
+    the summon log line / metrics: cooldown, channel_cooldown, daily_cap, paused."""
+
+    reason: str
+
+    def __new__(cls, text: str, reason: str) -> Refusal:
+        obj = super().__new__(cls, text)
+        obj.reason = reason
+        return obj
+
+
+def refusal_reason(value: object, default: str = "refused") -> str:
+    return getattr(value, "reason", None) or default
+
+
 class Limiter:
     """Cooldowns are in memory (reset on restart is fine); daily counts live in SQLite."""
 
@@ -70,10 +86,10 @@ class Limiter:
         if self.cfg.enabled and not exempt:
             if prev_user is not None and now - prev_user < self.cfg.user_cooldown:
                 wait = math.ceil(self.cfg.user_cooldown - (now - prev_user))
-                return msg.cooldown_user(wait)
+                return Refusal(msg.cooldown_user(wait), "cooldown")
             if prev_chan is not None and now - prev_chan < self.cfg.channel_cooldown:
                 wait = math.ceil(self.cfg.channel_cooldown - (now - prev_chan))
-                return msg.cooldown_channel(wait)
+                return Refusal(msg.cooldown_channel(wait), "channel_cooldown")
         self._prune(now)
         if not exempt:
             # Exempt summons (clarify replies, verdict follow-ups, appeals) continue an earlier
@@ -115,7 +131,7 @@ class Limiter:
                 # In-flight requests count as used (this refused one is not); never shown
                 # above the cap (a cap lowered below today's usage reads "cap/cap").
                 shown = min(used + self._inflight[guild_id], cap)
-                return msg.daily_cap(shown, cap, 86400 - claimed.at % 86400)
+                return Refusal(msg.daily_cap(shown, cap, 86400 - claimed.at % 86400), "daily_cap")
         return claimed
 
     async def finish(self, ticket: Ticket, ok: bool) -> None:

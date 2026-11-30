@@ -14,7 +14,7 @@ import logging
 import random
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -290,7 +290,21 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE watched_channels ADD COLUMN unwatched_with_parent INTEGER NOT NULL DEFAULT 0;
     """,
+    # v7: daily usage rollups for /arbiter status (round 15): per UTC day and guild, counters
+    # such as summons, kind.<k>, outcome.<ok|error|refused>, prompt/completion/cached tokens,
+    # cost_usd, fallback, cache_hits. Counts only — no content. Pruned after a year.
+    """
+    CREATE TABLE metrics_daily (
+        day      TEXT NOT NULL,
+        guild_id INTEGER NOT NULL,
+        key      TEXT NOT NULL,
+        value    REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (day, guild_id, key)
+    ) WITHOUT ROWID;
+    """,
 ]
+
+METRICS_KEEP_DAYS = 400
 
 
 def _row_to_message(r: aiosqlite.Row) -> StoredMessage:
@@ -550,7 +564,7 @@ class Database:
                     if kind == "busy" and attempt < WRITE_BUSY_RETRIES:
                         attempt += 1
                         delay = WRITE_BUSY_BACKOFF * attempt * (0.5 + random.random())  # noqa: S311
-                        log.info("database busy; retrying write in %.2fs", delay)
+                        log.debug("database busy; retrying write in %.2fs", delay)
                         await asyncio.sleep(delay)
                         continue
                     self._note_write_error(kind, exc)
@@ -1250,6 +1264,37 @@ class Database:
             (guild_id, day),
         )
         return await self.usage_today(guild_id, now)
+
+    # ------------------------------------------------------------------ metrics rollups
+    async def add_daily_metrics(
+        self, deltas: Mapping[tuple[str, int, str], float], now: float | None = None
+    ) -> None:
+        """Add (day, guild_id, key) -> delta to ``metrics_daily`` in one transaction; rows
+        older than METRICS_KEEP_DAYS are dropped on the way."""
+        if not deltas:
+            return
+        cutoff = utc_day((now or time.time()) - METRICS_KEEP_DAYS * 86400)
+        rows = [(d, g, k, float(v)) for (d, g, k), v in deltas.items()]
+
+        async def body(conn: aiosqlite.Connection) -> None:
+            await conn.executemany(
+                "INSERT INTO metrics_daily(day, guild_id, key, value) VALUES (?,?,?,?) "
+                "ON CONFLICT(day, guild_id, key) DO UPDATE SET value=value+excluded.value",
+                rows,
+            )
+            await conn.execute("DELETE FROM metrics_daily WHERE day < ?", (cutoff,))
+
+        await self._transaction(body)
+
+    async def daily_metrics(self, guild_id: int, since_day: str) -> dict[str, dict[str, float]]:
+        """day -> key -> value for one guild, from ``since_day`` (YYYY-MM-DD, UTC) on."""
+        out: dict[str, dict[str, float]] = {}
+        for r in await self._fetchall(
+            "SELECT day, key, value FROM metrics_daily WHERE guild_id=? AND day>=?",
+            (guild_id, since_day),
+        ):
+            out.setdefault(r["day"], {})[r["key"]] = float(r["value"])
+        return out
 
     # ------------------------------------------------------------------ import jobs
     async def upsert_import_job(

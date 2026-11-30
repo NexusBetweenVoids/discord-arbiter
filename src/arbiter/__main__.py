@@ -14,9 +14,10 @@ from typing import Any
 import discord
 from pydantic import ValidationError
 
+from arbiter import logs
 from arbiter.config import Settings, build_info
 
-log = logging.getLogger("arbiter")
+log = logging.getLogger("arbiter.main")
 
 # Exit codes (documented in README "Development"): 0 clean stop, 1 unexpected crash,
 # 2 invalid config, 3 Discord rejected the token, 4 privileged intents disabled,
@@ -40,9 +41,8 @@ CRASH_BASE_DELAY = 30.0
 CRASH_MAX_DELAY = 300.0
 
 
-# Third-party loggers that log request bodies / SQL parameters (i.e. chat content) or gateway
-# payloads at DEBUG: never below INFO, even with LOG_LEVEL=DEBUG.
-QUIET_LOGGERS = ("discord", "openai", "httpx", "httpcore", "aiosqlite")
+# Kept here for callers/tests; the logging setup lives in arbiter.logs.
+QUIET_LOGGERS = logs.QUIET_LOGGERS
 
 
 def harden_process() -> None:
@@ -52,10 +52,7 @@ def harden_process() -> None:
 
 
 def apply_log_level(level: str) -> None:
-    root = logging.getLogger()
-    root.setLevel(level.upper())
-    for name in QUIET_LOGGERS:
-        logging.getLogger(name).setLevel(max(logging.INFO, root.level))
+    logs.apply_level(level)
 
 
 def load_settings() -> Settings | None:
@@ -252,15 +249,20 @@ async def _run_locked(settings: Settings) -> int:
 
 def main() -> int:
     harden_process()
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
+    # LOG_FORMAT is read before Settings so a config error is logged in the chosen format.
+    logs.configure("INFO", os.environ.get("LOG_FORMAT", "text").strip().lower() or "text")
     version, commit = build_info()
     settings = load_settings()
     if settings is None:
         return EXIT_CONFIG
-    apply_log_level(settings.log_level)
-    log.info("Arbiter %s (%s) starting; model %s", version, commit, settings.llm_model)
+    logs.configure(settings.log_level, settings.log_format)
+    log.info(
+        "Arbiter %s (%s) starting; model %s; log format %s",
+        version,
+        commit,
+        settings.llm_model,
+        settings.log_format,
+    )
     try:
         return asyncio.run(run_bot(settings))
     except KeyboardInterrupt:

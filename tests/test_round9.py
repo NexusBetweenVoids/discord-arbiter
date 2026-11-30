@@ -437,7 +437,7 @@ async def test_v6_migration_keeps_legacy_inactive_threads_unwatched(tmp_path, mo
     monkeypatch.setattr(dbmod, "MIGRATIONS", MIGRATIONS)
     d = await Database.open(path)
     try:
-        assert await d.schema_version() == 6
+        assert await d.schema_version() == len(MIGRATIONS)
         await d.reactivate_threads(CHAN_A)  # reason unknown for legacy rows: never revived
         assert not await d.is_watched(THREAD_A)
     finally:

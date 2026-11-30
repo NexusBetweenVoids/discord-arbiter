@@ -61,7 +61,7 @@ Not intended for public distribution.
 | `/alias set <member> <alias>` / `/alias remove …` | self for own aliases; Manage Server for others | Manual alias correction |
 | `/alias ignore <word>` | Manage Server | Word is never treated as an alias (in-jokes) |
 | `/watch`, `/unwatch` | Manage Channels | Channel enrolment |
-| `/arbiter status` | Manage Server (ephemeral) | Watched channels, message counts, today's usage, model, paused state, last backup (+ copy), DB/WAL size, free disk (warns < 1 GB or < 10 %) |
+| `/arbiter status` | Manage Server (ephemeral) | Version/uptime, gateway latency, watched channels (names hidden for channels the admin can't view) + this channel, today's usage/cap, 24 h summons by kind/outcome + latency p50/p95, tokens & cost today/7 d (daily rollups, schema v7), LLM breaker/fallback, DB health, last backup (+ copy) and maintenance, DB/WAL size, free disk (warns < 1 GB or < 10 %) |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View/set this guild's daily summon cap, 1–`GUILD_DAILY_CAP_MAX` (1000); `reset` clears the override (same setting as the CLI `set-cap`) |
 | `/arbiter pause` / `resume` | Manage Server (public confirmation) | Stop/resume answering in this guild (still records) |
 | `/arbiter verdicts off\|on` | Manage Server (public confirmation) | Per-channel no-verdicts mode (answers/tldr still work) |
@@ -175,6 +175,7 @@ Two AI calls in total; still channel-isolated.
 | `GUILD_DAILY_REQUEST_CAP` | Per-guild daily summons (overridable per guild via `/arbiter cap`) | 200 |
 | `DB_PATH` | SQLite file | `/data/arbiter.sqlite3` |
 | `LOG_LEVEL` | Logging | INFO |
+| `LOG_FORMAT` | `text` or `json` (one object per line) | text |
 
 `.env.example` committed; `.env` git-ignored.
 
