@@ -19,7 +19,7 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, ledger, logs, maintenance, telemetry
+from arbiter import backup, commands, ledger, logs, maintenance, reaction_summon, telemetry
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
@@ -112,10 +112,11 @@ class ArbiterBot(discord.Client):
         # Voice is out of scope (SPEC §14): silence discord.py's missing-voice-deps warnings.
         discord.VoiceClient.warn_nacl = False
         discord.VoiceClient.warn_dave = False
+        intents = reaction_summon.apply_intents(make_intents(), settings)
         super().__init__(
-            intents=make_intents(),
+            intents=intents,
             allowed_mentions=NO_MENTIONS,
-            member_cache_flags=discord.MemberCacheFlags.from_intents(make_intents()),
+            member_cache_flags=discord.MemberCacheFlags.from_intents(intents),
         )
         self.settings = settings
         self.db = db
@@ -250,6 +251,7 @@ class ArbiterBot(discord.Client):
         self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
         commands.register(self)
         ledger.register(self)  # /record, /leaderboard, /arbiter ledger (feature/ledger)
+        self.reaction_summoner = reaction_summon.ReactionSummoner(self)
 
     # ------------------------------------------------------------------ tasks
     def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
@@ -824,6 +826,10 @@ class ArbiterBot(discord.Client):
         while len(self._follow_ups) > FOLLOW_UP_MEMORY:
             self._follow_ups.popitem(last=False)
         return True
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        # Only delivered when REACTION_SUMMON=true (guild_reactions intent).
+        await self.reaction_summoner.handle(payload)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))

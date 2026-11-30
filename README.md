@@ -89,7 +89,9 @@ The container runs as uid 10001 with a read-only root filesystem, no capabilitie
 1. [Developer Portal](https://discord.com/developers/applications) → **New Application** →
    **Bot** → reset/copy the token into `DISCORD_TOKEN`. Keep it only on the Docker host.
 2. On the same page enable the privileged intents **Message Content Intent** and **Server
-   Members Intent**. Without them the bot exits with code 4 and names both.
+   Members Intent**. Without them the bot exits with code 4 and names both. With
+   `REACTION_SUMMON=true` the bot also subscribes to **Guild Message Reactions** — not
+   privileged, nothing to switch on and no extra invite permission.
 3. Invite it with scopes `bot` + `applications.commands` and permissions integer
    **274877991936** = View Channels, Send Messages, Send Messages in Threads, Embed Links,
    Read Message History:
@@ -152,6 +154,8 @@ name of the offending setting (never its value).
 | `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
 | `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
+| `REACTION_SUMMON` | `false` | Reacting with `REACTION_SUMMON_EMOJI` on a message in a watched channel summons a judgement anchored there ([details](#commands)); adds the non-privileged Guild Message Reactions intent |
+| `REACTION_SUMMON_EMOJI` | `⚖️` | The summon emoji; a custom emoji may be given as `<:name:id>`, `name:id`, its id or name. Empty = `⚖️` |
 | `RECALL_MAX_TOKENS` | `15000` | Token cap on the excerpts `/recall` sends to the model |
 | `IMPORT_FULL_HISTORY` | `true` | Import a channel's whole history on `/watch` |
 | `DISPLAY_TIMEZONE` | `UTC` | IANA timezone for HH:MM timestamps shown to the model and in answers |
@@ -235,6 +239,14 @@ the winner gets a win and every other party a loss. A verdict and its appeal are
 when the appeal names a winner, that result replaces the original (an appeal is *won* when the
 appellant wins after having lost). `week`/`month` mean the last 7/30 days. The per-server switch
 is stored in the `meta` table (no schema change).
+
+**Reaction summon** (optional, `REACTION_SUMMON=true`): reacting with ⚖️
+(`REACTION_SUMMON_EMOJI`) on a message in a watched channel works like replying to that message
+with a bare `@Arbiter` — the reactor is the summoner, the reacted message is the anchor, and the
+same pause / Read Message History / cooldown / daily-cap rules apply (cooldown and cap refusals
+are posted as a reply; the rest is silent). Only the first ⚖️ on a message triggers (remembered
+in the `meta` table for 7 days); reactions by bots, on Arbiter's own messages, on messages older
+than 7 days, or in unwatched channels are ignored.
 
 **Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
 try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on

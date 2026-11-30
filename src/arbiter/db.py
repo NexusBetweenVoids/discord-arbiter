@@ -265,6 +265,25 @@ class Database:
             (key, value, time.time()),
         )
 
+    async def add_meta(self, key: str, value: str, now: float | None = None) -> bool:
+        """Insert ``key`` only if it doesn't exist yet (an atomic claim). False if it did."""
+        n = await self._write(
+            "INSERT OR IGNORE INTO meta(key, value, updated_at) VALUES (?, ?, ?)",
+            (key, value, time.time() if now is None else now),
+        )
+        return n > 0
+
+    async def delete_meta(self, key: str) -> None:
+        await self._write("DELETE FROM meta WHERE key=?", (key,))
+
+    async def prune_meta(self, prefix: str, older_than: float) -> int:
+        """Delete ``prefix*`` keys last updated before ``older_than``; returns the count."""
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        return await self._write(
+            "DELETE FROM meta WHERE key >= ? AND key < ? AND updated_at < ?",
+            (prefix, upper, older_than),
+        )
+
     # ------------------------------------------------------------------ helpers
     async def _fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[aiosqlite.Row]:
         async with self.conn.execute(sql, params) as cur:
