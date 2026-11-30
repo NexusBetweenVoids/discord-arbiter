@@ -329,13 +329,16 @@ class LLMClient:
             raise _translate(exc) from exc
         finally:
             if stream is not None:
+                # Counted however the call ends: completed, failed mid-way, or closed early by
+                # the consumer (e.g. a cached verdict found from the header) — with whatever
+                # usage arrived by then.
+                _note_call(self.model, got, streamed=True)
                 # Release the connection now (a keep-alive-only stream would hold it open).
                 close = getattr(stream, "close", None)
                 if close is not None:
                     with contextlib.suppress(Exception):  # best effort
                         await close()
         _log_call(self.model, "stream", max_tokens, got)
-        _note_call(self.model, got, streamed=True)
 
     async def aclose(self) -> None:
         if self._owner:

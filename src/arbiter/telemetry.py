@@ -13,6 +13,7 @@ timings, the model id and short outcome codes.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import math
@@ -26,7 +27,8 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 WINDOW_SECONDS = 86400.0  # rolling metrics cover the last 24 h
-MAX_EVENTS = 5000  # hard bound on remembered summons (≈ 1 MB worst case)
+MAX_EVENTS = 5000  # remembered summons per guild (one busy guild can't evict another's)
+MAX_GUILDS = 200  # guilds with remembered events (the least recently active is dropped)
 MAX_PENDING_KEYS = 4096  # unflushed rollup deltas (a dead DB can't grow this forever)
 
 KINDS = ("verdict", "question", "tldr", "summary", "recall", "appeal", "clarify", "follow-up")
@@ -242,18 +244,24 @@ class Metrics:
         *,
         window: float = WINDOW_SECONDS,
         max_events: int = MAX_EVENTS,
+        max_guilds: int = MAX_GUILDS,
         clock: Any = time.time,
         monotonic: Any = time.monotonic,
     ) -> None:
         self.window = window
         self.clock = clock
         self.monotonic = monotonic
-        self._events: deque[SummonEvent] = deque(maxlen=max_events)
+        self.max_events = max_events
+        self.max_guilds = max_guilds
+        # guild_id -> its events, oldest first; dict order = least recently active guild first
+        self._events: dict[int, deque[SummonEvent]] = {}
         # (day, guild_id, key) -> delta not yet written to metrics_daily
         self._pending: dict[tuple[str, int, str], float] = {}
+        self._flush_lock = asyncio.Lock()
+        self._writing: asyncio.Future[Any] | None = None  # a write that outlived a cancel
 
     def __len__(self) -> int:
-        return len(self._events)
+        return sum(len(q) for q in self._events.values())
 
     # ------------------------------------------------------------------ recording
     def finish(self, ev: SummonEvent) -> SummonEvent:
@@ -267,7 +275,13 @@ class Metrics:
         return ev
 
     def record(self, ev: SummonEvent) -> None:
-        self._events.append(ev)
+        q = self._events.pop(ev.guild_id, None)
+        if q is None:
+            q = deque(maxlen=self.max_events)
+        self._events[ev.guild_id] = q  # (re)inserted last: most recently active
+        q.append(ev)
+        while len(self._events) > self.max_guilds:
+            self._events.pop(next(iter(self._events)))
         self._prune(ev.at)
         day = utc_day(ev.at)
         for key, val in rollup_deltas(ev).items():
@@ -277,8 +291,12 @@ class Metrics:
             self._pending[k] = self._pending.get(k, 0.0) + val
 
     def _prune(self, now: float) -> None:
-        while self._events and now - self._events[0].at > self.window:
-            self._events.popleft()
+        for gid in list(self._events):
+            q = self._events[gid]
+            while q and now - q[0].at > self.window:
+                q.popleft()
+            if not q:
+                del self._events[gid]
 
     # ------------------------------------------------------------------ queries
     def snapshot(self, guild_id: int | None = None, now: float | None = None) -> Snapshot:
@@ -289,9 +307,11 @@ class Metrics:
         ttfts: list[float] = []
         cost = 0.0
         any_cost = False
-        for ev in self._events:
-            if guild_id is not None and ev.guild_id != guild_id:
-                continue
+        if guild_id is None:
+            events: Iterable[SummonEvent] = [e for q in self._events.values() for e in q]
+        else:
+            events = self._events.get(guild_id, ())
+        for ev in events:
             if now - ev.at > self.window:
                 continue
             s.summons += 1
@@ -340,16 +360,39 @@ class Metrics:
             self._pending[k] = self._pending.get(k, 0.0) + v
 
     async def flush(self, db: Any) -> int:
-        """Write pending rollups to the database (one transaction). Returns rows touched."""
-        deltas = self.take_pending()
-        if not deltas:
-            return 0
-        try:
-            await db.add_daily_metrics(deltas)
-        except BaseException:
+        """Write pending rollups to the database (one transaction). Returns rows touched.
+
+        Flushes are serialised, and a write is never abandoned half-way: cancelling a flush
+        (shutdown) lets its write finish in the background — a commit that already happened
+        must not be retried (double counts) — and the next flush waits for it first. Only a
+        write that failed puts its deltas back."""
+        async with self._flush_lock:
+            if self._writing is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(self._writing)
+                self._writing = None
+            deltas = self.take_pending()
+            if not deltas:
+                return 0
+            task = asyncio.ensure_future(db.add_daily_metrics(deltas))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.done():
+                    self._writing = task
+                    task.add_done_callback(lambda t: self._settle(t, deltas))
+                raise
+            except Exception:
+                self.restore_pending(deltas)
+                raise
+            return len(deltas)
+
+    def _settle(
+        self, task: asyncio.Future[Any], deltas: Mapping[tuple[str, int, str], float]
+    ) -> None:
+        """A background write (its flush was cancelled) ended: failed -> deltas back."""
+        if not task.cancelled() and task.exception() is not None:
             self.restore_pending(deltas)
-            raise
-        return len(deltas)
 
 
 def merge_days(

@@ -20,7 +20,7 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, maintenance, telemetry
+from arbiter import backup, commands, logs, maintenance, telemetry
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
@@ -66,6 +66,7 @@ COMMAND_SYNC_MAX_AGE = 86400.0
 # sees them (a mention summon has no private channel and replies as usual).
 PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
 METRICS_FLUSH_INTERVAL = 60.0  # seconds between writes of the daily usage rollups
+SHUTDOWN_SUMMON_GRACE = 5.0  # close() waits this long for summons in flight (stop grace: 30 s)
 STATUS_MAX_CHANNELS = 5  # channels listed by name in /arbiter status (the rest are counted)
 
 
@@ -378,6 +379,7 @@ class ArbiterBot(discord.Client):
         self._heartbeat_failing = False
         self.metrics = telemetry.Metrics()
         self.started_at = time.time()
+        self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
         commands.register(self)
 
     # ------------------------------------------------------------------ tasks
@@ -477,6 +479,7 @@ class ArbiterBot(discord.Client):
         await asyncio.gather(self.arbiter_llm.warm_up(), self.selector_llm.warm_up())
 
     async def close(self) -> None:
+        await self.wait_for_summons()
         for t in list(self._tasks):
             t.cancel()
         for t in list(self._tasks):
@@ -564,7 +567,31 @@ class ArbiterBot(discord.Client):
     async def _metrics_loop(self) -> None:
         while True:
             await asyncio.sleep(METRICS_FLUSH_INTERVAL)
+            logs.flush_suppressed()  # "(repeated N×)" summaries of quiet-again warnings
             await self.flush_metrics()
+
+    @contextlib.contextmanager
+    def _tracking_summon(self) -> Any:
+        task = asyncio.current_task()
+        if task is not None:
+            self._summons.add(task)
+        try:
+            yield
+        finally:
+            if task is not None:
+                self._summons.discard(task)
+
+    async def wait_for_summons(self, grace: float = SHUTDOWN_SUMMON_GRACE) -> None:
+        """On shutdown: give summons in flight a moment to deliver and log their line
+        before the final metrics flush (bounded; they are not cancelled here)."""
+        me = asyncio.current_task()
+        pending = [t for t in self._summons if t is not me and not t.done()]
+        if not pending:
+            return
+        log.info("Waiting up to %.0fs for %d summon(s) in flight", grace, len(pending))
+        _, still = await asyncio.wait(pending, timeout=grace)
+        if still:
+            log.warning("%d summon(s) still running at shutdown", len(still))
 
     def note_refusal(self, kind: str, guild_id: int, channel_id: int, reason: str) -> None:
         """A summon refused before the pipeline (not watched, cooldown, cap, …): it still
@@ -992,7 +1019,10 @@ class ArbiterBot(discord.Client):
         *,
         typing_channel: Any = None,
     ) -> PipelineResult:
-        with telemetry.summon(requested_kind(req), req.guild_id, req.channel_id) as ev:
+        with (
+            self._tracking_summon(),
+            telemetry.summon(requested_kind(req), req.guild_id, req.channel_id) as ev,
+        ):
             result: PipelineResult | None = None
             delivered = False
             try:
@@ -1075,7 +1105,10 @@ class ArbiterBot(discord.Client):
     ) -> None:
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
         progress = InteractionProgress(interaction)
-        with telemetry.summon("appeal", interaction.guild_id, interaction.channel_id) as ev:
+        with (
+            self._tracking_summon(),
+            telemetry.summon("appeal", interaction.guild_id, interaction.channel_id) as ev,
+        ):
             result: PipelineResult | None = None
             delivered = False
             try:

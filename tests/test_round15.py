@@ -445,3 +445,159 @@ def test_formatters():
     assert commands.format_cost(0.0012) == "$0.0012" and commands.format_cost(0) == ""
     assert commands.format_duration(59) == "59 s" and commands.format_duration(3700) == "1 h 01 min"
     assert commands.format_duration(2 * 86400 + 7200) == "2 d 2 h"
+
+
+# ======================================================================== review fixes (#25)
+async def test_cancelled_flush_never_double_counts(tmp_path):
+    """Shutdown cancels the metrics loop while its commit runs in aiosqlite's thread: the
+    write must finish (shielded), not be retried by close()'s flush."""
+    import asyncio
+    import time as _t
+
+    db = await Database.open(":memory:")
+    m = Metrics()
+    with telemetry.summon("question", GUILD, CHAN_A) as e:
+        m.finish(e)
+    orig = db.conn.commit
+
+    def slow():
+        _t.sleep(0.2)
+        db.conn._conn.commit()
+
+    db.conn.commit = lambda: db.conn._execute(slow)
+    t = asyncio.create_task(m.flush(db))
+    await asyncio.sleep(0.05)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    db.conn.commit = orig
+    await m.flush(db)  # close(): waits for the write in progress, adds nothing twice
+    rows = await db.daily_metrics(GUILD, "2000-01-01")
+    assert [d["summons"] for d in rows.values()] == [1.0]
+    await db.close()
+
+
+async def test_failed_background_write_restores_deltas():
+    import asyncio
+
+    m = Metrics()
+    m.record(ev(1_764_000_000.0, prompt_tokens=3))
+    gate = asyncio.Event()
+
+    class SlowBroken:
+        async def add_daily_metrics(self, deltas):
+            await gate.wait()
+            raise OSError("disk full")
+
+    t = asyncio.create_task(m.flush(SlowBroken()))
+    await asyncio.sleep(0)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    gate.set()
+    await asyncio.sleep(0.01)
+    assert m.pending_for(GUILD)["2025-11-24"]["prompt_tokens"] == 3
+
+
+def test_busy_guild_cannot_evict_another_guilds_events():
+    m = Metrics(max_events=10, max_guilds=3)
+    now = 1_764_000_000.0
+    m.record(ev(now, guild=1))
+    for i in range(100):
+        m.record(ev(now + i, guild=2))
+    assert m.snapshot(1, now + 100).summons == 1 and m.snapshot(2, now + 100).summons == 10
+    for g in (3, 4):  # more guilds than remembered: the least recently active goes
+        m.record(ev(now + 200, guild=g))
+    assert m.snapshot(1, now + 200).summons == 0 and m.snapshot(2, now + 200).summons == 10
+    assert len(m) == 12
+
+
+def test_distinct_exceptions_under_one_message_are_not_collapsed():
+    f = logs.RepeatFilter(clock=Clock(0.0))
+
+    def exc_record(e):
+        try:
+            raise e
+        except Exception:
+            import sys
+
+            return record("summon failed", (), logging.ERROR, exc_info=sys.exc_info())
+
+    assert f.filter(exc_record(KeyError("a")))
+    assert f.filter(exc_record(ZeroDivisionError("b")))
+    assert not f.filter(exc_record(KeyError("a")))  # the same one again: collapsed
+
+
+def test_suppressed_count_is_written_when_the_window_ends():
+    import io
+
+    clock = Clock(0.0)
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    h.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    f = logs.RepeatFilter(window=60, clock=clock, handler=h)
+    h.addFilter(f)
+    for _ in range(4):
+        h.handle(record())
+    assert buf.getvalue() == "WARNING hello x\n"
+    clock.t = 61
+    f.flush_expired()  # the message never recurs: the count still comes out
+    assert buf.getvalue().splitlines()[-1] == "WARNING hello x (repeated 3× in the last 60 s)"
+    f.flush_expired()
+    assert len(buf.getvalue().splitlines()) == 2  # once
+    # also on the next unrelated record
+    for _ in range(3):
+        h.handle(record(args=("y",)))
+    clock.t = 200
+    h.handle(record("other", ()))
+    assert buf.getvalue().splitlines()[-2:] == [
+        "WARNING hello y (repeated 2× in the last 60 s)",
+        "WARNING other",
+    ]
+
+
+def test_json_formatter_never_fails():
+    loop: dict = {}
+    loop["self"] = loop
+    r = record("m", (), logging.INFO, data=loop, fields={("a", 1): 1})
+    obj = json.loads(logs.JsonFormatter().format(r))
+    assert obj["msg"] == "m" and obj["format_error"] == "ValueError"
+    bad = record("needs %d", ("not a number",))
+    assert json.loads(logs.JsonFormatter().format(bad))["msg"] == "needs %d"
+
+
+async def test_streams_closed_early_or_failing_are_counted(server):
+    server.rules = [{"response": "a long answer streamed in chunks", "usage": USAGE}]
+    c = LLMClient(base_url=server.url, api_key="k", model="m/primary", timeout=2)
+    with telemetry.summon("verdict", GUILD, CHAN_A) as e:
+        gen = c.stream([{"role": "user", "content": "x"}])
+        assert await gen.__anext__()
+        await gen.aclose()  # e.g. a cached verdict found from the header
+    assert e.llm_calls == 1 and e.model == "m/primary" and e.ttft_ms is not None
+    server.rules = [{"response": "x" * 400, "drop_after": 2}]
+    with telemetry.summon("verdict", GUILD, CHAN_A) as e2, pytest.raises(LLMError):
+        async for _ in c.stream([{"role": "user", "content": "x"}]):
+            pass
+    assert e2.llm_calls == 1
+    await c.aclose()
+
+
+async def test_shutdown_waits_briefly_for_summons_in_flight(bot):  # noqa: F811
+    import asyncio
+
+    done = []
+
+    async def summon(delay):
+        with bot._tracking_summon():
+            await asyncio.sleep(delay)
+            done.append(delay)
+
+    quick = asyncio.create_task(summon(0.05))
+    stuck = asyncio.create_task(summon(30))
+    await asyncio.sleep(0)
+    t0 = asyncio.get_running_loop().time()
+    await bot.wait_for_summons(grace=0.3)
+    assert done == [0.05] and asyncio.get_running_loop().time() - t0 < 1
+    stuck.cancel()
+    await asyncio.gather(quick, stuck, return_exceptions=True)
+    assert not bot._summons
