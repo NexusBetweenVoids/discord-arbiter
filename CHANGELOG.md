@@ -1,0 +1,166 @@
+# Changelog
+
+All notable changes to Arbiter. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There is no tagged release yet (the
+package version is `0.1.0`); work ships in numbered rounds, each one PR, and every merge to
+`main` publishes an image tagged `sha-<commit>`. Rounds are listed newest first; dates are
+merge dates (UTC).
+
+## [Unreleased]
+
+### Round 17 — documentation sweep
+
+#### Added
+- `docs/RUNBOOK.md`: deploy/redeploy via Dockhand, rollback, restore, status and logs, a
+  failure playbook (exit codes 2–6, provider outage, disk full, crash-loop guard) and secret
+  rotation.
+- `docs/OPEN_QUESTIONS.md`: every owner question from the round 9–13 PRs in one list, with
+  what the code does today and which ones later rounds resolved.
+- `CONTRIBUTING.md`, `SECURITY.md`, this changelog.
+- `tests/test_docs.py`: the README's settings, commands, options, exit codes, admin CLI and
+  permission integers are checked against the code; relative links and anchors must resolve.
+
+#### Changed
+- README restructured (what it does → quick start → Discord setup → configuration →
+  commands → how it works → privacy → operations → development); every setting is listed with
+  its default.
+- `docs/SPEC.md` updated to the implemented behaviour (v1.0) with a round-by-round history.
+- `.claude/` is git-ignored.
+
+#### Fixed
+- `deploy/compose.yaml` did not pass `SELECTOR_TIMEOUT_SECONDS` through, so setting it in
+  Dockhand's env editor had no effect.
+
+## Round 16 — code health — 2026-11-30 (#27)
+
+### Changed
+- pyright strict for `src/` (0 errors) and basic for `tests/`, run in CI; much broader ruff
+  rule set.
+- `pipeline`, `db` and `bot` split into smaller modules (`window`, `selector`, `trailer`,
+  `clarify`, `recall`, `records`, `schema`, `progress`, `supervisor`); old import paths still
+  work. Dead code removed. No behaviour change.
+
+## Round 15 — observability — 2026-11-30 (#25)
+
+### Added
+- One structured `summon` log line per summon/command (kind, path, timings, tokens, cost,
+  model, outcome); no content or names.
+- Rolling 24 h metrics and persisted daily rollups (`metrics_daily`, schema v7).
+- `LOG_FORMAT=json`; collapsing of repeated WARNING/ERROR lines.
+
+### Changed
+- Compact `/arbiter status` with summons, latency percentiles, tokens and cost; names of
+  channels the admin can't view are hidden.
+
+## Round 14 — test quality — 2026-11-30 (#26)
+
+### Added
+- Hypothesis property tests, error-path tests, a mutation-testing spot check, a no-network
+  guard for unit tests, parallel CI with a coverage floor (coverage 92 → 96 %).
+
+### Fixed
+- Output filter: removing an internal id could join fragments into a live link; repeated `@`
+  could leave `@everyone`; repeated heading/status prefixes survived.
+- Invisible-character stripping could split an ASCII word and let a forged delimiter through.
+- A trailer object could be re-formed from the text around a removed one and get posted.
+- Limiter pruning rescanned its maps on every claim during bursts.
+
+## Round 13 — prompt & token efficiency + offline evals — open (#24)
+
+Not merged yet; see [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md) item 27.
+
+## Round 12 — resilience — 2026-11-30 (#23)
+
+### Added
+- Hard per-call LLM deadline (`LLM_DEADLINE_SECONDS`), own retry policy (transient errors
+  only, before output, `Retry-After` ≤ 20 s), optional fallback model (`LLM_FALLBACK_*`),
+  circuit breaker (`LLM_BREAKER_*`).
+- Startup database check (`DB_STARTUP_CHECK`, exit 6 when damaged), crash-loop guard before
+  Discord login, `FORCE_COMMAND_SYNC`, `on_resumed` with single-flight gap-fill, supervised
+  background loops, bounded in-memory maps.
+
+### Fixed
+- A failed or cancelled multi-statement write could be committed by the next write; writes
+  are now rolled back on failure and retried on `database is locked`.
+- Disk-full/read-only errors logged a traceback per message; now logged once and shown in
+  status.
+- A failing command sync crashed start-up into a restart loop.
+
+## Round 11 — interaction/UX consistency — 2026-11-30 (#22)
+
+### Added
+- `/help`; `/alias remove` autocomplete; a catalogue of every user-facing string
+  (`src/arbiter/messages.py`, snapshot-tested).
+
+### Changed
+- Consistent one-line refusals and errors ("what happened — what to do"), ephemeral on slash
+  commands; admin commands hidden from members without the permission; throttled
+  not-watched hint for mentions.
+
+## Round 10 — security & privacy — 2026-11-30 (#21)
+
+### Security
+- Invisible-Unicode prompt injection neutralised (tag characters, zero-width, bidi); forged
+  message lines defanged; display names go through the output filter.
+- Members need Read Message History to summon; follow-ups skip cooldowns only once per
+  member and verdict; members can't claim another member's name as an alias.
+- Database, WAL and backups are owner-only (mode 600, umask 077).
+- Only the last trailer may carry alias feedback; `/aliases list` bounded.
+- HTTP/SQL libraries stay at INFO under `LOG_LEVEL=DEBUG`; CI actions and base images pinned
+  by digest; `cap_drop: ALL` in compose.
+
+## Round 9 — correctness — 2026-11-29 (#19, #20)
+
+### Fixed
+- Twelve correctness bugs found by a code sweep, each with a regression test (schema v6:
+  threads deactivated with their parent are revived by re-watching it).
+- A re-judge or follow-up on a verdict now reuses that verdict's messages instead of letting
+  the selector pick another dispute (#20).
+
+## Round 8 — performance — 2026-11-29 (#16)
+
+### Changed
+- FTS and recall query plans fixed (seconds → milliseconds on million-message channels;
+  schema v5), non-blocking progress edits, selector id ranges, cache-stable prompt prefixes.
+
+## Round 7 — operations — 2026-11-29 (#12)
+
+### Added
+- `arbiter.admin restore` with instance lock and pre-restore snapshot, `BACKUP_COPY_DIR` and
+  `ARBITER_INSTANCE`, storage line in status, nightly SQLite maintenance, `/arbiter cap` and
+  `GUILD_DAILY_CAP_MAX`, graceful SIGTERM handling.
+
+## Round 6 — verified backups — 2026-11-29 (#11)
+
+### Added
+- Verified, atomic backups; pre-migration snapshot (start-up refuses if it fails, exit 5);
+  missed-night catch-up; last backup in status (schema v4 `meta`); `verify-backup`.
+
+## Round 5 — selector threshold, README, image publishing — 2026-11-29 (#9, #10)
+
+### Changed
+- The selector runs when **either** the message or the token threshold is exceeded.
+
+### Added
+- Multi-arch images, cosign keyless signing, SBOM and SLSA provenance; README hero.
+
+## Round 4 — live re-test fixes — 2026-11-29 (#7, #8)
+
+### Fixed
+- Follow-ups never return a cached verdict; deleted/inaccessible threads are no longer
+  gap-filled (schema v3); recall answers include times; tldr/summary cover the latest
+  conversation (`SUMMARY_GAP_MINUTES`).
+
+## Rounds 1–3 — initial build and live testing — 2026-11-29 (#1–#6)
+
+### Added
+- Core bot (#1): passive logging with full history import and gap-fill, two-step
+  selector/arbiter pipeline, verdict cache, appeals, clarify flow, `/recall` over FTS5,
+  nickname learning, usage limits, output filter, admin CLI, Docker image and compose stack.
+- Live Discord integration harness with a tester bot (#2) and long-conversation scenarios
+  (#4).
+
+### Fixed
+- Findings from the live runs (#3, #5, #6): tldr caps, exempt cooldowns, alias learning,
+  reasoning budget, selector robustness, multi-topic summaries, recall routing, one-line
+  clarifying questions.

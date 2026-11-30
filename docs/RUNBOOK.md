@@ -1,0 +1,242 @@
+# Arbiter — Operator runbook
+
+Procedures for the production stack. Reference material (settings, status fields, log
+format, exit codes) is in the [README](../README.md#operations).
+
+| | |
+|---|---|
+| Host | `joey@docker` (SSH), Dockhand environment **home**, stack **discord-arbiter** |
+| Compose file | [deploy/compose.yaml](../deploy/compose.yaml) |
+| Container | `discord-arbiter`, uid 10001, read-only root, healthcheck `python -m arbiter.healthcheck` |
+| Data | host `/opt/discord-arbiter/data` = container `/data` (`arbiter.sqlite3`, `backups/`, `heartbeat`, `arbiter.lock`) |
+| Image | `ghcr.io/nexusbetweenvoids/discord-arbiter:<ARBITER_TAG>` |
+
+Commands below that start with `docker` run on the Docker host. `docker exec` needs the bot
+running; a restore needs it **stopped**.
+
+## Deploy or redeploy
+
+1. Pick the image tag: every merge to `main` publishes `sha-<7-char commit>` (see the
+   `Publish image` workflow run or the GHCR package page); releases also publish `vX.Y.Z`.
+   Never run `main` in production — it moves with every merge.
+2. Before an upgrade, optionally take a fresh backup:
+   `docker exec discord-arbiter python -m arbiter.admin backup`.
+3. In Dockhand open the stack, set `ARBITER_TAG` in the env editor to the new tag, and
+   **Deploy** (Dockhand pulls the image and recreates the container). If the compose file
+   itself changed in the release, paste the new `deploy/compose.yaml` first.
+   Without Dockhand: in the stack folder, `docker compose pull && docker compose up -d`.
+4. Check it came up:
+   - `docker logs --tail 50 discord-arbiter` shows `Logged in as …` and no ERROR lines; a
+     schema change also logs `writing pre-migration backup …` and `Applying schema migration vN`.
+   - `docker ps` shows the container `healthy` after about a minute.
+   - In Discord, `/version` shows the new commit and `/arbiter status` shows `▶️ active`.
+
+A deploy stops the old container with SIGTERM (30 s grace): the bot closes the gateway and the
+database cleanly, removes its heartbeat, and the crash-loop history is cleared.
+
+**First deploy** on a new host: create the data folder first
+(`sudo mkdir -p /opt/discord-arbiter/data && sudo chown 10001:10001 /opt/discord-arbiter/data`),
+then set at least `ARBITER_TAG`, `DISCORD_TOKEN` and `LLM_API_KEY`.
+
+## Roll back to a previous image
+
+1. Find the last good tag (the previous `ARBITER_TAG` in Dockhand, or an older `sha-…` on GHCR).
+2. Check whether the bad release migrated the schema: look for `pre-migrate-v<a>-to-v<b>-…`
+   files newer than that release in `/opt/discord-arbiter/data/backups/`, or
+   `Applying schema migration` in its logs.
+   - **No migration:** set `ARBITER_TAG` back to the good tag and Deploy. Done.
+   - **Migration happened:** an older image does *not* refuse a newer schema; it starts and
+     ignores tables/columns it doesn't know. Migrations so far only add tables and columns,
+     so running the older image is normally fine. If the release notes say otherwise, or the
+     old image misbehaves, [restore](#restore-from-a-backup) the `pre-migrate-…` snapshot
+     (gap-fill re-imports the messages posted since then on the next start) and then deploy the old tag.
+3. Verify as in [Deploy](#deploy-or-redeploy) step 4.
+
+## Restore from a backup
+
+The bot holds an exclusive lock on `/data/arbiter.lock` while running, so a restore only works
+with the stack **stopped**.
+
+1. Choose a backup and check it (bot may still be running):
+
+   ```sh
+   ls -l /opt/discord-arbiter/data/backups/
+   docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>
+   # → OK: …: integrity ok · schema v7 · 412,345 messages
+   ```
+
+   `arbiter-<stamp>.sqlite3` are nightly backups, `pre-migrate-…` were taken before a schema
+   upgrade, `pre-restore-…` before an earlier restore.
+2. **Stop** the stack in Dockhand (or `docker compose stop arbiter` in the stack folder). Wait
+   until `docker ps` no longer lists `discord-arbiter`.
+3. Restore in a one-off container (same image, uid 10001, same data folder):
+
+   ```sh
+   # in the stack folder (uses the stack's env):
+   docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
+   # or without the compose env (needs no tokens):
+   docker run --rm --user 10001:10001 -v /opt/discord-arbiter/data:/data \
+     ghcr.io/nexusbetweenvoids/discord-arbiter:<ARBITER_TAG> \
+     python -m arbiter.admin restore /data/backups/<file>
+   ```
+
+   It verifies the backup, saves the current database as `backups/pre-restore-<stamp>Z.sqlite3`
+   (never auto-pruned), copies the backup into place atomically, removes the old `-wal`/`-shm`
+   and prints `OK: restored … (schema vN, M messages, size)`. Exit codes: `0` ok, `1` failed
+   (nothing changed), `3` the bot appears to be running.
+4. **Start** the stack in Dockhand. A backup with an older schema is migrated on start (after
+   its own pre-migrate backup). A backup from a newer schema is refused — use a newer image.
+5. Check logs and `/arbiter status` as after a deploy. Messages posted after the backup are
+   re-imported by gap-fill on start (not in archived threads); messages deleted since the
+   backup was taken stay in the restored copy.
+
+`--force` skips only the heartbeat check (after a crash left `/data/heartbeat` fresh) and, if
+the current database is too damaged to snapshot, keeps a raw copy as `pre-restore-…`. It never
+overrides the instance lock.
+
+Restoring from the second copy: files in `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` are the same
+verified databases; copy one into `/opt/discord-arbiter/data/backups/` (owned by 10001, mode
+600) and restore it from there.
+
+## Reading status and logs
+
+- **`/arbiter status`** (Manage Server, only you see it) — the one-screen health view. Things
+  to look for: `⏸️ paused`, `⚠️ … failed` in *Summons 24 h*, `LLM: ⚠️ provider failing`,
+  `DB:` anything but `✓ writes ok`, a backup `⚠` or older than 36 h, `free` below 1 GB / 10 %.
+  Field reference: [README](../README.md#arbiter-status).
+- **Logs:** `docker logs --since 1h discord-arbiter`, or only problems:
+  `docker logs --since 24h discord-arbiter 2>&1 | grep -E ' (WARNING|ERROR) '`.
+  With `LOG_FORMAT=json`: `docker logs discord-arbiter 2>&1 | jq -c 'select(.level!="INFO")'`.
+  Every summon logs one `summon … outcome=…` line; failures show `outcome=error:<kind>`.
+- **Health:** `docker inspect --format '{{.State.Health.Status}}' discord-arbiter`. Unhealthy
+  means the heartbeat is older than 3 minutes (not connected to Discord). Backups never affect
+  health.
+
+## Common failures
+
+### Token invalid (exit 3)
+
+Log: `Discord rejected DISCORD_TOKEN (login failed)`. The token was reset (manually, or by
+Discord after a leak or too many logins). Developer Portal → Bot → **Reset Token**, put the new
+value in Dockhand's `DISCORD_TOKEN`, Deploy. See [Rotating secrets](#rotating-secrets).
+
+### Privileged intents missing (exit 4)
+
+Log: `Privileged intents not enabled`. Developer Portal → Bot → enable **Message Content
+Intent** and **Server Members Intent** → save, then start the stack again. Nothing else to change.
+
+### Invalid configuration (exit 2)
+
+Log: `Invalid configuration (check .env): …` naming each bad setting and why (values are never
+logged). Fix that variable
+in Dockhand and Deploy. Settings reference: [README](../README.md#configuration).
+
+### AI provider outage / circuit breaker open
+
+Symptoms: users see `⚠️ The AI provider is failing right now — try again in a minute.` or
+timeouts; status shows `LLM: ⚠️ provider failing — fast-fail for Ns more`; logs show ERROR
+`LLM circuit … OPEN after N consecutive provider failures …` and `outcome=error:llm_*` summon
+lines.
+
+- The breaker closes by itself after `LLM_BREAKER_COOLDOWN_SECONDS` once a probe call succeeds.
+  Nothing to restart.
+- Check the provider's status page and the OpenRouter activity page for the key.
+- `error:llm_auth` (401/403) is not an outage: the API key is wrong or out of credit — rotate
+  or top it up. Auth errors never go to the fallback.
+- For longer outages set `LLM_FALLBACK_MODEL` (and, for another provider,
+  `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY`) and Deploy; status then shows how often the
+  fallback answered.
+- Timeouts with reasoning on: lower `LLM_REASONING` or raise `LLM_DEADLINE_SECONDS`.
+
+### Disk full / read-only storage
+
+Symptoms: status `⚠️ Storage: database full — N write(s) failed since HH:MM` or `DB:` showing
+read-only / I/O; ERROR logs every 10 minutes; nightly backup `⚠ failed`. The bot keeps
+answering from what it has but stops recording.
+
+1. `df -h /opt/discord-arbiter/data` and `du -sh /opt/discord-arbiter/data/backups/*`.
+2. Free space: delete old `pre-migrate-…` / `pre-restore-…` files you no longer need (they are
+   never pruned automatically), lower `BACKUP_KEEP`, or grow the disk.
+3. Read-only: check the mount and that the folder is still owned by `10001:10001`.
+4. The warning clears with the next successful write; no restart needed. Messages posted while
+   writes failed are re-imported by gap-fill on the next restart.
+
+### Corrupt database (exit 6)
+
+Log: `Not starting: the database … is damaged (…). Nothing was changed.` The startup check
+(`DB_STARTUP_CHECK`) found damage. Docker keeps restarting it, harmlessly.
+
+1. Stop the stack.
+2. Optional: keep the damaged files for later salvage:
+   `sudo cp -a /opt/discord-arbiter/data/arbiter.sqlite3* /root/arbiter-damaged/`.
+3. [Restore](#restore-from-a-backup) the newest backup that passes `verify-backup` (run it via
+   `docker compose run --rm --no-deps arbiter python -m arbiter.admin verify-backup …` while
+   stopped). If the current file can't be snapshotted, use `restore --force`.
+4. Start the stack. `DB_STARTUP_CHECK=off` starts on a damaged file — only for salvage.
+
+### Storage unusable (exit 5)
+
+Log says which: `Not starting: …arbiter.lock — another Arbiter (or an admin restore) is using
+this database` (stop the other instance or wait for the restore); `Cannot open database …`
+(permissions: `sudo chown -R 10001:10001 /opt/discord-arbiter/data`); or the pre-migration
+backup failed (`The database was NOT migrated` — free disk space, check `backups/` is writable).
+
+### Crash-loop guard
+
+Log: `Restarted after 3 unclean exits in 15 min: waiting Ns before connecting to Discord
+(crash-loop guard)`. The bot crashed repeatedly (exit 1, tracebacks above in the log) and now
+delays each Discord login (30 s, 60 s, … 5 min) to protect the daily login budget. Fix the
+cause (usually deploy the previous tag), then a clean stop/start clears the history. A
+`docker stop` during the wait stops it immediately.
+
+### Slash commands missing or outdated
+
+Commands re-register when they, the application id or the build change (or once a day). Set
+`FORCE_COMMAND_SYNC=true`, Deploy, then set it back. Global commands can take up to an hour
+to appear; Discord clients may need a restart (Ctrl+R).
+
+### Arbiter ignores a channel
+
+`/arbiter status` → *here:* shows whether the channel is watched. Members need View Channel +
+Read Message History to summon; the bot needs View Channel, Send Messages and Read Message
+History there. Check `⏸️ paused` and `verdicts off`.
+
+## Rotating secrets
+
+| Secret | Where to get a new one | Steps |
+|---|---|---|
+| `DISCORD_TOKEN` | Developer Portal → Bot → Reset Token (the old one stops working at once) | Update in Dockhand → Deploy |
+| `LLM_API_KEY` (and `SELECTOR_API_KEY`, `LLM_FALLBACK_API_KEY` if set) | OpenRouter → Keys: create the new key first | Update in Dockhand → Deploy → check a summon works → delete the old key |
+| Tester bot token | Developer Portal of the tester app | `sudo` write it to `/opt/discord-arbiter/.tester-token` (mode 600) |
+
+Secrets live only in Dockhand's env (or a `.env` next to the compose file) on the host — never
+in the repository. Logs never print them. If a secret leaked, rotate it first, then check the
+provider's usage for the leak window.
+
+## Live integration run
+
+The live harness ([tests/integration/](../tests/integration/)) drives the real bot from the
+tester bot. Run it on the Docker host in a throwaway container as uid 10001 (the bot's
+database is mode 600); the tester token never leaves the host:
+
+```sh
+D=$(mktemp -d); git archive HEAD | tar -x -C "$D"          # or copy a working tree
+sudo chown -R 10001:10001 "$D"
+E=$(umask 077; mktemp); { printf 'ARBITER_TEST_TOKEN=%s\n' "$(sudo cat /opt/discord-arbiter/.tester-token)"
+  echo ARBITER_TEST_BOT_ID=<arbiter id>; echo ARBITER_TEST_CHANNEL_A=<id>; echo ARBITER_TEST_CHANNEL_B=<id>
+  echo ARBITER_TEST_DB_DIR=/arbdata; echo ARBITER_TEST_REPORT=/w/report.jsonl
+  echo UV_CACHE_DIR=/tmp/uvcache; echo UV_PROJECT_ENVIRONMENT=/tmp/venv; echo HOME=/tmp; } > "$E"
+docker run --rm --user 10001:10001 -v "$D:/w" -v /opt/discord-arbiter/data:/arbdata:ro \
+  -w /w --env-file "$E" ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
+  sh -c 'uv sync --locked -q && uv run pytest -m integration tests/integration -v -s'
+sudo rm -rf "$D"; rm -f "$E"
+```
+
+A run takes about 10 minutes and makes about 14 real summons (it respects the 20 s cooldown).
+Every message in channel A stays in the 24 h window, so run it at most a few times a day.
+Afterwards `tests/integration/cleanup.py` deletes the tester's threads and both bots' messages
+in the two test channels (keeping the watch notice); `ARBITER_TEST_NO_CLEANUP=1` keeps them.
+The tester bot needs the Message Content intent, View/Send/Read History/Create Public Threads
+plus Manage Messages and Manage Threads in both channels, and its id in `TRUSTED_BOT_IDS`.
+Slash commands can't be driven by a bot; check `/appeal`, `/recall`, the `-private` variants
+and the admin commands by hand.

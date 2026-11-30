@@ -29,6 +29,7 @@ services:
       # empty = default {"data_collection": "deny"}; "{}" = send no provider prefs
       OPENROUTER_PROVIDER_PREFS: ${OPENROUTER_PROVIDER_PREFS:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      SELECTOR_TIMEOUT_SECONDS: ${SELECTOR_TIMEOUT_SECONDS:-10}
       LLM_REASONING: ${LLM_REASONING:-off}
       # Round 12 resilience (all optional; empty = defaults, fallback off)
       LLM_DEADLINE_SECONDS: ${LLM_DEADLINE_SECONDS:-}

@@ -1,4 +1,7 @@
-"""Runtime configuration loaded from environment / `.env` (see docs/SPEC.md §5)."""
+"""Runtime configuration loaded from environment / `.env` (README "Configuration").
+
+Every field must be listed in README.md, `.env.example` and `deploy/compose.yaml`
+(enforced by tests/test_docs.py)."""
 
 from __future__ import annotations
 

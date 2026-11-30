@@ -19,329 +19,300 @@ each side exactly one `/appeal` — after that, the ruling stands.
 
 </div>
 
-## How it works
+**Contents:** [What it does](#what-it-does) · [Quick start](#quick-start) ·
+[Discord setup](#discord-setup) · [Configuration](#configuration) · [Commands](#commands) ·
+[How it works](#how-it-works) · [Privacy & data](#privacy--data) · [Operations](#operations) ·
+[Development](#development) · [License](#license)
 
-Arbiter quietly records messages in channels it is told to watch. When summoned
-(`@Arbiter …` or `/ask`) it picks the relevant part of the conversation and replies
-with a short, decisive answer, typically naming the winner of a dispute.
-Full design: [docs/SPEC.md](docs/SPEC.md).
+More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
+[open questions](docs/OPEN_QUESTIONS.md) · [changelog](CHANGELOG.md) ·
+[contributing](CONTRIBUTING.md) · [security](SECURITY.md)
 
-## Features
+## What it does
 
-- **Passive logging** of watched channels, including their threads and forum posts (each its
-  own isolated context). Edits and deletes are mirrored; deleted messages never reach the AI.
-- **Full history import** on `/watch` (newest first, resumable, rate-limit aware, progress in
-  `/arbiter status`, one-line notice when done) and **gap-fill** after restarts.
-- **Two-step AI pipeline**: a selector picks the relevant (possibly non-contiguous) messages
-  from the last 24 h, then the arbiter answers in 2–3 lines. The selector is skipped only for small
-  windows (≤ 100 messages and ≤ 10k tokens). Temperature 0.
-- **Verdict rules**: exactly one winner in a real dispute; single-person "rate X" summons are
-  judged against the strongest counter-argument; factual questions get plain answers.
-- **No re-rolls**: the same message set within 10 minutes returns the cached verdict
-  "(already ruled)". `/appeal` once per party per verdict; the result is final.
-- **Clarifying questions** for unclear summons; the summoner's reply (within 5 min, no
-  @mention needed) continues the summon.
-- **`/recall`** over the channel's whole history via SQLite FTS5 (keywords, dates, authors,
-  or the busiest conversation bursts in a period).
-- **Nickname learning** per guild: local heuristics propose candidates; the selector (no extra
-  calls) confirms or rejects them and flags abuse (slurs, poisoning, mocking nicknames). There
-  is no hard-coded blocklist or observer threshold — the AI judges abuse. Manual overrides and
-  an ignore list (`/alias ignore`) always win.
-- **Safety**: chat data is sent as delimited, escaped JSON marked untrusted; selector output is
-  schema-validated and ids are checked against the candidate set; every reply goes through an
-  output filter (line/char caps, mentions stripped, links only if they appeared in the source
-  messages) and is sent with `allowed_mentions=none`. Invisible Unicode (zero-width, bidi,
-  tag characters) is stripped both ways; emoji/script joiners, soft hyphens and the subdivision
-  flags are kept where they carry meaning. Only members who can read the channel's history
-  (View Channel + Read Message History) can summon Arbiter there.
-- **Usage limits**: per-user (20 s) and per-channel (5 s) cooldowns, per-guild daily cap (200,
-  overridable per guild via the admin CLI), all switchable with `LIMITS_ENABLED`. A follow-up
-  reply to a verdict skips the cooldowns once per member and verdict.
-- **Private files**: the database, its `-wal`/`-shm` and every backup / `BACKUP_COPY_DIR` copy
-  are created owner-only (mode 600; umask 077).
-- Status reply within a second (`🔍 Reading 143 messages…` → `⚖️ Deliberating…`), edited into
-  the answer; streaming edits only after ~2 s and at most every 1.5 s.
+- **Records quietly.** Channels enrolled with `/watch` (plus their threads and forum posts,
+  each its own isolated context) are logged to a local SQLite file. The whole history is
+  imported in the background, newest first; gaps are filled after restarts. Edits and deletes
+  are mirrored.
+- **Answers only when summoned.** `@Arbiter …` or `/ask` → a 2–3 line answer. In a real dispute
+  it names exactly one winner; a lone "rate my take" is judged against the strongest
+  counter-argument; factual questions get plain answers; unclear requests get one clarifying
+  question.
+- **Catches you up.** `/tldr` (one line) and `/summarize` (≤ 5 lines) cover the latest
+  conversation; `/recall` searches the channel's entire history (keywords, dates, authors).
+- **No re-rolls.** The same messages within 10 minutes return the cached verdict
+  "(already ruled)". Each party of a verdict may `/appeal` once; the appeal ruling is final.
+- **Learns nicknames** per server ("Al" = Alice) without extra AI calls; admins can correct
+  them with `/alias`.
+- **Safe by default.** Never pings anyone, never posts links that weren't in the chat, treats
+  chat text as untrusted data (prompt-injection hardening), stays inside the channel it was
+  asked in, and keeps every file owner-only.
+- **Bounded.** Per-user and per-channel cooldowns, a per-server daily cap, a hard deadline on
+  every AI call, an optional fallback model and a circuit breaker.
 
-## Commands
+## Quick start
 
-| Command | Who | What |
-|---|---|---|
-| `@Arbiter …` / `/ask question` | anyone | Answer or verdict, 2–3 lines |
-| `/appeal [argument]` | a party in the last verdict | Re-judge once; result is final |
-| `/tldr [topic]` / `/tldr-private [topic]` | anyone | 1-line gist (public / only you) |
-| `/summarize [topic]` / `/summarize-private [topic]` | anyone | ≤ 5 lines summary (public / only you) |
-| `/recall query` | anyone | Questions about old history in this channel, with dates |
-| `/aliases list` | anyone | Known nickname → member mappings (only you see it) |
-| `/alias set member alias` / `/alias remove member alias` | yourself; Manage Server for others | Manual alias correction |
-| `/alias ignore word` | Manage Server | Never treat a word as a nickname |
-| `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
-| `/arbiter status` | Manage Server (ephemeral) | Version/uptime, gateway latency, usage/cap, 24 h summons/latency, tokens & cost today/7 d, LLM + DB health, last backup/maintenance, DB/WAL size, free disk, watched channels + import progress ([Operations](#arbiter-status)) |
-| `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`, 1000); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
-| `/arbiter pause` / `/arbiter resume` | Manage Server (public confirmation) | Stop/resume answering in this server (still records) |
-| `/arbiter verdicts on\|off` | Manage Server (public confirmation) | Per-channel no-verdicts mode |
-| `/help` | anyone (ephemeral) | What Arbiter does, with example invocations |
-| `/version` | anyone (ephemeral) | Version, git commit, model ids |
+Images: `ghcr.io/nexusbetweenvoids/discord-arbiter` (multi-arch, signed; tags `main`,
+`sha-<commit>`, and `vX.Y.Z` / `X.Y` on releases). Run a pinned `sha-…` or `vX.Y.Z` tag, never
+`main`.
 
-Refusals and errors are one line saying what happened and what to do next (e.g. `⏳ Cooldown:
-try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
-slash commands only you see them. Every fixed string lives in `src/arbiter/messages.py`
-(snapshot-tested). `/arbiter …`, `/watch` and `/unwatch` are hidden from members without
-Manage Server / Manage Channels (still checked server-side).
-
-Replying to an Arbiter message only summons it if the reply text contains an explicit
-`@Arbiter` (Discord's automatic reply-ping doesn't count) — except when answering its
-clarifying question. Replying to a verdict with `@Arbiter why?` includes that verdict as context.
-
-## Configuration
-
-Copy `.env.example` to `.env` and fill in `DISCORD_TOKEN` and `LLM_API_KEY`. All keys are
-documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
-
-| Key | Default |
-|---|---|
-| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` |
-| `LLM_MODEL` / `SELECTOR_MODEL` | `deepseek/deepseek-v4.1-flash-1017` (pinned snapshot of DeepSeek V4.1 Flash) |
-| `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` (also when empty) — sent as OpenRouter's `provider` routing object; set `{}` for non-OpenRouter endpoints |
-| `LLM_REASONING` | `off` — OpenRouter `reasoning` control for both calls: `off` sends `{"effort":"none"}`; `minimal`/`low`/`medium`/`high` send that effort (reasoning text excluded); a number caps reasoning tokens (`{"max_tokens":N}`); `default` sends nothing (model default). Reasoning tokens count against each call's `max_tokens`, which is what cut answers short; an empty or `finish_reason=length` reply is retried once with reasoning off and twice the budget. Models whose reasoning is mandatory reject `effort: none`; use `minimal` or a small cap for those |
-| `CONTEXT_WINDOW_HOURS` | 24 |
-| `SUMMARY_GAP_MINUTES` | 45 — `/tldr`, `/summarize` (and @mention tldr/summary) cover the current/most recent conversation: from the newest message back to the first quiet gap longer than this, at least the last 30 messages, at most `MAX_CONTEXT_TOKENS`; all topics within it. With a `topic`, the selector searches the whole window |
-| `DB_PATH` | `/data/arbiter.sqlite3` |
-| `LLM_DEADLINE_SECONDS` | empty = auto (see [Resilience](#resilience)) |
-| `LLM_FALLBACK_MODEL` | empty (off) |
-| `LLM_BREAKER_THRESHOLD` / `_WINDOW_SECONDS` / `_COOLDOWN_SECONDS` | 5 / 120 / 60 |
-| `DB_STARTUP_CHECK` | `quick` |
-| `LOG_LEVEL` / `LOG_FORMAT` | `INFO` / `text` (`json`: one object per line, see [Operations](#operations)) |
-
-**Selector skip rule.** The selector call *runs* when the candidate window has more than
-`SELECTOR_SKIP_MESSAGES` (100) messages **or** more than `SELECTOR_SKIP_TOKENS` (10 000) tokens
-(`should_skip_selector` in `src/arbiter/pipeline.py`). It is skipped only when the window is
-within **both** limits; such small windows go to the arbiter whole. Raise both limits to send
-larger windows straight to the arbiter; lower either to make the selector kick in earlier.
-
-Optional extras beyond the spec: `DISPLAY_TIMEZONE` (IANA name for HH:MM timestamps, default
-`UTC`), `HEARTBEAT_PATH` (default `heartbeat` next to the DB), `TRUSTED_BOT_IDS` (bot accounts
-treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7), `BACKUP_COPY_DIR`
-(empty; see [Backups & restore](#backups--restore)), `ARBITER_INSTANCE` (`arbiter`, the
-subfolder of `BACKUP_COPY_DIR`), `GUILD_DAILY_CAP_MAX` (1000, upper bound
-for `/arbiter cap`).
-
-### Resilience
-
-Every external call is bounded; failures end in one line for the user, never a hang.
-
-- **LLM deadline.** `LLM_TIMEOUT_SECONDS` is an *idle* timeout: a provider that keeps sending
-  SSE keep-alives (`: OPENROUTER PROCESSING`) would never trip it. Every call also has a hard
-  total deadline, `LLM_DEADLINE_SECONDS` (auto: 60 s with reasoning off, 180 s with reasoning on,
-  +1 s per 40 tokens above a 1600-token budget; the selector gets 3× `SELECTOR_TIMEOUT_SECONDS`,
-  at least 30 s). Hitting it shows the usual "timed out" line.
-- **Retries.** Only before any output, only transient failures (HTTP 429/5xx/408, connection
-  errors): one retry for the arbiter call with full-jitter backoff, or the provider's
-  `Retry-After` when ≤ 20 s (longer: fail/fall back instead of waiting). Timeouts are not
-  retried. The OpenAI SDK's own retries are off, so nothing retries twice. Discord 429s are left
-  to discord.py.
-- **Fallback model** (`LLM_FALLBACK_MODEL`, off by default; `LLM_FALLBACK_BASE_URL` /
-  `LLM_FALLBACK_API_KEY` default to the primary's). Used for the arbiter call when the primary
-  fails provider-side (5xx, 429, 404, timeouts, unreachable, garbage) before streaming anything —
-  never for request/config errors (400/401/403/413). Logged as WARNING and shown in
-  `/arbiter status` (`fallback \`model\` used N× (last … ago)`) for 24 h. The selector keeps its
-  own fallback (recent window / keyword search). OpenRouter-only request parameters (the
-  `provider` routing object, `reasoning`) go to `LLM_BASE_URL` and other OpenRouter URLs only:
-  a fallback or selector on another endpoint gets neither, unless `LLM_FALLBACK_REASONING` is
-  set for the fallback.
-- **Circuit breaker.** `LLM_BREAKER_THRESHOLD` (5) consecutive provider failures within
-  `LLM_BREAKER_WINDOW_SECONDS` (120) open the circuit: summons fail fast with "⚠️ The AI
-  provider is failing right now — try again in a minute." (or go straight to the fallback) for
-  `LLM_BREAKER_COOLDOWN_SECONDS` (60); then one probe call decides. Selector and arbiter share
-  one breaker when they use the same endpoint and model. `/arbiter status` shows `LLM: ⚠️
-  provider failing — fast-fail for Ns more` while open.
-- **SQLite.** `busy_timeout` 5 s; a write that still finds the database locked is rolled back
-  and retried twice (jittered). Every failed write is rolled back, so a half-done transaction
-  never lingers on the shared connection. Disk full / read-only / I/O errors are logged once
-  with what to do (then a reminder every 10 min with the count), shown in `/arbiter status`
-  (`⚠️ Storage: database full — N write(s) failed since HH:MM`) and cleared by the next
-  successful write; the bot keeps running (no crash loop). Event handlers that fail on such
-  errors log one line every 5 min instead of a traceback per message.
-- **Startup check.** An existing database gets `PRAGMA quick_check` before anything writes to
-  it (`DB_STARTUP_CHECK=full` for `integrity_check`, `off` to skip). A damaged file → exit 6
-  with a pointer to [Restore](#restore); nothing is changed.
-- **Background loops** (heartbeat, nightly backup + maintenance, history importer) are
-  supervised: a crash is logged with its traceback and the loop restarts with exponential
-  backoff (2 s … 5 min). All are cancelled cleanly on shutdown.
-- **Reconnects.** `on_ready` and `on_resumed` run the gap-fill pass single-flight (a reconnect
-  during a pass queues exactly one more); gap-fill is idempotent (`INSERT OR IGNORE`).
-- **Crash loops.** Slash commands are re-registered only when they, the application id or the
-  build changed (or once a day; `FORCE_COMMAND_SYNC=true` on every start), and a failed sync
-  no longer stops startup. After 3 unclean exits within 15 min the bot waits 30 s, 60 s … 5 min
-  before logging in to Discord again (protects the daily IDENTIFY budget; SIGTERM still stops
-  it at once). A clean stop (e.g. a deploy) clears that history. Docker's restart backoff
-  applies on top.
-- **Memory.** All in-memory maps are bounded: per-channel locks are dropped when idle,
-  cooldown stamps are pruned, pending clarifications are capped at 1000, follow-up/hint/
-  deleted-id memories at 10 000.
-
-### Privacy
-
-- Data lives in a local SQLite file (WAL) on the `/data` volume; retention is unlimited.
-  A nightly backup (03:00 UTC) is written to `/data/backups`, keeping the last `BACKUP_KEEP` (7);
-  see [Backups & restore](#backups--restore). Plan disk space for roughly
-  `(BACKUP_KEEP + 1) × database size` plus one copy per schema upgrade and per restore.
-- Nothing is sent to the AI except during a summon/command. The selector sees the candidate
-  window (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages.
-- No message content, member names or channel names are logged, at any level (DEBUG adds
-  per-call token counts and timings only; the HTTP/SQL/gateway libraries stay at INFO even
-  with `LOG_LEVEL=DEBUG`). See [Operations](#operations).
-
-## Discord application setup
-
-1. Developer Portal → your application → **Bot** → reset/copy the token into `.env`.
-2. Enable the privileged intents **Message Content Intent** and **Server Members Intent**
-   (the bot exits with a clear error if they are off).
-3. Invite with scopes `bot` + `applications.commands` and permissions: View Channels,
-   Read Message History, Send Messages, Send Messages in Threads, Embed Links.
-   (Manage Threads is optional and only needed to import *private* archived threads.)
-4. Set `DEV_GUILD_ID` to a test server for instant command sync; leave empty for global sync
-   (can take up to an hour to appear).
-5. Keep tokens only in `.env` on the Docker host.
-
-## Deployment
-
-Images are published to `ghcr.io/nexusbetweenvoids/discord-arbiter`
-(tags: `main`, `sha-<commit>`, and `vX.Y.Z` / `X.Y` on releases); `/version` reports the
-version and commit baked into the image.
-
-On the Docker host (`joey@docker`) the stack is managed in **Dockhand** with
-[deploy/compose.yaml](deploy/compose.yaml). All data lives on the host in
-`/opt/discord-arbiter/data` (bind-mounted at `/data`; no Docker named volume).
-
-1. Create the host data folder, owned by the container's non-root uid:
+1. Set up the Discord application ([Discord setup](#discord-setup)) and get an
+   [OpenRouter](https://openrouter.ai) (or other OpenAI-compatible) API key.
+2. Create the data folder, owned by the container's non-root uid **10001**:
 
    ```sh
    sudo mkdir -p /opt/discord-arbiter/data && sudo chown 10001:10001 /opt/discord-arbiter/data
    ```
 
-2. In Dockhand, create a stack in environment **home** named **discord-arbiter**, paste
-   `deploy/compose.yaml`, and set the variables in Dockhand's env editor: at least
-   `ARBITER_TAG` (a pinned tag such as `sha-abc1234` — not `main`), `DISCORD_TOKEN` and
-   `LLM_API_KEY`; optionally anything else from `.env.example`. The compose file passes every
-   setting through explicitly, so no `.env` file is required (one next to the compose file is
-   still picked up if present). Optional: `ARBITER_DATA_DIR` to use another host folder.
-3. Deploy. The container runs as uid 10001 with a read-only root filesystem, restarts
-   `unless-stopped`, and reports health via `python -m arbiter.healthcheck`, which checks
-   that the bot touched `/data/heartbeat` (i.e. `/opt/discord-arbiter/data/heartbeat`) within
-   the last 3 minutes while connected to Discord.
-
-**Host backups:** if you back up `/opt`, copy the consistent snapshots in
-`/opt/discord-arbiter/data/backups/` rather than the live `arbiter.sqlite3` — in WAL mode the
-live file (plus `-wal`/`-shm`) can be inconsistent mid-write. `docker exec discord-arbiter python
--m arbiter.admin backup` writes a fresh snapshot on demand.
-
-### Backups & restore
-
-Backups live in `/data/backups` (host: `/opt/discord-arbiter/data/backups`), which must be
-writable by uid 10001. Every backup is an online SQLite copy written to a temp file, checked
-with `PRAGMA integrity_check`, fsynced and then renamed into place, so every `*.sqlite3` there is
-a complete, verified, single-file database (no `-wal`/`-shm` needed).
-Backups and the instance lock are owner-only (files 600, `backups/` 700); on startup the bot
-also tightens older backups (from before round 10) in `backups/` (before connecting) and in
-`$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` (in the background, given up after 30 s so a stuck NAS
-can't block startup); best effort, logged only when a mode changed.
-
-- `arbiter-<UTC stamp>.sqlite3`: nightly at 03:00 UTC, plus on startup when the newest one is
-  older than 24 h (missed night). Only the newest `BACKUP_KEEP` (7) are kept.
-- `pre-migrate-v<from>-to-v<to>-<UTC stamp>Z.sqlite3`: written before any schema migration of an
-  existing database. If it cannot be written or verified the bot **refuses to start** (exit 5,
-  nothing migrated). If the migration itself fails, the next start reuses that copy instead of
-  writing another (only the newest copy per from/to pair is kept). They are otherwise **never
-  pruned** — delete old ones by hand. Temp files left by a killed backup are swept after 1 h.
-- `/arbiter status` shows the last result (`✓ 12.3 MB` or `⚠ failed: reason`) and warns when the
-  last successful backup is older than 36 h (also logged as WARNING). A stale backup does not
-  make the container unhealthy.
-
-**Second copy (`BACKUP_COPY_DIR`).** Set it to a directory inside the container, typically a
-second bind mount on another disk or a NAS share (uncomment the example volume in
-`deploy/compose.yaml`, e.g. `/mnt/nas/arbiter:/backup-copy`, and set
-`BACKUP_COPY_DIR=/backup-copy`; the host folder must be writable by uid 10001). After every
-successful regular backup the verified file is copied atomically (temp file, size +
-`integrity_check`, fsync, rename) into `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` (default
-subfolder `arbiter`), and only that subfolder is pruned to the same `BACKUP_KEEP`. Use a
-dedicated folder for Arbiter backups; if several bot instances share one, give each its own
-`ARBITER_INSTANCE` so they never prune each other's files. The
-directory is never created by the bot, so a missing mount shows up as an error instead of
-silently filling the container. A failed copy is logged as WARNING and shown in `/arbiter status`
-(`⚠ copy failed: …`) but never fails the backup. There is deliberately no "post-backup shell
-command" hook: running commands from environment variables is not supported.
-
-**Maintenance.** After the nightly backup the bot runs, on a separate connection in a worker
-thread: `PRAGMA optimize` (bounded), weekly an incremental FTS5 merge (stepwise `optimize`, short
-write transactions with a 2-minute budget), and `PRAGMA wal_checkpoint(TRUNCATE)` if the `-wal`
-file exceeds 64 MB. Duration is logged; the last result is kept in the `meta` table.
-`PRAGMA optimize` also runs on a clean shutdown. `/arbiter status` shows DB and WAL size, the
-server's stored message count and free space on `/data` (⚠ below 1 GB or 10 %).
-
-#### Restore
-
-`python -m arbiter.admin restore <file>` verifies the backup (integrity + schema version),
-saves the current database to `backups/pre-restore-<UTC stamp>Z.sqlite3` (verified, one per
-restore, **never auto-pruned**), copies the backup into place atomically and removes the old
-`-wal`/`-shm`. It refuses to run while the bot is running: the bot holds an exclusive lock on
-`/data/arbiter.lock` for its whole lifetime (also while disconnected from Discord; the kernel
-drops it when the process exits), and as a secondary hint the heartbeat must be older than 2
-minutes (a clean stop — `docker stop` / Dockhand Stop, which sends SIGTERM — removes it). The bot
-must be **stopped** — run the restore in a one-off container on the same data folder:
-
-1. Optional, while the bot runs: `docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>`
-2. **Stop** the stack in Dockhand (or `docker compose stop arbiter` in the stack folder).
-3. Restore in a one-off container (same image, uid 10001, `/data` mount):
+3. Deploy [deploy/compose.yaml](deploy/compose.yaml) with at least `ARBITER_TAG`,
+   `DISCORD_TOKEN` and `LLM_API_KEY` set:
 
    ```sh
-   # in the stack folder (same env as the stack):
-   docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
-   # or without the compose env (needs no tokens):
-   docker run --rm --user 10001:10001 -v /opt/discord-arbiter/data:/data \
-     ghcr.io/nexusbetweenvoids/discord-arbiter:<ARBITER_TAG> \
-     python -m arbiter.admin restore /data/backups/<file>
+   cd deploy && cp ../.env.example .env   # fill in ARBITER_TAG, DISCORD_TOKEN, LLM_API_KEY
+   docker compose up -d && docker compose logs -f
    ```
 
-   It prints `OK: restored … (schema vN, M messages, size)` and where the previous database was
-   saved. A backup with an older schema is migrated on the next start (after its own
-   pre-migrate backup); a backup from a newer schema is refused (use a newer image).
-4. **Start** the stack again in Dockhand.
+4. In Discord, run `/watch` in a channel, then try `@Arbiter who's right?` or `/help`.
 
-`--force` skips only the heartbeat check (after a crash, when the heartbeat file is still
-fresh) and, if the current database is too damaged to snapshot, keeps a raw copy of its files
-as `pre-restore-…` instead of refusing. It **never** overrides the instance lock. A second bot
-on the same data folder also refuses to start (exit 5). Exit codes: `0` ok, `1` failed (nothing changed),
-`3` bot appears to be running.
+**Dockhand.** On the owner's Docker host the stack is managed in Dockhand (environment
+**home**, stack **discord-arbiter**): paste `deploy/compose.yaml` and set the variables in
+Dockhand's env editor. The compose file passes every setting through explicitly, so no `.env`
+file is needed (one next to it is still read if present). Step-by-step deploy, rollback and
+restore: [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
-### Admin maintenance
+The container runs as uid 10001 with a read-only root filesystem, no capabilities and
+`no-new-privileges`, restarts `unless-stopped`, and is healthy while the bot touches
+`/data/heartbeat` (every 30 s while connected; stale after 3 minutes).
 
-```sh
-docker exec discord-arbiter python -m arbiter.admin set-cap <guild_id> 500        # or 'default' (= /arbiter cap)
-docker exec discord-arbiter python -m arbiter.admin backup                         # prints OK/FAILED
-docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>
-# restore: stack stopped, see "Restore" above
-docker compose run --rm --no-deps arbiter python -m arbiter.admin restore /data/backups/<file>
-docker exec discord-arbiter python -m arbiter.admin purge-channel <channel_id> --yes  # irreversible
+## Discord setup
+
+1. [Developer Portal](https://discord.com/developers/applications) → **New Application** →
+   **Bot** → reset/copy the token into `DISCORD_TOKEN`. Keep it only on the Docker host.
+2. On the same page enable the privileged intents **Message Content Intent** and **Server
+   Members Intent**. Without them the bot exits with code 4 and names both.
+3. Invite it with scopes `bot` + `applications.commands` and permissions integer
+   **274877991936** = View Channels, Send Messages, Send Messages in Threads, Embed Links,
+   Read Message History:
+
+   ```
+   https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot+applications.commands&permissions=274877991936
+   ```
+
+   Optional: add **Manage Threads** (integer **292057861120**) to import *private* archived
+   threads.
+4. Optional: set `DEV_GUILD_ID` to a test server for instant command registration. Global
+   commands can take up to an hour to appear the first time.
+
+## Configuration
+
+Settings come from the environment (or a `.env` file next to the process; see
+[.env.example](.env.example)). Empty values mean the default. Only `DISCORD_TOKEN` and
+`LLM_API_KEY` are required. An invalid value stops the bot at start with exit code 2 and the
+name of the offending setting (never its value).
+
+### Discord and AI provider
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DISCORD_TOKEN` | required | Bot token |
+| `DEV_GUILD_ID` | empty | Register slash commands in this server only (instant); empty = global |
+| `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call |
+| `LLM_API_KEY` | required | Key for `LLM_BASE_URL` |
+| `LLM_MODEL` | `deepseek/deepseek-v4.1-flash-1017` | Arbiter model (pinned snapshot of DeepSeek V4.1 Flash) |
+| `SELECTOR_BASE_URL` | empty | Selector / recall-planner endpoint; empty = `LLM_BASE_URL` |
+| `SELECTOR_API_KEY` | empty | Selector key; empty = `LLM_API_KEY` |
+| `SELECTOR_MODEL` | empty | Selector model; empty = `LLM_MODEL` |
+| `OPENROUTER_PROVIDER_PREFS` | `{"data_collection": "deny"}` | OpenRouter `provider` routing object (JSON). Empty = the default; `{}` = send none. Sent only to `LLM_BASE_URL` and OpenRouter URLs |
+| `LLM_REASONING` | `off` | OpenRouter `reasoning` control for both calls: `off`, `minimal`/`low`/`medium`/`high`, a reasoning-token cap (e.g. `512`), or `default` (send nothing). Reasoning tokens count against each call's output budget; models with mandatory reasoning need `minimal` or a cap |
+
+### Resilience
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_TIMEOUT_SECONDS` | `30` | Idle (read) timeout of the arbiter call |
+| `SELECTOR_TIMEOUT_SECONDS` | `10` | Idle timeout of the selector / recall planner (no HTTP retries; the pipeline retries once, then falls back) |
+| `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget. The selector gets max(30 s, 3 × its timeout) |
+| `LLM_FALLBACK_MODEL` | empty | Fallback model for the arbiter call on provider-side failures (5xx, 429, 404, timeouts, unreachable); never on 400/401/403/413. Empty = off |
+| `LLM_FALLBACK_BASE_URL` | empty | Fallback endpoint; empty = `LLM_BASE_URL` |
+| `LLM_FALLBACK_API_KEY` | empty | Fallback key; empty = `LLM_API_KEY` |
+| `LLM_FALLBACK_REASONING` | empty | Fallback's reasoning control (values as `LLM_REASONING`); empty = inherit on `LLM_BASE_URL`/OpenRouter URLs, none elsewhere |
+| `LLM_BREAKER_THRESHOLD` | `5` | Consecutive provider failures that open the circuit breaker; `0` disables it |
+| `LLM_BREAKER_WINDOW_SECONDS` | `120` | Window in which those failures must happen |
+| `LLM_BREAKER_COOLDOWN_SECONDS` | `60` | How long summons fail fast (or go straight to the fallback) before one probe call |
+| `FORCE_COMMAND_SYNC` | `false` | Re-register slash commands on every start (normally only when they, the app id or the build changed, or once a day) |
+| `DB_STARTUP_CHECK` | `quick` | Database check before anything writes: `quick` (`PRAGMA quick_check`), `full` (`integrity_check`) or `off`. A damaged file → exit 6 |
+
+### Context and pipeline
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONTEXT_WINDOW_HOURS` | `24` | How far back a summon looks |
+| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window |
+| `SELECTOR_SKIP_MESSAGES` | `100` | The selector runs when the window has more messages than this **or** … |
+| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both |
+| `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
+| `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
+| `RECALL_MAX_TOKENS` | `15000` | Token cap on the excerpts `/recall` sends to the model |
+| `IMPORT_FULL_HISTORY` | `true` | Import a channel's whole history on `/watch` |
+| `DISPLAY_TIMEZONE` | `UTC` | IANA timezone for HH:MM timestamps shown to the model and in answers |
+
+### Usage limits
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LIMITS_ENABLED` | `true` | Master switch for all limits below |
+| `USER_COOLDOWN_SECONDS` | `20` | Per-user cooldown between summons |
+| `CHANNEL_COOLDOWN_SECONDS` | `5` | Per-channel cooldown |
+| `GUILD_DAILY_REQUEST_CAP` | `200` | Summons per server per UTC day (override per server with `/arbiter cap`) |
+| `GUILD_DAILY_CAP_MAX` | `1000` | Upper bound for `/arbiter cap <value>` |
+
+### Storage, backups and logging
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DB_PATH` | `/data/arbiter.sqlite3` | SQLite database; backups go to `backups/` next to it |
+| `HEARTBEAT_PATH` | empty | Heartbeat file for the healthcheck; empty = `heartbeat` next to `DB_PATH` |
+| `BACKUP_KEEP` | `7` | Nightly backups kept (pre-migrate / pre-restore copies are never pruned) |
+| `BACKUP_COPY_DIR` | empty | Existing directory (e.g. a NAS bind mount) that receives a verified copy of each nightly backup; empty = off |
+| `ARBITER_INSTANCE` | `arbiter` | Subfolder of `BACKUP_COPY_DIR` this instance writes and prunes |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `LOG_FORMAT` | `text` | `text` or `json` (one object per line) |
+| `TRUSTED_BOT_IDS` | empty | Comma-separated bot user ids treated like humans — only for the integration tester bot |
+
+### Deployment variables
+
+Read by [deploy/compose.yaml](deploy/compose.yaml) or baked into the image, not by the bot's
+settings:
+
+| Compose variable | Default | Meaning |
+|---|---|---|
+| `ARBITER_TAG` | required | Image tag to run (`sha-<commit>` or `vX.Y.Z`) |
+| `ARBITER_DATA_DIR` | `/opt/discord-arbiter/data` | Host folder bind-mounted at `/data` (owned by 10001:10001) |
+| `ARBITER_VERSION` | image build arg | Version shown by `/version` and `/arbiter status` |
+| `GIT_COMMIT` | image build arg | Commit shown by `/version` and `/arbiter status` |
+
+## Commands
+
+| Command | Options | Who | What |
+|---|---|---|---|
+| `/ask` | `question` | anyone | Same as `@Arbiter …`: an answer or a verdict, 2–3 lines |
+| `/appeal` | `argument` | a party in the last verdict | Re-judge the last verdict once; the result is final |
+| `/tldr` | `topic` | anyone | One-line gist of the latest conversation (public) |
+| `/tldr-private` | `topic` | anyone | Same, only you see it |
+| `/summarize` | `topic` | anyone | ≤ 5-line summary of the latest conversation (public) |
+| `/summarize-private` | `topic` | anyone | Same, only you see it |
+| `/recall` | `query` | anyone | Questions about old history in this channel, answered with dates |
+| `/aliases list` | — | anyone | Known nickname → member mappings (only you see it) |
+| `/alias set` | `member`, `alias` | yourself; Manage Server for others | Add a nickname for a member |
+| `/alias remove` | `member`, `alias` | yourself; Manage Server for others | Remove a nickname (autocompletes) |
+| `/alias ignore` | `word` | Manage Server | Never treat a word as a nickname (in-jokes) |
+| `/watch` | `channel` | Manage Channels | Start logging a channel, forum or thread (default: this one) and import its history |
+| `/unwatch` | `channel` | Manage Channels | Stop logging (stored data is kept) |
+| `/arbiter status` | — | Manage Server (ephemeral) | Health and usage overview ([fields](#arbiter-status)) |
+| `/arbiter cap` | `value`, `reset` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
+| `/arbiter pause` | — | Manage Server (public) | Stop answering in this server (still records) |
+| `/arbiter resume` | — | Manage Server (public) | Resume answering |
+| `/arbiter verdicts` | `mode` | Manage Server (public) | `off`: no winners in this channel (answers and summaries still work); `on` |
+| `/help` | — | anyone (ephemeral) | What Arbiter does, with examples |
+| `/version` | — | anyone (ephemeral) | Version, git commit and model ids |
+
+There are no context-menu commands. Options are optional except `question`, `query`,
+`member`, `alias`, `word` and `mode`.
+
+**Mentions.** `@Arbiter <question>` in a watched channel works like `/ask`; a bare `@Arbiter`
+infers the question from recent messages or the message it replies to. Replying to an Arbiter
+message only summons it if the reply text contains an explicit `@Arbiter` (Discord's automatic
+reply-ping doesn't count) — except when answering its clarifying question within 5 minutes.
+`@Arbiter why?` in reply to a verdict follows up on that verdict.
+
+**Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
+try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
+slash commands only you see them. Every fixed string lives in
+[src/arbiter/messages.py](src/arbiter/messages.py). `/arbiter …`, `/watch` and `/unwatch` are
+hidden from members without Manage Server / Manage Channels and checked again server-side.
+Summoning in a channel requires View Channel **and** Read Message History there.
+
+## How it works
+
+- **Ingest.** Every message in a watched channel or thread is stored (text only; attachments
+  become `[image]`/`[attachment]` placeholders). Edits update, deletes remove. Other bots are
+  ignored.
+- **Window.** A summon loads the last `CONTEXT_WINDOW_HOURS` of *this* channel or thread, up to
+  `MAX_CONTEXT_TOKENS`, rendered compactly with short ids (`#12 14:02 Bob: …`). No Discord
+  history fetch at summon time.
+- **Selector (call 1).** For larger windows a cheap model picks the relevant (possibly
+  non-contiguous) messages, the intent and alias feedback. Small windows skip it.
+- **Arbiter (call 2).** The answer model gets only the selected messages and strict rules
+  (brevity, one winner, English, untrusted data), at temperature 0, and streams the reply.
+- **Filter and deliver.** Line/char caps, mentions stripped, links only if they appeared in
+  the source messages, internal ids removed; sent with no pings. The status line
+  (`🔍 Reading 143 messages…` → `⚖️ Deliberating…`) is edited into the answer.
+- **Recall** is separate: a planner call turns the question into an FTS5 query over the
+  channel's whole history, then the arbiter answers from the excerpts.
+
+```mermaid
+flowchart LR
+    D[Discord message / slash command] --> I[Ingest → SQLite + FTS5]
+    S[Summon] --> L{Limits, permissions,\nwatched?}
+    L -->|refused| R[One-line reply]
+    L --> W[Candidate window\nthis channel only]
+    W -->|large| SEL[Selector call]
+    W -->|small| ARB
+    SEL --> ARB[Arbiter call\nstreamed]
+    ARB --> F[Output filter] --> O[Edited reply\nno pings]
+    I -.-> W
 ```
+
+Design details: [docs/SPEC.md](docs/SPEC.md).
+
+## Privacy & data
+
+- **What is stored** (SQLite, WAL mode, on `/data`): watched channels and threads, messages
+  (author id and name, text, timestamps, reply links) with a full-text index, member names, aliases,
+  verdicts with a snapshot of the judged messages, appeals, daily usage counters, per-server
+  settings, import checkpoints and daily metrics rollups (counts, tokens, cost — no content).
+- **Retention: unlimited.** `/unwatch` stops recording but keeps the data. To delete a channel's
+  data use `python -m arbiter.admin purge-channel <channel_id> --yes` (irreversible; nightly
+  backups keep it for up to `BACKUP_KEEP` days).
+- **Edits and deletes are mirrored.** Deleted messages are removed from the table and the index
+  and never reach the AI, also not in appeals or follow-ups. Verdict snapshots keep the text as
+  judged.
+- **What reaches the AI:** nothing outside a summon or command. The selector sees the candidate
+  window; the arbiter sees only the selected messages (or the whole small window). OpenRouter
+  requests ask for providers that don't keep data (`OPENROUTER_PROVIDER_PREFS`).
+- **Permissions checks:** summoners need View Channel + Read Message History in the channel;
+  `/watch` checks Manage Channels in the *target* channel and refuses unless the consent
+  notice can be posted there; admin commands re-check Manage Server server-side.
+  `/arbiter status` hides the names of channels the admin can't view.
+- **Files are owner-only:** the database, its `-wal`/`-shm`, backups and `BACKUP_COPY_DIR`
+  copies are mode 600 (umask 077; `backups/` is 700).
+- **Logs** never contain message content, member names or channel names, at any level
+  (`LOG_LEVEL=DEBUG` adds token counts and timings; the HTTP/SQL/gateway libraries stay at INFO).
+- **Backups:** nightly at 03:00 UTC to `/data/backups` (verified, atomic), the last
+  `BACKUP_KEEP` kept, optionally copied to `BACKUP_COPY_DIR`. Plan disk space for roughly
+  `(BACKUP_KEEP + 1) × database size`.
+
+Consent is by presence: `/watch` posts a public notice, and there is no per-user opt-out.
 
 ## Operations
 
+Day-to-day procedures (deploy, rollback, restore, failure playbook, secret rotation) are in
+[docs/RUNBOOK.md](docs/RUNBOOK.md). Reference:
+
 ### Logs
 
-One logger per module (`arbiter.<module>`), written to stderr (`docker logs`). Levels:
-**DEBUG** detail (each LLM call's tokens/finish reason, per-channel gap-fill), **INFO**
-lifecycle (start, login, command sync, backups, maintenance, migrations) plus exactly **one
-`summon` line per summon/command**, **WARNING** degraded but working (LLM retry/fallback,
-selector fallback, failed copy), **ERROR** needs attention (auth failure, circuit open, backup
-failed, storage errors). Identical WARNING/ERROR lines within 60 s are collapsed (tracebacks
-only with the same exception type and message); when the minute is over, one line says
-`… (repeated N× in the last 60 s)`.
+Written to stderr (`docker logs discord-arbiter`), one logger per module (`arbiter.<module>`).
+**DEBUG** detail (each LLM call's tokens/finish reason) · **INFO** lifecycle (start, login,
+command sync, backups, maintenance, migrations) plus exactly one `summon` line per summon ·
+**WARNING** degraded but working (retry, fallback, selector fallback, failed copy, stale
+backup) · **ERROR** needs attention (auth, circuit open, backup failed, storage errors).
+Identical WARNING/ERROR lines within 60 s are collapsed into `… (repeated N× in the last 60 s)`.
 
-`LOG_FORMAT=text` (default): `2026-11-30 01:29:07,865 INFO arbiter.telemetry: summon …`.
-`LOG_FORMAT=json`: one JSON object per line with `ts` (UTC ISO 8601), `level`, `logger`, `msg`,
-any structured fields and `exc` (traceback) — e.g. for Loki/Vector/`jq`.
+`LOG_FORMAT=text`: `2026-11-30 01:29:07,865 INFO arbiter.telemetry: summon …`.
+`LOG_FORMAT=json`: one object per line with `ts` (UTC ISO 8601), `level`, `logger`, `msg`, the
+structured fields and `exc` (traceback) — for Loki, Vector or `jq`.
 
-The summon line (logger `arbiter.telemetry`) is the single source for the metrics below:
+The summon line (logger `arbiter.telemetry`) is the source of every metric:
 
 ```
 summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
@@ -349,22 +320,19 @@ summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_
 
 | Field | Meaning |
 |---|---|
-| `kind` | `verdict`, `question`, `tldr`, `summary`, `recall`, `appeal`, `clarify` (Arbiter asked back), `follow-up` (question about an earlier verdict). For refusals: what was asked for |
-| `path` | `skip` (window went straight to the arbiter), `selector`, `rejudge` (reply to a verdict: its messages are reused), `cached` (an earlier verdict on the same messages), `direct` (`/recall`, `/appeal`), `none` (refused before any work) |
+| `kind` | `verdict`, `question`, `tldr`, `summary`, `recall`, `appeal`, `clarify`, `follow-up`; for refusals what was asked for |
+| `path` | `skip` (no selector), `selector`, `rejudge` (reply to a verdict), `cached`, `direct` (`/recall`, `/appeal`), `none` (refused) |
 | `guild`, `channel` | ids only — never names or content |
-| `window_msgs`, `window_tokens` | candidate window (recall: excerpts found; appeal: messages re-read) |
-| `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon incl. delivery (ms from the start of the summon) |
-| `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over every LLM call of the summon (selector, retries, arbiter) |
-| `cost` | USD, when the provider reports it (OpenRouter `usage.cost`; `-` otherwise) |
-| `model`, `fallback`, `llm_calls` | model that answered, whether `LLM_FALLBACK_MODEL` did, number of calls |
+| `window_msgs`, `window_tokens` | candidate window (recall: excerpts; appeal: messages re-read) |
+| `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon (ms) |
+| `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over all LLM calls of the summon |
+| `cost` | USD when the provider reports it (OpenRouter `usage.cost`), else `-` |
+| `model`, `fallback`, `llm_calls` | answering model, whether the fallback answered, number of calls |
 | `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
-
-Requests to OpenRouter URLs carry `usage: {"include": true}` (usage accounting) so the
-response reports `usage.cost`; other endpoints never get that field.
 
 ### `/arbiter status`
 
-Ephemeral, Manage Server only. A compact block; lines without anything to say are left out:
+Ephemeral, Manage Server only; lines with nothing to say are left out:
 
 ```
 **Arbiter status** · ▶️ active · limits on · v0.1.0 (abc1234) · up 3 h 05 min
@@ -382,141 +350,126 @@ Storage: DB 1.2 GB (+WAL 3.1 MB) · 412,345 msgs · free 50.0 GB (42%)
 • 12 threads/posts: 345 msgs
 ```
 
-- **Header**: paused/active, limits, version (commit) and uptime.
-- **Usage today**: this server's summons against its daily cap (`/arbiter cap`), models.
-- **Gateway** heartbeat latency, watched channels/threads, and the state of the channel the
-  command ran in.
-- **Summons 24 h** (this server, in memory, last 24 h, at most 5000 events): by kind and
-  outcome, top error kinds, answers by the fallback model, verdict-cache hits / verdicts.
-  **Latency** p50/p95 of successful summons (total and time to first token).
-- **Tokens** today and over 7 days (UTC days, this server): prompt (share served from the
-  provider's prompt cache) / completion tokens and cost when reported. Persisted as daily
-  rollups (table `metrics_daily`, schema v7, written every minute and on shutdown, kept 400
-  days), so they survive restarts.
-- **LLM**: circuit breaker state (`✓ ok`, `⚠️ provider failing — fast-fail for Ns more`,
-  `recovering`), breaker trips and the last provider error in 24 h, fallback model state.
-- **DB**: `✓ writes ok` or the storage problem (full / read-only / I/O) since when.
-- **Backup / maintenance / storage** as before ([Backups & restore](#backups--restore)).
-- **Channels**: the first 5 watched channels by name, the rest counted. Channels the invoking
-  admin can't view are listed without their name.
+| Line | Shows |
+|---|---|
+| Header | paused/active, limits on/off, version (commit), uptime |
+| Usage today | this server's summons against its daily cap, model ids |
+| Gateway | heartbeat latency, watched channels/threads, state of the current channel |
+| Summons 24 h | by kind and outcome, top error kinds, fallback answers, verdict-cache hits (in memory, ≤ 5000 events) |
+| Latency | p50/p95 of successful summons, total and time to first token |
+| Tokens | today and 7 days (UTC): prompt (share cached) / completion, cost — from the `metrics_daily` table, survives restarts |
+| LLM | breaker state (`✓ ok`, `⚠️ provider failing — fast-fail for Ns more`, `recovering`), last provider error, fallback use |
+| DB | `✓ writes ok` or the storage problem (full / read-only / I/O) and since when |
+| Last backup | last result (`✓ size` / `⚠ failed: …`, warns when > 36 h old), copy result, last maintenance |
+| Storage | DB and WAL size, stored messages, free space on `/data` (⚠ below 1 GB or 10 %) |
+| Channels | first 5 watched channels with message counts, import progress, verdicts-off flag |
 
-The Docker healthcheck is unchanged: `python -m arbiter.healthcheck` only checks that the
-heartbeat file is fresh (the bot is connected to the gateway).
+### Backups, restore and maintenance
+
+- **Nightly backup** at 03:00 UTC (and at start-up if the newest is older than 24 h):
+  `/data/backups/arbiter-<UTC stamp>.sqlite3`, written to a temp file, `integrity_check`ed,
+  fsynced and renamed — every `*.sqlite3` there is a complete single-file database. The newest
+  `BACKUP_KEEP` are kept. Optional verified copy to `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` (never
+  created by the bot; a failed copy is a WARNING, never a failed backup).
+- **Pre-migration backup** `pre-migrate-v<a>-to-v<b>-<stamp>Z.sqlite3` before any schema
+  migration; if it fails the bot refuses to start (exit 5). Never pruned.
+- **Maintenance** after the nightly backup: bounded `PRAGMA optimize`, weekly incremental FTS5
+  merge (2-minute budget), `wal_checkpoint(TRUNCATE)` when the WAL exceeds 64 MB.
+  `PRAGMA optimize` also runs on clean shutdown.
+- **Admin CLI** (`python -m arbiter.admin`, inside the container):
+
+  | Subcommand | Does |
+  |---|---|
+  | `backup [--keep N]` | Write a verified backup now (prints `OK`/`FAILED`) |
+  | `verify-backup <file>` | Integrity, schema version, message count (never migrates the file) |
+  | `restore <file> [--force]` | Replace the database with a backup — **bot stopped** ([runbook](docs/RUNBOOK.md#restore-from-a-backup)); exit 0 ok, 1 failed (nothing changed), 3 bot appears to be running |
+  | `set-cap <guild_id> <n\|default>` | Same as `/arbiter cap` |
+  | `purge-channel <channel_id> --yes` | Delete a channel's (and its threads') stored messages — irreversible |
+
+  For host-level backups copy `/opt/discord-arbiter/data/backups/`, not the live database.
+
+### Exit codes
+
+| Code | Meaning | Fix |
+|---|---|---|
+| 0 | Clean stop (SIGTERM) | — |
+| 1 | Unexpected crash | Read the traceback; Docker restarts it |
+| 2 | Invalid configuration | Fix the named setting |
+| 3 | Discord rejected `DISCORD_TOKEN` | New token ([runbook](docs/RUNBOOK.md#token-invalid-exit-3)) |
+| 4 | Privileged intents disabled | Enable Message Content + Server Members |
+| 5 | Storage unusable (instance lock held, DB not openable, pre-migration backup failed) | Check `/data` ownership/space, stop the second instance |
+| 6 | Database damaged (startup check failed) | Restore a backup |
+
+Codes 2–6 need operator action; restarting won't fix them.
+
+### Resilience
+
+- **LLM calls** have an idle timeout and a hard deadline; transient failures (429/5xx/408,
+  connection errors) are retried once before any output with jittered backoff (`Retry-After`
+  honoured up to 20 s); timeouts are not retried. Then the optional fallback model, then a
+  one-line error. The circuit breaker fails fast while a provider is down; the selector falls
+  back to the recent window, the recall planner to a keyword search.
+- **SQLite:** every write is a transaction rolled back on failure; `database is locked` is
+  retried twice; disk full / read-only / I/O errors are logged once (then every 10 min) and shown
+  in `/arbiter status`, and the bot keeps running.
+- **Background loops** (heartbeat, backup + maintenance, history import) are supervised and
+  restarted with backoff (2 s … 5 min).
+- **Reconnects** run a single-flight, idempotent gap-fill.
+- **Crash-loop guard:** after 3 unclean exits within 15 minutes the bot waits 30 s, 60 s … up
+  to 5 min before logging in to Discord (protects the daily IDENTIFY budget). A clean stop
+  clears the history; SIGTERM still stops it at once.
+- **Command sync** only when commands, app id or build changed (or daily); a failed sync no
+  longer stops start-up.
+- **Memory:** all in-memory maps are bounded.
 
 ## Development
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
-cp .env.example .env      # fill in DISCORD_TOKEN, LLM_API_KEY, ...
 uv sync
-uv run python -m arbiter  # DB_PATH=./data/arbiter.sqlite3 for local runs
-uv run ruff check . && uv run ruff format --check . && uv run pyright && uv run pytest
-uvx pre-commit install    # optional: gitleaks + ruff hooks
+cp .env.example .env              # DISCORD_TOKEN, LLM_API_KEY; DB_PATH=./data/arbiter.sqlite3 locally
+uv run python -m arbiter
+uv run ruff check src tests && uv run ruff format --check src tests
+uv run pyright                    # strict for src/, basic for tests/
+uv run pytest -n auto             # unit suite, mocked LLM; integration tests skip themselves
+uvx pre-commit install            # optional: gitleaks + ruff hooks
 ```
 
-Exit codes: `0` clean stop, `1` unexpected crash, `2` invalid config, `3` Discord rejected the
-token, `4` privileged intents disabled, `5` storage unusable (instance lock held, database not
-openable, pre-migration backup failed), `6` database damaged (startup check failed — restore a
-backup). Codes 2–6 need operator action; restarting won't fix them (Docker's restart backoff
-limits the loop, and the crash-loop guard delays Discord logins).
+- **Unit tests** cover storage, channel isolation (explicit no-leak tests), import/resume,
+  aliases, selector validation, verdict cache, appeals, clarify, recall, limits, the output
+  filter, a prompt-injection corpus, fault injection (round 12), property tests (Hypothesis) and
+  the docs themselves ([tests/test_docs.py](tests/test_docs.py) checks that the tables above
+  match the code).
+- **Mutation testing** (optional): `uv run --with mutmut mutmut run "arbiter.output*"`.
+- **Fake LLM server** for deterministic manual runs:
 
-### Tests
+  ```sh
+  uv run python -m tests.fakes.openai_server --port 8999 --script tests/fakes/example_script.json
+  LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS={} uv run python -m arbiter
+  ```
 
-`uv run pytest` runs the unit suite with a mocked LLM (`tests/fakes/llm.py`): storage, channel
-isolation (explicit no-leak tests), import/resume/rate limits, aliases, selector validation,
-verdict cache, appeals, clarify flow, recall, limits, output filter and a prompt-injection
-corpus (`tests/test_injection.py`).
+- **Live integration harness** ([tests/integration/](tests/integration/)): a second "tester"
+  bot drives the real bot on a test server and asserts on behaviour. Marked `integration`,
+  skipped unless `ARBITER_TEST_TOKEN`, `ARBITER_TEST_BOT_ID`, `ARBITER_TEST_CHANNEL_A` and
+  `ARBITER_TEST_CHANNEL_B` are set (optional `ARBITER_TEST_DB_DIR`, `ARBITER_TEST_REPORT`,
+  `ARBITER_TEST_NO_CLEANUP`). The tester bot needs the Message Content intent, must be in
+  `TRUSTED_BOT_IDS`, and cleans up its threads and messages afterwards
+  (`python -m tests.integration.cleanup [--dry-run] [--all]`). How to run it on the Docker
+  host: [docs/RUNBOOK.md](docs/RUNBOOK.md#live-integration-run).
+- **Offline evals** (labelled cases scored for correctness and format, fake or live model) are
+  proposed in PR #24 (round 13) and not on `main` yet.
 
-A fake OpenAI-compatible server is included for deterministic integration runs:
-
-```sh
-uv run python -m tests.fakes.openai_server --port 8999 --script tests/fakes/example_script.json
-# then point the bot at it:
-LLM_BASE_URL=http://127.0.0.1:8999/v1 LLM_API_KEY=x OPENROUTER_PROVIDER_PREFS={} uv run python -m arbiter
-```
-
-Rules match a regex against the prompt (first match wins); it supports streaming, delays,
-error statuses, `GET /_requests` (recorded bodies) and `POST /_script` (replace rules).
-
-### Integration tests on a real server
-
-`tests/integration/` drives the **live** bot from a second "tester" bot account over the
-Discord REST API (stdlib only): it posts scripted conversations, @mentions Arbiter, waits for
-the status reply to be edited into the final answer and asserts on behaviour (shape, limits,
-no pings, DB effects), never exact wording. The tests are marked `integration` and are skipped
-unless these are set, so normal CI is unaffected:
-
-| Variable | Meaning |
-|---|---|
-| `ARBITER_TEST_TOKEN` | tester bot token (keep it on the Docker host only) |
-| `ARBITER_TEST_BOT_ID` | Arbiter's user id |
-| `ARBITER_TEST_CHANNEL_A` / `_B` | two watched test channels |
-| `ARBITER_TEST_DB_DIR` | optional: read-only mount of the bot's `/data` (DB assertions; copied, never opened in place) |
-| `ARBITER_TEST_REPORT` | optional: JSON-lines file that receives every bot reply |
-
-Setup: the tester bot needs the **Message Content** intent (else replies read as empty) and must be
-in the guild with View/Send/Read History/Create Public Threads (plus Manage Messages and
-Manage Threads for cleanup) in both channels, and its id must be in Arbiter's `TRUSTED_BOT_IDS` (otherwise Arbiter ignores
-bots). Bots can't invoke slash commands, so only @mention/reply flows are covered; check
-`/appeal`, `/tldr-private`, `/summarize-private`, `/recall` etc. by hand.
-
-Run it on the Docker host in a throwaway container. The token never leaves the host: your
-shell reads `.tester-token` (mode 600, owned by root or by you, hence `sudo cat`) into a
-private env file (umask 077). The Docker CLI reads that file as you and passes the values via
-`--env-file`, so the token file itself is never mounted and uid 10001 never needs to read it. The
-container runs as **uid 10001**, the bot's user, because Arbiter's database is mode 600 and
-owned by it. Under any other uid the DB assertions are skipped with a "cannot read … mode 600"
-message. So the throwaway work dir is handed to 10001 first:
-
-```sh
-D=$(mktemp -d); git archive HEAD | tar -x -C "$D"          # or copy a working tree
-sudo chown -R 10001:10001 "$D"                             # writable by the container user
-E=$(umask 077; mktemp); { printf 'ARBITER_TEST_TOKEN=%s\n' "$(sudo cat /opt/discord-arbiter/.tester-token)"
-  echo ARBITER_TEST_BOT_ID=<arbiter id>; echo ARBITER_TEST_CHANNEL_A=<id>; echo ARBITER_TEST_CHANNEL_B=<id>
-  echo ARBITER_TEST_DB_DIR=/arbdata; echo ARBITER_TEST_REPORT=/w/report.jsonl
-  echo UV_CACHE_DIR=/tmp/uvcache; echo UV_PROJECT_ENVIRONMENT=/tmp/venv; echo HOME=/tmp; } > "$E"
-docker run --rm --user 10001:10001 -v "$D:/w" -v /opt/discord-arbiter/data:/arbdata:ro \
-  -w /w --env-file "$E" ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
-  sh -c 'uv sync --locked -q && uv run pytest -m integration tests/integration -v -s'
-sudo cat "$D/report.jsonl" > report.jsonl 2>/dev/null       # optional: keep the reply log
-sudo rm -rf "$D"; rm -f "$E"
-```
-
-A run takes ~10 minutes and makes ~14 summons (real model calls): the driver respects the 20 s
-user cooldown instead of disabling limits. Each run uses a unique marker in its messages and
-creates a few public threads under channel A for clean contexts. Every message in channel A
-stays in the 24 h window, so run at most a few times a day or results drift.
-
-**Cleanup.** At the end of every integration session (also when scenarios fail)
-`tests/integration/cleanup.py` deletes the `arbiter-it…` threads the tester bot created (active
-and archived) and the tester bot's and Arbiter's messages in the two test channels; Arbiter's
-watch notice is always kept. Run it by hand with
-`python -m tests.integration.cleanup [--dry-run] [--all]` (`--all` deletes every message in the two
-channels except the watch notice); set `ARBITER_TEST_NO_CLEANUP=1` to keep a run's messages for
-inspection. The channel allowlist is hard-coded in `cleanup.py` and any other channel is refused.
-The tester bot needs **Manage Messages** and **Manage Threads** in those two channels only; if
-either is missing, cleanup prints which one and skips without failing the run. Messages under 14
-days old are bulk-deleted, older ones one by one; only counts are logged. Arbiter mirrors
-deletes, so the cleaned-up messages also leave its database (intended).
-
-## License
-
-[AGPL-3.0-only](LICENSE).
-
-## Verifying images
-
-Images on GHCR are multi-arch (`linux/amd64`, `linux/arm64`), signed with cosign keyless signing by
-the `Publish image` workflow, and carry a BuildKit SBOM and SLSA provenance (`mode=max`).
-
-Verification needs **cosign v3 or newer**: v3 stores the signature as a Sigstore bundle attached as
-an OCI referrer, and cosign v2 doesn't find it (it reports "no signatures found").
+Images are built by the `Publish image` workflow: multi-arch, cosign keyless-signed, with SBOM
+and SLSA provenance. Verify with cosign v3+:
 
 ```sh
 IMG=ghcr.io/nexusbetweenvoids/discord-arbiter:sha-XXXXXXX
 cosign verify "$IMG" \
   --certificate-identity-regexp 'https://github.com/NexusBetweenVoids/discord-arbiter/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-docker buildx imagetools inspect "$IMG" --format '{{ json .SBOM }}'        # SBOM (SPDX)
-docker buildx imagetools inspect "$IMG" --format '{{ json .Provenance }}'  # SLSA provenance
 ```
+
+## License
+
+[AGPL-3.0-only](LICENSE).
