@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -24,6 +26,26 @@ log = logging.getLogger(__name__)
 KEEPALIVE_EXPIRY_SECONDS = 300.0
 
 ChatMessages = Sequence[dict[str, str]]
+
+# Hard wall-clock bound per call (round 12). LLM_TIMEOUT_SECONDS is an *idle* timeout: a provider
+# that keeps sending SSE keep-alive comments (": OPENROUTER PROCESSING") never trips it, so one
+# call could hang a summon forever. The automatic deadline is generous so it never cuts a
+# legitimate answer: 60 s with reasoning off, 180 s with reasoning on, plus 1 s per 40 tokens
+# above 1600 (retries with twice the budget get more time).
+DEADLINE_REASONING_OFF = 60.0
+DEADLINE_REASONING_ON = 180.0
+DEADLINE_FREE_TOKENS = 1600
+DEADLINE_TOKENS_PER_SECOND = 40.0
+
+
+def auto_deadline(max_tokens: int, reasoning_on: bool) -> float:
+    base = DEADLINE_REASONING_ON if reasoning_on else DEADLINE_REASONING_OFF
+    return base + max(0, max_tokens - DEADLINE_FREE_TOKENS) / DEADLINE_TOKENS_PER_SECOND
+
+
+class DeadlineExceeded(TimeoutError):
+    """The call ran past its hard total deadline (keep-alives don't extend it)."""
+
 
 # OpenRouter's unified `reasoning` request parameter (docs: /docs/use-cases/reasoning-tokens).
 # Reasoning tokens count against max_tokens; a model that "thinks" too long returns
@@ -118,10 +140,14 @@ class LLMClient:
         provider_prefs: dict[str, Any] | None = None,
         reasoning: dict[str, Any] | None = REASONING_OFF,
         client: AsyncOpenAI | None = None,
-        max_retries: int = 1,
+        max_retries: int = 0,
+        deadline: float | None = None,
     ) -> None:
+        """``deadline``: hard total seconds per call; None = :func:`auto_deadline`.
+        ``max_retries``: HTTP-level retries inside the SDK (0: arbiter.resilience retries)."""
         self.model = model
         self.timeout = timeout
+        self.deadline = deadline
         self.provider_prefs = provider_prefs or {}
         self.reasoning = reasoning
         self.base_url = base_url
@@ -159,6 +185,12 @@ class LLMClient:
             return False
         return True
 
+    def deadline_for(self, max_tokens: int, reasoning_off: bool = False) -> float:
+        if self.deadline is not None and self.deadline > 0:
+            return self.deadline
+        reasoning_on = not reasoning_off and self.reasoning != REASONING_OFF
+        return auto_deadline(max_tokens, reasoning_on)
+
     def _extra_body(self, reasoning_off: bool = False) -> dict[str, Any] | None:
         body: dict[str, Any] = {}
         if self.provider_prefs:
@@ -180,16 +212,21 @@ class LLMClient:
         kwargs: dict[str, Any] = {}
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        deadline = self.deadline_for(max_tokens, reasoning_off)
         try:
-            resp = await self._client.chat.completions.create(
-                model=self.model,
-                messages=list(messages),  # type: ignore[arg-type]
-                temperature=0,
-                max_tokens=max_tokens,
-                extra_body=self._extra_body(reasoning_off),
-                timeout=self.timeout,
-                **kwargs,
-            )
+            async with asyncio.timeout(deadline):
+                resp = await self._client.chat.completions.create(
+                    model=self.model,
+                    messages=list(messages),  # type: ignore[arg-type]
+                    temperature=0,
+                    max_tokens=max_tokens,
+                    extra_body=self._extra_body(reasoning_off),
+                    timeout=self.timeout,
+                    **kwargs,
+                )
+        except TimeoutError:  # ours: openai.APITimeoutError is no TimeoutError
+            err = _deadline_error(self.model, "complete", deadline)
+            raise err from err.__cause__
         except Exception as exc:
             raise _translate(exc) from exc
         if not resp.choices:
@@ -209,18 +246,32 @@ class LLMClient:
         info: CallInfo | None = None,
     ) -> AsyncIterator[str]:
         got = info if info is not None else CallInfo()
+        deadline = self.deadline_for(max_tokens, reasoning_off)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + deadline
+        stream: Any = None
         try:
-            stream = await self._client.chat.completions.create(
-                model=self.model,
-                messages=list(messages),  # type: ignore[arg-type]
-                temperature=0,
-                max_tokens=max_tokens,
-                stream=True,
-                stream_options={"include_usage": True},
-                extra_body=self._extra_body(reasoning_off),
-                timeout=self.timeout,
+            # Per-step timeouts against one wall-clock end: the time the consumer spends
+            # between chunks counts too, and a timeout never fires inside the consumer's code.
+            stream = await asyncio.wait_for(
+                self._client.chat.completions.create(
+                    model=self.model,
+                    messages=list(messages),  # type: ignore[arg-type]
+                    temperature=0,
+                    max_tokens=max_tokens,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                    extra_body=self._extra_body(reasoning_off),
+                    timeout=self.timeout,
+                ),
+                max(0.0, end - loop.time()),
             )
-            async for chunk in stream:
+            it = stream.__aiter__()
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(anext(it), max(0.0, end - loop.time()))
+                except StopAsyncIteration:
+                    break
                 if getattr(chunk, "usage", None) is not None:
                     _fill_usage(got, chunk.usage)
                 if not chunk.choices:
@@ -233,8 +284,18 @@ class LLMClient:
                     yield delta.content
         except LLMError:
             raise
+        except TimeoutError:  # ours: openai.APITimeoutError is no TimeoutError
+            err = _deadline_error(self.model, "stream", deadline)
+            raise err from err.__cause__
         except Exception as exc:
             raise _translate(exc) from exc
+        finally:
+            if stream is not None:
+                # Release the connection now (a keep-alive-only stream would hold it open).
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    with contextlib.suppress(Exception):  # best effort
+                        await close()
         _log_call(self.model, "stream", max_tokens, got)
 
     async def aclose(self) -> None:
@@ -297,6 +358,11 @@ def http_status(exc: BaseException | None) -> int | None:
     """HTTP status behind an LLMError (its cause), if any."""
     cause = getattr(exc, "__cause__", None) if isinstance(exc, LLMError) else exc
     return getattr(cause, "status_code", None)
+
+
+def _deadline_error(model: str, kind: str, deadline: float) -> LLMError:
+    log.warning("LLM %s %s: hard deadline of %.0fs exceeded; call abandoned", kind, model, deadline)
+    return LLMError(msg.LLM_TIMEOUT, cause=DeadlineExceeded(f"deadline {deadline:.0f}s"))
 
 
 def _translate(exc: BaseException) -> LLMError:

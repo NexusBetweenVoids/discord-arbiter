@@ -106,6 +106,10 @@ documented there and in [docs/SPEC.md §5](docs/SPEC.md). Notable defaults:
 | `CONTEXT_WINDOW_HOURS` | 24 |
 | `SUMMARY_GAP_MINUTES` | 45 — `/tldr`, `/summarize` (and @mention tldr/summary) cover the current/most recent conversation: from the newest message back to the first quiet gap longer than this, at least the last 30 messages, at most `MAX_CONTEXT_TOKENS`; all topics within it. With a `topic`, the selector searches the whole window |
 | `DB_PATH` | `/data/arbiter.sqlite3` |
+| `LLM_DEADLINE_SECONDS` | empty = auto (see [Resilience](#resilience)) |
+| `LLM_FALLBACK_MODEL` | empty (off) |
+| `LLM_BREAKER_THRESHOLD` / `_WINDOW_SECONDS` / `_COOLDOWN_SECONDS` | 5 / 120 / 60 |
+| `DB_STARTUP_CHECK` | `quick` |
 
 **Selector skip rule.** The selector call *runs* when the candidate window has more than
 `SELECTOR_SKIP_MESSAGES` (100) messages **or** more than `SELECTOR_SKIP_TOKENS` (10 000) tokens
@@ -119,6 +123,55 @@ treated as humans — only for the integration tester bot), `BACKUP_KEEP` (7), `
 (empty; see [Backups & restore](#backups--restore)), `ARBITER_INSTANCE` (`arbiter`, the
 subfolder of `BACKUP_COPY_DIR`), `GUILD_DAILY_CAP_MAX` (1000, upper bound
 for `/arbiter cap`).
+
+### Resilience
+
+Every external call is bounded; failures end in one line for the user, never a hang.
+
+- **LLM deadline.** `LLM_TIMEOUT_SECONDS` is an *idle* timeout: a provider that keeps sending
+  SSE keep-alives (`: OPENROUTER PROCESSING`) would never trip it. Every call also has a hard
+  total deadline, `LLM_DEADLINE_SECONDS` (auto: 60 s with reasoning off, 180 s with reasoning on,
+  +1 s per 40 tokens above a 1600-token budget; the selector gets 3× `SELECTOR_TIMEOUT_SECONDS`,
+  at least 30 s). Hitting it shows the usual "timed out" line.
+- **Retries.** Only before any output, only transient failures (HTTP 429/5xx/408, connection
+  errors): one retry for the arbiter call with full-jitter backoff, or the provider's
+  `Retry-After` when ≤ 20 s (longer: fail/fall back instead of waiting). Timeouts are not
+  retried. The OpenAI SDK's own retries are off, so nothing retries twice. Discord 429s are left
+  to discord.py.
+- **Fallback model** (`LLM_FALLBACK_MODEL`, off by default; `LLM_FALLBACK_BASE_URL` /
+  `LLM_FALLBACK_API_KEY` default to the primary's). Used for the arbiter call when the primary
+  fails provider-side (5xx, 429, 404, timeouts, unreachable, garbage) before streaming anything —
+  never for request/config errors (400/401/403/413). Logged as WARNING and shown in
+  `/arbiter status` (`fallback \`model\` used N× (last … ago)`) for 24 h. The selector keeps its
+  own fallback (recent window / keyword search).
+- **Circuit breaker.** `LLM_BREAKER_THRESHOLD` (5) consecutive provider failures within
+  `LLM_BREAKER_WINDOW_SECONDS` (120) open the circuit: summons fail fast with "⚠️ The AI
+  provider is failing right now — try again in a minute." (or go straight to the fallback) for
+  `LLM_BREAKER_COOLDOWN_SECONDS` (60); then one probe call decides. Selector and arbiter share
+  one breaker when they use the same endpoint and model. `/arbiter status` shows `LLM: ⚠️
+  provider failing — fast-fail for Ns more` while open.
+- **SQLite.** `busy_timeout` 5 s; a write that still finds the database locked is rolled back
+  and retried twice (jittered). Every failed write is rolled back, so a half-done transaction
+  never lingers on the shared connection. Disk full / read-only / I/O errors are logged once
+  with what to do (then a reminder every 10 min with the count), shown in `/arbiter status`
+  (`⚠️ Storage: database full — N write(s) failed since HH:MM`) and cleared by the next
+  successful write; the bot keeps running (no crash loop). Event handlers that fail on such
+  errors log one line every 5 min instead of a traceback per message.
+- **Startup check.** An existing database gets `PRAGMA quick_check` before anything writes to
+  it (`DB_STARTUP_CHECK=full` for `integrity_check`, `off` to skip). A damaged file → exit 6
+  with a pointer to [Restore](#restore); nothing is changed.
+- **Background loops** (heartbeat, nightly backup + maintenance, history importer) are
+  supervised: a crash is logged with its traceback and the loop restarts with exponential
+  backoff (2 s … 5 min). All are cancelled cleanly on shutdown.
+- **Reconnects.** `on_ready` and `on_resumed` run the gap-fill pass single-flight (a reconnect
+  during a pass queues exactly one more); gap-fill is idempotent (`INSERT OR IGNORE`).
+- **Crash loops.** Slash commands are re-registered only when they changed (or once a day) and
+  a failed sync no longer stops startup. After 3 unclean exits within 15 min the bot waits
+  30 s, 60 s … 5 min before logging in to Discord again (protects the daily IDENTIFY budget;
+  SIGTERM still stops it at once). Docker's restart backoff applies on top.
+- **Memory.** All in-memory maps are bounded: per-channel locks are dropped when idle,
+  cooldown stamps are pruned, pending clarifications are capped at 1000, follow-up/hint/
+  deleted-id memories at 10 000.
 
 ### Privacy
 
@@ -180,6 +233,9 @@ Backups live in `/data/backups` (host: `/opt/discord-arbiter/data/backups`), whi
 writable by uid 10001. Every backup is an online SQLite copy written to a temp file, checked
 with `PRAGMA integrity_check`, fsynced and then renamed into place, so every `*.sqlite3` there is
 a complete, verified, single-file database (no `-wal`/`-shm` needed).
+Backups and the instance lock are owner-only (files 600, `backups/` 700); on startup the bot
+also tightens older backups (from before round 10) in `backups/` and `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/`
+(best effort).
 
 - `arbiter-<UTC stamp>.sqlite3`: nightly at 03:00 UTC, plus on startup when the newest one is
   older than 24 h (missed night). Only the newest `BACKUP_KEEP` (7) are kept.
@@ -271,8 +327,11 @@ uv run ruff check . && uv run ruff format --check . && uv run pytest
 uvx pre-commit install    # optional: gitleaks + ruff hooks
 ```
 
-Exit codes: `2` invalid config, `3` Discord rejected the token, `4` privileged intents
-disabled, `5` database not writable.
+Exit codes: `0` clean stop, `1` unexpected crash, `2` invalid config, `3` Discord rejected the
+token, `4` privileged intents disabled, `5` storage unusable (instance lock held, database not
+openable, pre-migration backup failed), `6` database damaged (startup check failed — restore a
+backup). Codes 2–6 need operator action; restarting won't fix them (Docker's restart backoff
+limits the loop, and the crash-loop guard delays Discord logins).
 
 ### Tests
 

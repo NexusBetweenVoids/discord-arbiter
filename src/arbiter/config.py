@@ -42,6 +42,23 @@ class Settings(BaseSettings):
     # off (default: reasoning disabled), minimal|low|medium|high, a token cap, or "default".
     # Reasoning tokens count against each call's max_tokens budget.
     llm_reasoning: str = "off"
+    # --- round 12: resilience ---
+    # Hard total seconds per LLM call (keep-alives don't extend it). 0/empty = automatic:
+    # 60 s with reasoning off, 180 s with reasoning on, more for large token budgets.
+    llm_deadline_seconds: float = 0
+    # Optional fallback model for the arbiter call when the primary fails provider-side
+    # (5xx/429/timeouts/unreachable — not 400/401/403). Empty = off. Base URL / key default to
+    # LLM_BASE_URL / LLM_API_KEY.
+    llm_fallback_model: str | None = None
+    llm_fallback_base_url: str | None = None
+    llm_fallback_api_key: SecretStr | None = None
+    # Circuit breaker: this many consecutive provider failures within the window make calls
+    # fail fast for the cool-off (0 disables it).
+    llm_breaker_threshold: int = 5
+    llm_breaker_window_seconds: float = 120
+    llm_breaker_cooldown_seconds: float = 60
+    # Startup database check: quick (PRAGMA quick_check, default), full (integrity_check), off.
+    db_startup_check: str = "quick"
 
     context_window_hours: int = 24
     import_full_history: bool = True
@@ -88,12 +105,50 @@ class Settings(BaseSettings):
         "selector_model",
         "heartbeat_path",
         "backup_copy_dir",
+        "llm_fallback_model",
+        "llm_fallback_base_url",
+        "llm_fallback_api_key",
         mode="before",
     )
     @classmethod
     def _empty_is_none(cls, v: Any) -> Any:
         if isinstance(v, str) and not v.strip():
             return None
+        return v
+
+    @field_validator(
+        "llm_deadline_seconds",
+        "llm_breaker_threshold",
+        "llm_breaker_window_seconds",
+        "llm_breaker_cooldown_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _empty_resilience_is_default(cls, v: Any, info: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
+
+    @field_validator("llm_deadline_seconds", "llm_breaker_threshold")
+    @classmethod
+    def _non_negative(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("must be >= 0")
+        return v
+
+    @field_validator("llm_breaker_window_seconds", "llm_breaker_cooldown_seconds")
+    @classmethod
+    def _positive_seconds(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("must be > 0")
+        return v
+
+    @field_validator("db_startup_check", mode="before")
+    @classmethod
+    def _valid_startup_check(cls, v: Any) -> Any:
+        v = "quick" if v is None or not str(v).strip() else str(v).strip().lower()
+        if v not in ("quick", "full", "off"):
+            raise ValueError("DB_STARTUP_CHECK must be quick, full or off")
         return v
 
     @field_validator("backup_keep", mode="before")
@@ -161,6 +216,21 @@ class Settings(BaseSettings):
     @property
     def effective_selector_model(self) -> str:
         return self.selector_model or self.llm_model
+
+    @property
+    def effective_fallback_base_url(self) -> str:
+        return self.llm_fallback_base_url or self.llm_base_url
+
+    @property
+    def effective_fallback_api_key(self) -> SecretStr:
+        return self.llm_fallback_api_key or self.llm_api_key
+
+    @property
+    def selector_deadline(self) -> float:
+        """The selector falls back to the recent window, so it gets a short hard deadline:
+        3x its idle timeout (at least 30 s), never above the arbiter's explicit deadline."""
+        d = max(30.0, 3 * self.selector_timeout_seconds)
+        return min(d, self.llm_deadline_seconds) if self.llm_deadline_seconds else d
 
     @field_validator("llm_reasoning")
     @classmethod

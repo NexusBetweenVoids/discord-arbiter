@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -161,6 +162,39 @@ def make_private(path: str | Path, *, sidecars: bool = False) -> None:
         with contextlib.suppress(OSError):
             if p.exists() and (p.stat().st_mode & 0o777) != PRIVATE_MODE:
                 os.chmod(p, PRIVATE_MODE)
+
+
+PRIVATE_DIR_MODE = 0o700
+
+
+def tighten_permissions(
+    backup_dir: Path, copy_dir: Path | None = None, instance: str = "arbiter"
+) -> list[Path]:
+    """Startup, best effort: backups written before round 10 may still be 644 in a 755
+    folder. ``backup_dir`` becomes 700 and every ``*.sqlite3`` in it and in
+    ``copy_dir/instance`` 600. Symlinks and files we don't own are left alone (OSError is
+    ignored). Returns the paths changed."""
+    changed: list[Path] = []
+
+    def fix(p: Path, mode: int) -> None:
+        with contextlib.suppress(OSError):
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o777) == mode:
+                return
+            os.chmod(p, mode)
+            changed.append(p)
+
+    backup_dir = Path(backup_dir)
+    if backup_dir.is_dir():
+        fix(backup_dir, PRIVATE_DIR_MODE)
+    dirs = [backup_dir] + ([Path(copy_dir) / instance] if copy_dir is not None else [])
+    for d in dirs:
+        with contextlib.suppress(OSError):
+            if not d.is_dir():
+                continue
+            for f in d.glob("*.sqlite3"):
+                fix(f, PRIVATE_MODE)
+    return changed
 
 
 TEMP_SUFFIXES = ("", "-journal", "-wal", "-shm")

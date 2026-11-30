@@ -19,6 +19,7 @@
  "IMPORT_NOTHING": "📥 History import finished — nothing older to import.",
  "INTERNAL_ERROR": "⚠️ Something went wrong — try again.",
  "LLM_AUTH": "⚠️ The AI provider rejected the bot's credentials — tell the bot owner.",
+ "LLM_CIRCUIT_OPEN": "⚠️ The AI provider is failing right now — try again in a minute.",
  "LLM_EMPTY": "⚠️ The AI provider returned nothing — try again.",
  "LLM_ERROR": "⚠️ The AI provider had an error — try again.",
  "LLM_RATE_LIMITED": "⚠️ The AI provider is rate limiting — try again in a minute.",

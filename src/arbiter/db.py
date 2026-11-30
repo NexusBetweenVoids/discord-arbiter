@@ -11,11 +11,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
+import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import aiosqlite
 
@@ -315,6 +317,61 @@ _MSG_COLS = (
 OPTIMIZE_ON_CLOSE_SECONDS = 2.0
 
 
+T = TypeVar("T")
+
+# A write that hits "database is locked" after busy_timeout is rolled back (nothing applied)
+# and retried this many times with jittered backoff (round 12).
+WRITE_BUSY_RETRIES = 2
+WRITE_BUSY_BACKOFF = 0.25
+# A persisting write failure (disk full, read-only, I/O error) is logged once with guidance,
+# then reminded at most this often (with the count) instead of once per message.
+WRITE_ERROR_REMINDER_SECONDS = 600.0
+
+STORAGE_GUIDANCE = {
+    "full": "the disk holding the database is FULL — free space on the data volume; "
+    "messages are not being recorded meanwhile",
+    "readonly": "the database is READ-ONLY — check ownership (uid 10001) and mount options",
+    "ioerr": "disk I/O error — check the data volume / host disk",
+    "corrupt": "the database looks CORRUPT — stop the bot and restore a backup "
+    "(python -m arbiter.admin restore, see README 'Restore')",
+    "busy": "the database stayed locked — another process holds a long write transaction",
+    "other": "unexpected SQLite error",
+}
+
+
+def classify_sqlite_error(exc: BaseException) -> str:
+    """full | busy | readonly | corrupt | ioerr | other (SQLite error code name or message)."""
+    name = str(getattr(exc, "sqlite_errorname", "") or "")
+    text = str(exc).lower()
+    if name.startswith("SQLITE_FULL") or "disk is full" in text:
+        return "full"
+    if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")) or "is locked" in text:
+        return "busy"
+    if name.startswith("SQLITE_READONLY") or "readonly database" in text:
+        return "readonly"
+    if name.startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB")) or (
+        "malformed" in text or "not a database" in text
+    ):
+        return "corrupt"
+    if name.startswith("SQLITE_IOERR") or "disk i/o error" in text:
+        return "ioerr"
+    return "other"
+
+
+class DatabaseCorrupt(RuntimeError):
+    """Startup check failed: the database file is damaged (restore a backup)."""
+
+
+@dataclass(slots=True)
+class StorageProblem:
+    """Writes are failing (cleared by the next successful write)."""
+
+    kind: str
+    since: float
+    count: int = 1
+    last_logged: float = 0.0
+
+
 def default_backup_dir(db_path: str | Path) -> Path:
     return Path(db_path).parent / "backups"
 
@@ -328,23 +385,39 @@ class Database:
         self.conn = conn
         self.path = path
         self._write_lock = asyncio.Lock()
+        self.write_problem: StorageProblem | None = None
 
     # ------------------------------------------------------------------ lifecycle
     @classmethod
-    async def open(cls, path: str, *, backup_dir: str | Path | None = None) -> Database:
+    async def open(
+        cls,
+        path: str,
+        *,
+        backup_dir: str | Path | None = None,
+        startup_check: str = "quick",
+    ) -> Database:
         """Open (creating if needed) and migrate. Before applying migrations to an existing
         database, a verified snapshot is written to ``backup_dir`` (default: ``backups`` next
         to the DB); if that fails, :class:`~arbiter.backup.BackupError` is raised and nothing
-        is migrated."""
+        is migrated. An existing database is checked first (``startup_check``: quick | full |
+        off); a damaged one raises :class:`DatabaseCorrupt` and is left untouched."""
+        existed = path != ":memory:" and _non_empty_file(path)
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         conn = await aiosqlite.connect(path)
         try:
             conn.row_factory = aiosqlite.Row
-            await conn.execute("PRAGMA journal_mode=WAL")
-            await conn.execute("PRAGMA synchronous=NORMAL")
-            await conn.execute("PRAGMA foreign_keys=ON")
-            await conn.execute("PRAGMA busy_timeout=5000")
+            try:
+                await conn.execute("PRAGMA busy_timeout=5000")
+                await conn.execute("PRAGMA journal_mode=WAL")
+                await conn.execute("PRAGMA synchronous=NORMAL")
+                await conn.execute("PRAGMA foreign_keys=ON")
+                if existed and startup_check != "off":
+                    await _startup_check(conn, startup_check)
+            except sqlite3.DatabaseError as exc:
+                if classify_sqlite_error(exc) == "corrupt":
+                    raise DatabaseCorrupt(f"{type(exc).__name__}: {exc}") from exc
+                raise
             if path != ":memory:":
                 # Private chat history: owner-only, also for files an older version created
                 # under a 022 umask (SQLite gives new -wal/-shm files the database's mode).
@@ -451,10 +524,81 @@ class Database:
             return await cur.fetchone()
 
     async def _write(self, sql: str, params: Sequence[Any] = ()) -> int:
-        async with self._write_lock:
-            cur = await self.conn.execute(sql, params)
-            await self.conn.commit()
+        async def body(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(sql, params)
             return cur.rowcount
+
+        return await self._transaction(body)
+
+    async def _transaction(self, body: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
+        """Run ``body`` and commit, as one transaction on the shared connection.
+
+        On any failure (incl. cancellation) the transaction is rolled back: a half-done write
+        must never stay open, where the next unrelated commit would persist it and reads would
+        keep seeing a stale snapshot. "database is locked" (after busy_timeout) is retried —
+        safe for every write, since the rollback undid everything. Persistent failures (disk
+        full, read-only, I/O) are recorded in ``write_problem`` and logged without spam."""
+        async with self._write_lock:
+            attempt = 0
+            while True:
+                try:
+                    result = await body(self.conn)
+                    await self.conn.commit()
+                except sqlite3.Error as exc:
+                    await self._rollback()
+                    kind = classify_sqlite_error(exc)
+                    if kind == "busy" and attempt < WRITE_BUSY_RETRIES:
+                        attempt += 1
+                        delay = WRITE_BUSY_BACKOFF * attempt * (0.5 + random.random())  # noqa: S311
+                        log.info("database busy; retrying write in %.2fs", delay)
+                        await asyncio.sleep(delay)
+                        continue
+                    self._note_write_error(kind, exc)
+                    raise
+                except BaseException:
+                    await self._rollback()
+                    raise
+                if self.write_problem is not None:
+                    p, self.write_problem = self.write_problem, None
+                    log.warning(
+                        "Database writes work again (%s cleared after %d failed write(s))",
+                        p.kind,
+                        p.count,
+                    )
+                return result
+
+    async def _rollback(self) -> None:
+        if not self.conn.in_transaction:
+            return
+        try:
+            await self.conn.rollback()
+        except Exception as exc:  # noqa: BLE001 - the original error matters more
+            log.warning("rollback after a failed write failed: %s", exc)
+
+    def _note_write_error(self, kind: str, exc: BaseException) -> None:
+        now = time.time()
+        p = self.write_problem
+        if p is None or p.kind != kind:
+            self.write_problem = StorageProblem(kind, now, 1, now)
+            log.error(
+                "Database write failed (%s): %s — %s",
+                kind,
+                exc,
+                STORAGE_GUIDANCE.get(kind, STORAGE_GUIDANCE["other"]),
+            )
+            return
+        p.count += 1
+        if now - p.last_logged >= WRITE_ERROR_REMINDER_SECONDS:
+            p.last_logged = now
+            log.error(
+                "Database writes still failing (%s): %d failed since %s — %s",
+                kind,
+                p.count,
+                time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(p.since)),
+                STORAGE_GUIDANCE.get(kind, STORAGE_GUIDANCE["other"]),
+            )
+        else:
+            log.debug("database write failed again (%s): %s", kind, exc)
 
     # ------------------------------------------------------------------ guild settings
     async def get_guild_settings(self, guild_id: int) -> tuple[bool, int | None]:
@@ -502,8 +646,9 @@ class Database:
 
     async def unwatch_channel(self, channel_id: int) -> bool:
         """Stop recording a channel and its threads. Data is kept."""
-        async with self._write_lock:
-            cur = await self.conn.execute(
+
+        async def body(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
                 "UPDATE watched_channels SET active=0, unwatched_with_parent=0 "
                 "WHERE channel_id=? AND active=1",
                 (channel_id,),
@@ -511,14 +656,14 @@ class Database:
             n = cur.rowcount
             # Its active threads go down with it, marked so a re-watch of the parent revives
             # exactly these (not threads that were unwatched on their own before).
-            cur = await self.conn.execute(
+            cur = await conn.execute(
                 "UPDATE watched_channels SET active=0, unwatched_with_parent=1 "
                 "WHERE parent_id=? AND active=1",
                 (channel_id,),
             )
-            n += cur.rowcount
-            await self.conn.commit()
-        return n > 0
+            return n + cur.rowcount
+
+        return await self._transaction(body) > 0
 
     async def reactivate_threads(self, parent_id: int) -> int:
         """Re-watch of a parent: the threads/forum posts /unwatch deactivated together with it
@@ -616,15 +761,17 @@ class Database:
         ]
         if not rows:
             return 0
-        async with self._write_lock:
-            cur = await self.conn.executemany(
+
+        async def body(conn: aiosqlite.Connection) -> int:
+            cur = await conn.executemany(
                 "INSERT OR IGNORE INTO messages(id, channel_id, guild_id, author_id, author_name, "
                 "content, created_at, edited_at, reply_to_id, is_summon) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 rows,
             )
-            await self.conn.commit()
             return max(cur.rowcount, 0)
+
+        return await self._transaction(body)
 
     async def insert_message(self, m: StoredMessage) -> bool:
         return await self.insert_messages([m]) == 1
@@ -986,8 +1133,8 @@ class Database:
 
     # ------------------------------------------------------------------ verdicts
     async def insert_verdict(self, v: VerdictRecord) -> int:
-        async with self._write_lock:
-            cur = await self.conn.execute(
+        async def body(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
                 "INSERT INTO verdicts(guild_id, channel_id, kind, message_ids, question, answer, "
                 "winner, parties, snapshot, created_at, appeal_of, bot_message_id, final, "
                 "cache_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -1008,9 +1155,10 @@ class Database:
                     v.cache_key or message_set_key(v.message_ids),
                 ),
             )
-            await self.conn.commit()
             assert cur.lastrowid is not None  # noqa: S101
             return cur.lastrowid
+
+        return await self._transaction(body)
 
     async def set_verdict_message(self, verdict_id: int, bot_message_id: int) -> None:
         await self._write(
@@ -1204,6 +1352,25 @@ class Database:
         await self._write(
             "UPDATE import_jobs SET notice_channel_id=NULL WHERE root_id=?", (root_id,)
         )
+
+
+def _non_empty_file(path: str) -> bool:
+    try:
+        return Path(path).stat().st_size > 0
+    except OSError:
+        return False
+
+
+async def _startup_check(conn: aiosqlite.Connection, mode: str) -> None:
+    """``PRAGMA quick_check`` (or ``integrity_check``) before anything writes to the file."""
+    pragma = "integrity_check" if mode == "full" else "quick_check"
+    t0 = time.monotonic()
+    async with conn.execute(f"PRAGMA {pragma}(20)") as cur:
+        rows = [str(r[0]) for r in await cur.fetchall()]
+    took = time.monotonic() - t0
+    if rows != ["ok"]:
+        raise DatabaseCorrupt(f"{pragma} failed: " + "; ".join(rows[:5]))
+    log.info("Database %s ok (%.1fs)", pragma, took)
 
 
 def _row_to_watched(r: aiosqlite.Row) -> WatchedChannel:

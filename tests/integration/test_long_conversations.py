@@ -288,7 +288,13 @@ def matches(pattern: str, text: str) -> bool:
 GROUNDING = {
     "A": r"9070|5070|\bGPU|DLSS|VRAM|nvidia|graphics|raster|\bfps\b|1440p",
     "B": r"keyboard|\bTKL\b|tenkeyless|\b60 ?%|WhatPulse|F-?keys?\b|arrow keys",
-    "C": r"\blaunch|cyberpunk|\bsales?\b|single-player|\bindie|full price|starfield",
+    # Widened after a correct reply ("6–12 month sweet spot: big patches out, price down
+    # 30–50%, the version the devs meant to ship") failed it. Bare "price"/"buy"/"wait" also
+    # occur in A's GPU debate ("bad buy", "for that price"), so only C's phrasings are added.
+    "C": r"\blaunch|cyberpunk|\bsales?\b|single-player|\bindie|full price|starfield"
+    r"|\bpatch(?:es|ed)?\b|\bprices? (?:has |have )?(?:dropp?(?:ed|s)?|down|cuts?|fall)"
+    r"|\bdevs?\b|developers|\brelease[sd]?\b|\bwait(?:ing)?\b(?! (?:is|so))"
+    r"|\bbuy(?:ing)? (?:it |games? |them )?(?:at|on) launch",
 }
 
 

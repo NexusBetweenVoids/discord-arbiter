@@ -190,7 +190,8 @@ async def test_selector_client_fails_fast_and_shares_the_pool(monkeypatch, tmp_p
     b = ArbiterBot(Settings(), db)  # type: ignore[call-arg]
     sel, arb = b.selector_llm, b.arbiter_llm
     assert sel.timeout == 10 and sel.client.max_retries == 0 and sel.model == "other/model"
-    assert arb.timeout == 30 and arb.client.max_retries == 1
+    # Round 12: no SDK retries; arbiter.resilience retries once (jittered, Retry-After).
+    assert arb.timeout == 30 and arb.client.max_retries == 0 and b.arbiter_chat.retries == 1
     assert sel.client._client is arb.client._client  # one connection pool
     await sel.aclose()  # not the owner: must not close the shared pool
     assert not arb.client._client.is_closed
