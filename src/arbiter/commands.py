@@ -29,6 +29,7 @@ WATCH_NOTICE = (
 )
 UNWATCH_NOTICE = "🙈 Arbiter stopped logging this channel (stored history is kept)."
 NOT_WATCHED_HINT = "👁️ I'm not watching this channel — someone with Manage Channels can run /watch."
+NO_HISTORY_HINT = "📜 You need Read Message History in this channel to ask me about it."
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +41,16 @@ def can_manage_channels(perms: Any) -> bool:
 
 def can_manage_server(perms: Any) -> bool:
     return bool(getattr(perms, "administrator", False) or getattr(perms, "manage_guild", False))
+
+
+def can_read_history(perms: Any) -> bool:
+    """Everything Arbiter answers is built from the channel's history: the asker must be able
+    to read it (View Channel + Read Message History) — else /tldr-private, /recall or a mention
+    would hand them history Discord hides from them."""
+    return bool(
+        getattr(perms, "administrator", False)
+        or (getattr(perms, "view_channel", False) and getattr(perms, "read_message_history", False))
+    )
 
 
 def can_edit_alias_of(actor_id: int, target_id: int, perms: Any) -> bool:
@@ -157,6 +168,9 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if ch is None or not await bot.ingestor.channel_is_recorded(ch):
             await refuse(interaction, NOT_WATCHED_HINT, ephemeral=ephemeral)
             return None
+        if not can_read_history(interaction.permissions):
+            await refuse(interaction, NO_HISTORY_HINT, ephemeral=ephemeral)
+            return None
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
         ticket = await bot.gate(
             interaction.guild_id, interaction.channel_id, interaction.user.id, exempt=exempt
@@ -270,7 +284,10 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         await bot.db.upsert_member(
             interaction.guild.id, member.id, member.name, member.display_name
         )
-        err = await bot.aliases.set_manual(interaction.guild.id, member.id, alias)
+        guild = interaction.guild
+        err = await bot.aliases.set_manual(
+            guild.id, member.id, alias, is_member=lambda uid: guild.get_member(uid) is not None
+        )
         msg = err or f"✅ “{one_line(alias, 40)}” now refers to {member.display_name}."
         await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
 

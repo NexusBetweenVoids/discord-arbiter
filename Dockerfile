@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
+# Base images are pinned by digest (multi-arch index); Dependabot (docker) bumps them.
 # ---- build stage: resolve locked deps into a venv with uv ----
-FROM python:3.12-slim AS builder
-COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -18,7 +19,7 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
 # ---- runtime stage ----
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
 ARG ARBITER_VERSION=dev
 ARG GIT_COMMIT=unknown

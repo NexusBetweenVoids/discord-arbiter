@@ -45,6 +45,8 @@ class Perms(SimpleNamespace):
     administrator: bool = False
     manage_channels: bool = False
     manage_guild: bool = False
+    view_channel: bool = True
+    read_message_history: bool = True
 
 
 class FakeChannel:

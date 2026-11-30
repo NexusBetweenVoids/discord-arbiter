@@ -7,6 +7,7 @@ import contextlib
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -41,6 +42,8 @@ COUNT_CACHE_TTL = 300.0
 # Progress edits are spaced at least this far apart: with the final edit that keeps a summon
 # within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
 EDIT_MIN_INTERVAL = 1.25
+FOLLOW_UP_MEMORY = 10_000
+HINT_INTERVAL = 600.0  # seconds between two NO_HISTORY_HINT replies to the same user/channel
 
 
 def make_intents() -> discord.Intents:
@@ -245,6 +248,10 @@ class ArbiterBot(discord.Client):
         )
         self._tasks: set[asyncio.Task[Any]] = set()
         self._count_cache: dict[int, tuple[float, int]] = {}
+        # (verdict id, user id) pairs that already used their cooldown-free follow-up.
+        self._follow_ups: OrderedDict[tuple[int, int], None] = OrderedDict()
+        # (channel id, user id) -> when the "need Read Message History" hint was last sent.
+        self._hints: OrderedDict[tuple[int, int], float] = OrderedDict()
         # Roots of a /watch whose thread import jobs are still being created.
         self._enumerating: set[int] = set()
         commands.register(self)
@@ -525,18 +532,38 @@ class ArbiterBot(discord.Client):
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
             return  # paused: record, but stay silent
-        follow_up = reply_to_id is not None and (
-            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id) is not None
+        if not await self.member_can_read_history(message):
+            if self._hint_due(message.channel.id, message.author.id):
+                with contextlib.suppress(discord.HTTPException):
+                    await message.reply(
+                        commands.NO_HISTORY_HINT,
+                        mention_author=False,
+                        allowed_mentions=NO_MENTIONS,
+                    )
+            return
+        prev = (
+            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id)
+            if reply_to_id is not None
+            else None
         )
         # Clarify replies and follow-ups on a verdict continue an earlier summon: no cooldown
-        # (they still count toward the daily cap).
-        ticket = await self.limiter.acquire(
-            message.guild.id,
-            message.channel.id,
-            message.author.id,
-            exempt=decision.clarify is not None or follow_up,
-        )
+        # (they still count toward the daily cap). A follow-up is exempt once per user and
+        # verdict — otherwise replying to an old verdict again and again would be a way around
+        # every cooldown. (No await between this check and the cooldown claim below.)
+        follow_up = prev is not None and self._claim_follow_up(prev.id, message.author.id)
+        follow_up_key = (prev.id, message.author.id) if follow_up and prev is not None else None
+        try:
+            ticket = await self.limiter.acquire(
+                message.guild.id,
+                message.channel.id,
+                message.author.id,
+                exempt=decision.clarify is not None or follow_up,
+            )
+        except BaseException:
+            self._release_follow_up(follow_up_key)  # e.g. database busy: nothing was used
+            raise
         if isinstance(ticket, str):
+            self._release_follow_up(follow_up_key)  # refused (daily cap): keep the free one
             with contextlib.suppress(discord.HTTPException):
                 await message.reply(ticket, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
@@ -553,7 +580,64 @@ class ArbiterBot(discord.Client):
             reply_to_bot_message_id=reply_to_id,
             clarified=decision.clarify is not None,
         )
-        await self.run_summon(req, MessageProgress(message), ticket, typing_channel=message.channel)
+        result = await self.run_summon(
+            req, MessageProgress(message), ticket, typing_channel=message.channel
+        )
+        if result.kind in ("error", "info"):
+            # Failed (LLM error) or answered without a ruling: like the cooldown, the free
+            # follow-up is handed back.
+            self._release_follow_up(follow_up_key)
+
+    async def member_can_read_history(self, message: Any) -> bool:
+        """The summoner can read this channel's history (see commands.can_read_history).
+
+        A thread whose parent isn't in the cache can't compute permissions: the parent is
+        fetched (a thread's history permissions are its parent's). If that also fails, the
+        check is skipped — the author just posted here, and a wrong "you can't read history"
+        hint would be worse."""
+        channel, author = message.channel, message.author
+        try:
+            perms = channel.permissions_for(author)
+        except Exception as exc:  # noqa: BLE001 - discord.ClientException: parent not cached
+            parent_id = getattr(channel, "parent_id", None)
+            perms = None
+            if parent_id is not None:
+                try:
+                    parent = await self.fetch_channel(parent_id)
+                    perms = parent.permissions_for(author)  # type: ignore[union-attr]
+                except Exception:  # noqa: BLE001
+                    perms = None
+            if perms is None:
+                log.debug("history permission check skipped: %s", type(exc).__name__)
+                return True
+        return commands.can_read_history(perms)
+
+    def _hint_due(self, channel_id: int, user_id: int) -> bool:
+        """At most one NO_HISTORY_HINT per user and channel every HINT_INTERVAL seconds."""
+        now = time.monotonic()
+        key = (channel_id, user_id)
+        last = self._hints.get(key)
+        if last is not None and now - last < HINT_INTERVAL:
+            return False
+        self._hints[key] = now
+        self._hints.move_to_end(key)
+        while len(self._hints) > FOLLOW_UP_MEMORY:
+            self._hints.popitem(last=False)
+        return True
+
+    def _release_follow_up(self, key: tuple[int, int] | None) -> None:
+        if key is not None:
+            self._follow_ups.pop(key, None)
+
+    def _claim_follow_up(self, verdict_id: int, user_id: int) -> bool:
+        """True the first time ``user_id`` follows up on ``verdict_id`` (synchronous)."""
+        key = (verdict_id, user_id)
+        if key in self._follow_ups:
+            return False
+        self._follow_ups[key] = None
+        while len(self._follow_ups) > FOLLOW_UP_MEMORY:
+            self._follow_ups.popitem(last=False)
+        return True
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))
