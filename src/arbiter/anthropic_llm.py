@@ -7,8 +7,9 @@ Request shape (per call):
 
 * ``model`` = LLM_MODEL / SELECTOR_MODEL / LLM_FALLBACK_MODEL, ``output_config.effort`` set
   explicitly (LLM_EFFORT / SELECTOR_EFFORT; the API default differs per model). No
-  ``temperature``/``top_p``/``top_k`` and no ``thinking`` field: current models think
-  adaptively and reject ``{"type": "disabled"}`` or a budget; effort is the control.
+  ``temperature``/``top_p``/``top_k`` and no ``thinking`` field: these models think
+  adaptively; Opus/Sonnet 5.5 reject ``{"type": "disabled"}`` and all reject a budget, so
+  effort is the one control used for every model.
 * ``system`` = the stable prompt as the first block with ``cache_control: ephemeral`` (prompt
   caching is a prefix match, so it holds no per-server data), then the server's personality
   fragment as a second, uncached block. The chat window goes in ``messages``.
@@ -28,9 +29,11 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import anthropic
+import httpx2  # the anthropic SDK's HTTP library
 from anthropic import AsyncAnthropic
 
 from arbiter import messages as msg
@@ -73,7 +76,20 @@ _FINISH: Final[dict[str, str]] = {
     "end_turn": "stop",
     "stop_sequence": "stop",
     "max_tokens": "length",
-    "model_context_window_exceeded": "length",
+}
+
+# An SSE `error` event mid-stream becomes an APIStatusError carrying the stream's 200 status;
+# its error type tells what really happened (shared/error-codes.md).
+_ERROR_TYPE_STATUS: Final[dict[str, int]] = {
+    "overloaded_error": 529,
+    "api_error": 500,
+    "rate_limit_error": 429,
+    "timeout_error": 504,
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_error": 403,
+    "not_found_error": 404,
+    "request_too_large": 413,
 }
 
 
@@ -357,11 +373,12 @@ class AnthropicClient:
         except Exception as exc:
             raise translate(exc) from exc
         finally:
-            if manager is not None:
-                # Counted however the call ends: completed, failed mid-way, or closed early.
+            if opened:
+                # Counted once the stream opened, however it ends: completed, failed mid-way,
+                # or closed early (as LLMClient.stream; failed attempts aren't calls).
                 state.fill(got, self.model)
                 note_call(state.model or self.model, got, streamed=streamed)
-                if opened:
+                if manager is not None:
                     try:
                         await manager.__aexit__(None, None, None)
                     except Exception as exc:  # noqa: BLE001 - releasing the connection only
@@ -371,6 +388,14 @@ class AnthropicClient:
     async def aclose(self) -> None:
         if self._owner:
             await self._client.close()
+
+
+@dataclass(frozen=True, slots=True)
+class _Counts:
+    input_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    output_tokens: int
 
 
 class _Usage:
@@ -414,6 +439,14 @@ class _Usage:
             if getattr(delta, "type", None) == "text_delta":
                 return str(getattr(delta, "text", "") or "")
             return ""  # thinking / signature deltas never reach Discord
+        if etype == "content_block_start":
+            block = getattr(event, "content_block", None)
+            if getattr(block, "type", None) == "fallback":
+                # Server-side fallback mid-stream: the rest comes from another model.
+                to_model = getattr(getattr(block, "to", None), "model", None)
+                if isinstance(to_model, str) and to_model:
+                    self.model = to_model
+            return ""
         if etype == "message_start":
             message = getattr(event, "message", None)
             model = getattr(message, "model", None)
@@ -446,13 +479,18 @@ class _Usage:
         info.cached_tokens = read
         info.cache_write_tokens = write
         info.reasoning_tokens = self.thinking_tokens
-        info.cost = usage_cost(self.model or model, self.usage)
+        # Priced from the merged counts (a message_delta may omit input/cache fields); only
+        # the per-attempt iterations of a server-side fallback come from the raw usage.
+        merged = _Counts(uncached, read, write, self.output_tokens or 0)
+        iterations = getattr(self.usage, "iterations", None)
+        info.cost = usage_cost(
+            self.model or model,
+            merged if not iterations else SimpleNamespace(iterations=iterations),
+        )
 
 
 def make_http_client() -> Any:
     """The SDK's default async HTTP client with long-lived keep-alive connections."""
-    import httpx2  # the anthropic SDK's HTTP library
-
     return anthropic.DefaultAsyncHttpxClient(
         limits=httpx2.Limits(
             max_connections=100,
@@ -465,14 +503,21 @@ def make_http_client() -> Any:
 def translate(exc: BaseException) -> LLMError:
     """Typed anthropic SDK exceptions -> LLMError (its ``__cause__`` drives arbiter.resilience:
     429 / >= 500 / connection errors are transient, other 4xx are not)."""
-    if isinstance(exc, anthropic.APITimeoutError | TimeoutError):
+    if isinstance(exc, anthropic.APITimeoutError | TimeoutError | httpx2.TimeoutException):
         return LLMError(msg.LLM_TIMEOUT, cause=exc)
+    if isinstance(exc, anthropic.APIStatusError) and exc.status_code < 400:
+        # A mid-stream SSE `error` event (HTTP 200 stream): classify by its error type.
+        status = _ERROR_TYPE_STATUS.get(str(getattr(exc, "type", "") or ""), 502)
+        log.warning("LLM API error mid-stream: %s (as HTTP %s)", getattr(exc, "type", "?"), status)
+        if status == 429:
+            return LLMError(msg.LLM_RATE_LIMITED, cause=exc, kind="llm_rate_limited", status=429)
+        return LLMError(msg.LLM_ERROR, cause=exc, status=status)
     if isinstance(exc, anthropic.RateLimitError):
         return LLMError(msg.LLM_RATE_LIMITED, cause=exc, kind="llm_rate_limited")
     if isinstance(exc, anthropic.AuthenticationError | anthropic.PermissionDeniedError):
         log.error("LLM authentication failed (check ANTHROPIC_API_KEY)")
         return LLMError(msg.LLM_AUTH, cause=exc, kind="llm_auth")
-    if isinstance(exc, anthropic.APIConnectionError):
+    if isinstance(exc, anthropic.APIConnectionError | httpx2.TransportError):
         return LLMError(msg.LLM_UNREACHABLE, cause=exc)
     if isinstance(exc, anthropic.APIStatusError):
         log.warning("LLM API error: status %s (%s)", exc.status_code, type(exc).__name__)
@@ -497,6 +542,19 @@ def build_clients(settings: Settings) -> AnthropicClients:
     one connection pool and ANTHROPIC_API_KEY; the fallback is another Anthropic model."""
     key = settings.anthropic_api_key
     assert key is not None  # noqa: S101 - Settings validation requires it for this provider
+    ignored = [
+        name
+        for name, value in (
+            ("SELECTOR_BASE_URL", settings.selector_base_url),
+            ("SELECTOR_API_KEY", settings.selector_api_key),
+            ("LLM_FALLBACK_BASE_URL", settings.llm_fallback_base_url),
+            ("LLM_FALLBACK_API_KEY", settings.llm_fallback_api_key),
+            ("LLM_FALLBACK_REASONING", settings.llm_fallback_reasoning),
+        )
+        if value is not None
+    ]
+    if ignored:  # names only, never values
+        log.warning("LLM_PROVIDER=anthropic ignores %s", ", ".join(ignored))
     deadline = settings.llm_deadline_seconds or None
     arbiter = AnthropicClient(
         api_key=key.get_secret_value(),

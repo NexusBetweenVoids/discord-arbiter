@@ -11,6 +11,7 @@ import logging
 from types import SimpleNamespace
 
 import anthropic
+import httpx2
 import pytest
 from pydantic import ValidationError
 
@@ -627,3 +628,122 @@ async def test_pipeline_truncated_reply_is_retried_with_lowest_effort(db, clock)
     assert r.text == "⚖️ Kim wins — receipts."
     assert [c["output_config"]["effort"] for c in sdk.calls] == ["medium", "low"]
     assert sdk.calls[1]["max_tokens"] == 2 * sdk.calls[0]["max_tokens"] - THINKING_HEADROOM
+
+
+# ---------------------------------------------------------------- review follow-ups
+def sse_error(error_type: str) -> anthropic.APIStatusError:
+    """What the SDK raises for an SSE `error` event: built on the stream's 200 response."""
+    from .fakes.anthropic_sdk import REQUEST
+
+    body = {"type": "error", "error": {"type": error_type, "message": "x"}}
+    response = httpx2.Response(200, request=REQUEST)
+    return anthropic.AsyncAnthropic(api_key="k")._make_status_error(
+        "x", body=body, response=response
+    )
+
+
+@pytest.mark.parametrize(
+    ("error_type", "status", "retryable", "provider"),
+    [
+        ("overloaded_error", 529, True, True),
+        ("api_error", 500, True, True),
+        ("rate_limit_error", 429, True, True),
+        ("invalid_request_error", 400, False, False),
+        ("something_new", 502, True, True),
+    ],
+)
+@pytest.mark.parametrize("raise_at", [0, 1])
+async def test_mid_stream_error_event_is_classified_by_type(
+    error_type, status, retryable, provider, raise_at
+):
+    exc = sse_error(error_type)
+    assert exc.status_code == 200  # the misleading status the SDK reports
+    fake = FakeAnthropic([Reply(text="abcdefghijkl", error=exc, raise_at=raise_at)])
+    with pytest.raises(LLMError) as got:
+        [x async for x in client(fake).stream(msgs())]
+    err = got.value
+    assert err.kind == ("llm_rate_limited" if status == 429 else f"llm_http_{status}")
+    assert is_retryable(err) is retryable and is_provider_failure(err) is provider
+
+
+async def test_overload_event_before_text_is_retried():
+    fake = FakeAnthropic([Reply(error=sse_error("overloaded_error")), Reply(text="fine")])
+    chat = ResilientChat(client(fake), retries=1, sleep=_no_sleep)
+    assert [x async for x in chat.stream(msgs())] == ["fine"]
+
+
+@pytest.mark.parametrize(
+    ("make_exc", "kind", "retryable"),
+    [
+        (lambda r: httpx2.ReadTimeout("idle", request=r), "llm_timeout", False),
+        (
+            lambda r: httpx2.RemoteProtocolError("dropped", request=r),
+            "llm_unreachable",
+            True,
+        ),
+    ],
+)
+async def test_raw_transport_errors_mid_stream(make_exc, kind, retryable):
+    from .fakes.anthropic_sdk import REQUEST
+
+    fake = FakeAnthropic([Reply(text="abcdef", chunk=3, error=make_exc(REQUEST), raise_at=1)])
+    with pytest.raises(LLMError) as got:
+        [x async for x in client(fake).stream(msgs())]
+    assert got.value.kind == kind
+    assert is_provider_failure(got.value) and is_retryable(got.value) is retryable
+
+
+def test_openrouter_translate_maps_raw_transport_errors_too():
+    from arbiter.llm import _translate
+
+    req_ = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    assert _translate(httpx2.ReadTimeout("x", request=req_)).kind == "llm_timeout"
+    assert _translate(httpx2.ReadError("x", request=req_)).kind == "llm_unreachable"
+
+
+async def test_mid_stream_fallback_block_updates_the_model():
+    fake = FakeAnthropic([Reply(text="answer", fallback_to="claude-opus-5")])
+    with telemetry.summon("question", 1, 2) as ev:
+        assert "".join([x async for x in client(fake).stream(msgs())]) == "answer"
+    assert ev.model == "claude-opus-5"
+
+
+async def test_cost_uses_merged_counts_when_the_delta_omits_input():
+    fake = FakeAnthropic(
+        [Reply(text="hi", input_tokens=1000, cache_read=500, output_tokens=10, delta_input=False)]
+    )
+    info = CallInfo()
+    assert [x async for x in client(fake).stream(msgs(), info=info)] == ["hi"]
+    assert info.prompt_tokens == 1500 and info.cached_tokens == 500
+    assert info.cost == pytest.approx((1000 * 4.0 + 500 * 0.20 + 10 * 20.0) / 1e6)
+
+
+async def test_failed_open_is_not_counted_as_a_call():
+    fake = FakeAnthropic([Reply(error=status_error(anthropic.InternalServerError, 500))])
+    with telemetry.summon("question", 1, 2) as ev, pytest.raises(LLMError):
+        [x async for x in client(fake).stream(msgs())]
+    assert ev.llm_calls == 0 and fake.beta.messages.closed == 0
+
+
+async def test_context_window_exceeded_is_not_the_retry_path():
+    fake = FakeAnthropic([Reply(text="x", stop_reason="model_context_window_exceeded")])
+    info = CallInfo()
+    [x async for x in client(fake).stream(msgs(), info=info)]
+    assert info.finish_reason == "model_context_window_exceeded" and not info.truncated
+
+
+def test_ignored_openrouter_settings_are_named_at_start(monkeypatch, tmp_path, caplog):
+    from arbiter.anthropic_llm import build_clients
+
+    _env(
+        monkeypatch,
+        tmp_path,
+        LLM_PROVIDER="anthropic",
+        ANTHROPIC_API_KEY=SECRET,
+        SELECTOR_API_KEY="sk-or-secret-value",
+        LLM_FALLBACK_BASE_URL="https://example.com/v1",
+    )
+    with caplog.at_level(logging.WARNING):
+        build_clients(Settings())  # type: ignore[call-arg]
+    assert "ignores SELECTOR_API_KEY, LLM_FALLBACK_BASE_URL" in caplog.text
+    assert "sk-or-secret-value" not in caplog.text and SECRET not in caplog.text

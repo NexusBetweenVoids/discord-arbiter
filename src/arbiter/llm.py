@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import anthropic
+import httpx2  # both SDKs (anthropic, openai >= 3) run on httpx2
 import openai
 from openai import AsyncOpenAI
 
@@ -34,8 +35,18 @@ ChatMessages = Sequence[dict[str, str]]
 
 # SDK exception families of both providers (LLM_PROVIDER=openrouter uses openai, =anthropic the
 # anthropic SDK): arbiter.resilience classifies an LLMError by its cause through these.
-CONNECTION_ERRORS = (openai.APIConnectionError, anthropic.APIConnectionError)
-SDK_TIMEOUT_ERRORS = (openai.APITimeoutError, anthropic.APITimeoutError)  # idle timeouts
+# Raw transport errors (httpx2) can surface while an SSE stream is being read: the SDKs only
+# wrap them in APIConnectionError / APITimeoutError while the request is being sent.
+CONNECTION_ERRORS = (
+    openai.APIConnectionError,
+    anthropic.APIConnectionError,
+    httpx2.TransportError,
+)
+SDK_TIMEOUT_ERRORS = (  # idle timeouts
+    openai.APITimeoutError,
+    anthropic.APITimeoutError,
+    httpx2.TimeoutException,
+)
 SDK_API_ERRORS = (openai.APIError, anthropic.APIError)
 
 # Hard wall-clock bound per call (round 12). LLM_TIMEOUT_SECONDS is an *idle* timeout: a provider
@@ -110,12 +121,20 @@ class LLMError(Exception):
     ``kind`` a short code for logs/metrics (``llm_timeout``, ``llm_http_503`` …)."""
 
     def __init__(
-        self, user_message: str, *, cause: BaseException | None = None, kind: str | None = None
+        self,
+        user_message: str,
+        *,
+        cause: BaseException | None = None,
+        kind: str | None = None,
+        status: int | None = None,
     ) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.__cause__ = cause
         self._kind = kind
+        # The effective HTTP status when the cause's own is misleading (an Anthropic SSE
+        # `error` event mid-stream arrives on the stream's 200 response).
+        self.status = status
 
     @property
     def kind(self) -> str:
@@ -436,6 +455,8 @@ def log_call(model: str, kind: str, max_tokens: int, info: CallInfo) -> None:
 
 def http_status(exc: BaseException | None) -> int | None:
     """HTTP status behind an LLMError (its cause), if any."""
+    if isinstance(exc, LLMError) and exc.status is not None:
+        return exc.status
     cause = getattr(exc, "__cause__", None) if isinstance(exc, LLMError) else exc
     return getattr(cause, "status_code", None)
 
@@ -453,7 +474,9 @@ def _translate(exc: BaseException) -> LLMError:
     if isinstance(exc, openai.AuthenticationError | openai.PermissionDeniedError):
         log.error("LLM authentication failed (check LLM_API_KEY)")
         return LLMError(msg.LLM_AUTH, cause=exc, kind="llm_auth")
-    if isinstance(exc, openai.APIConnectionError):
+    if isinstance(exc, httpx2.TimeoutException):
+        return LLMError(msg.LLM_TIMEOUT, cause=exc)  # mid-stream idle timeout
+    if isinstance(exc, CONNECTION_ERRORS):
         return LLMError(msg.LLM_UNREACHABLE, cause=exc)
     if isinstance(exc, openai.APIStatusError):
         log.warning("LLM API error: status %s", exc.status_code)

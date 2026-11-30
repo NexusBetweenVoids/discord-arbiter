@@ -145,12 +145,16 @@ exit code 2 and the name of the offending setting (never its value).
 `claude-opus-5-5` (the default), `claude-sonnet-5-5`, `claude-haiku-5-5` (exact ids, no date
 suffix). Every request sets `output_config.effort` explicitly (`LLM_EFFORT` / `SELECTOR_EFFORT`)
 and sends no `temperature`/`top_p`/`top_k` and no `thinking` field: these models think
-adaptively, thinking can't be disabled, and only text reaches Discord. The stable system prompt
+adaptively (Opus and Sonnet 5.5 can't turn it off), effort is the control, and only text
+reaches Discord. The stable system prompt
 is sent first with a prompt-cache breakpoint; a server's personality comes after it, so all
 servers share the cached prefix (the summon log line's `cached_tokens` counts cache reads).
 `claude-opus-5-5` and `claude-sonnet-5-5` requests opt in to Anthropic's server-side refusal
 fallback (`fallbacks: "default"`); `claude-haiku-5-5` has none. A refusal that still comes back
-is a one-line error in Discord. Cost is computed from the response's token usage with a price
+is a one-line error in Discord; it is not a provider failure, so it is not retried and never
+goes to `LLM_FALLBACK_MODEL`. With `anthropic`, `SELECTOR_BASE_URL`/`_API_KEY`,
+`LLM_FALLBACK_BASE_URL`/`_API_KEY` and the reasoning settings are ignored (a warning at start
+names any that are set). Cost is computed from the response's token usage with a price
 table for these three models (another model id: cost unknown, nothing breaks). Retries, the
 deadlines, the circuit breaker and `LLM_FALLBACK_MODEL` (another Claude model) work exactly as
 with OpenRouter; the SDK's own retries are off.

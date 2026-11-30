@@ -50,6 +50,8 @@ class Reply:
     hang: bool = False
     stop_details: Any = None
     iterations: list[Any] | None = None
+    fallback_to: str | None = None  # a mid-stream server-side fallback block
+    delta_input: bool = True  # message_delta usage repeats the input/cache counts
 
     def events(self, model: str) -> list[Any]:
         usage = SimpleNamespace(
@@ -78,6 +80,17 @@ class Reply:
             ),
             SimpleNamespace(type="content_block_stop", index=0),
         ]
+        if self.fallback_to:
+            out.append(
+                SimpleNamespace(
+                    type="content_block_start",
+                    index=1,
+                    content_block=SimpleNamespace(
+                        type="fallback",
+                        to=SimpleNamespace(model=self.fallback_to),
+                    ),
+                )
+            )
         for i in range(0, len(self.text), self.chunk):
             piece = self.text[i : i + self.chunk]
             out.append(
@@ -94,9 +107,9 @@ class Reply:
                 type="message_delta",
                 delta=SimpleNamespace(stop_reason=self.stop_reason, stop_details=self.stop_details),
                 usage=SimpleNamespace(
-                    input_tokens=self.input_tokens,
-                    cache_read_input_tokens=self.cache_read,
-                    cache_creation_input_tokens=self.cache_write,
+                    input_tokens=self.input_tokens if self.delta_input else None,
+                    cache_read_input_tokens=self.cache_read if self.delta_input else None,
+                    cache_creation_input_tokens=self.cache_write if self.delta_input else None,
                     output_tokens=self.output_tokens,
                     output_tokens_details=SimpleNamespace(thinking_tokens=12),
                     iterations=self.iterations,
