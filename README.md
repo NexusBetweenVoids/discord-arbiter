@@ -205,7 +205,7 @@ settings:
 | Command | Options | Who | What |
 |---|---|---|---|
 | `/ask` | `question` | anyone | Same as `@Arbiter …`: an answer or a verdict, 2–3 lines |
-| `/appeal` | `argument` | a party in the last verdict | Re-judge the last verdict once; the result is final |
+| `/appeal` | `argument` | a party in the last verdict | Re-judge the last verdict once; your argument and the final ruling are posted publicly |
 | `/tldr` | `topic` | anyone | One-line gist of the latest conversation (public) |
 | `/tldr-private` | `topic` | anyone | Same, only you see it |
 | `/summarize` | `topic` | anyone | ≤ 5-line summary of the latest conversation (public) |
@@ -265,6 +265,13 @@ under each new verdict reply: **Appeal** (the verdict's parties only, once each 
 arbiter wrote into its hidden header at verdict time; no extra AI call). There is deliberately
 no button to delete, hide or dismiss a verdict; a 🗑 left on a reply posted by an earlier
 version only answers privately "no longer available" and the buttons are re-drawn without it.
+Appeals are public, from the button or `/appeal`: the appeal's message starts with
+`⚖️ **<name>** appeals:` and the argument as a quote, then the final ruling below it, so the
+whole channel sees what was argued and what came of it. The argument passes the same filter
+as the arbiter's output (no pings, links, invites, headings, invisible characters or
+trailer JSON; markdown escaped; folded onto one line; at most 500 characters). Refusals —
+not a party, already appealed, already final, cooldown, daily cap, paused, buttons expired or
+off, missing permission — and errors stay private one-liners and never show the argument.
 Buttons survive restarts and are removed after `VERDICT_BUTTONS_HOURS`; their state lives in
 the `meta` table. No new permissions or intents.
 

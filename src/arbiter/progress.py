@@ -19,6 +19,8 @@ log = logging.getLogger(__name__)
 # Progress edits are spaced at least this far apart: with the final edit that keeps a summon
 # within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
 EDIT_MIN_INTERVAL = 1.25
+# Discord's message length limit.
+DISCORD_MAX_CHARS = 2000
 
 
 class ProgressEditor:
@@ -120,12 +122,20 @@ class MessageProgress(ProgressEditor):
 class InteractionProgress(ProgressEditor):
     """Deferred slash-command response, edited in place."""
 
-    def __init__(self, interaction: discord.Interaction, *, ephemeral: bool = False) -> None:
+    def __init__(
+        self, interaction: discord.Interaction, *, ephemeral: bool = False, header: str = ""
+    ) -> None:
+        """``header``: a public line kept above every status, partial and the final answer
+        (an appeal's "who appealed and what they argued"). Refusals and errors go through
+        ``commands.reply_private`` and never show it."""
         super().__init__()
         self.interaction = interaction
         self.ephemeral = ephemeral
+        self.header = header
 
     async def _send(self, text: str, view: discord.ui.View | None = None) -> Any:
+        if self.header:
+            text = f"{self.header}\n\n{text}"[:DISCORD_MAX_CHARS]
         if view is None:
             return await self.interaction.edit_original_response(
                 content=text, allowed_mentions=NO_MENTIONS

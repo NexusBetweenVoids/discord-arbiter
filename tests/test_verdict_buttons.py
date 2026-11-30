@@ -277,7 +277,12 @@ async def test_appeal_party_once_through_modal(on):
     sub = Click(v.bot_message_id, user_id=KIM)
     await buttons.submit_appeal(on, sub, v.id, "pineapple is soggy")
     content, kw = sub.edits[-1]
-    assert content.startswith("⚖️ Final ruling")
+    # Public: who appealed and what they argued, then the final ruling, in one message.
+    assert (
+        content
+        == "⚖️ **User1** appeals:\n> pineapple is soggy\n\n⚖️ Final ruling: Bob wins on appeal."
+    )
+    assert kw["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
     final = await on.db.last_verdict(CHAN_A)
     assert final.kind == "appeal" and final.appeal_of == v.id and final.final
     # The final ruling gets Why?/🗑 but no Appeal button, and its own stored reason.

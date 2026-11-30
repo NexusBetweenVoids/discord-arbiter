@@ -106,6 +106,15 @@ APPEAL_NO_VERDICT = "⚖️ There's no verdict to appeal in this channel."
 APPEAL_FINAL = "⚖️ That ruling came from an appeal and is final."
 APPEAL_NOT_PARTY = "⚖️ Only a party in the last verdict can appeal it."
 APPEAL_ALREADY = "⚖️ You already appealed this verdict — each party gets one appeal."
+APPEAL_NO_ARGUMENT = "(no argument given)"
+
+
+def appeal_statement(name: str, argument: str) -> str:
+    """Public header above an appeal's progress and final ruling: who appealed and what they
+    argued, so the whole channel sees both. Both values must already be safe to post
+    (``output.public_user_text``)."""
+    return f"⚖️ **{name or 'Someone'}** appeals:\n> {argument or APPEAL_NO_ARGUMENT}"
+
 
 # ---------------------------------------------------------------- verdict buttons (VERDICT_BUTTONS)
 BUTTONS_EXPIRED = "⌛ These buttons have expired — use /appeal or summon me again."
@@ -289,6 +298,8 @@ def catalogue() -> dict[str, str]:
     }
     samples = {
         "reading": reading(143),
+        "appeal_statement": appeal_statement("Kim", "pineapple is soggy"),
+        "appeal_statement_empty": appeal_statement("Kim", ""),
         "re_reading": re_reading(12),
         "reading_old": reading_old(40),
         "need_manage_channels": need_manage_channels("#general"),

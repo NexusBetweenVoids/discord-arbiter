@@ -28,6 +28,12 @@ Owner decision 2026-11-30 (see `docs/OPEN_QUESTIONS.md` #28). No schema change.
   only answers "no longer available" privately.
 
 #### Changed
+- Appeals are public: whether from the **Appeal** button or `/appeal`, the appeal's message
+  now shows who appealed and their argument (`⚖️ **<name>** appeals:` + a quote) above the
+  progress and the final ruling, instead of only the appellant seeing what they argued. The
+  argument goes through the output filter (no pings, links, invisible characters or trailer
+  JSON; markdown escaped; one line, ≤ 500 characters) and is sent with no allowed mentions.
+  Refusals and errors stay private one-liners and never show the argument.
 - Because verdict buttons are on by default, the arbiter prompt for verdicts and appeals now
   asks for a short hidden `"why"` field in the line-1 header (stored for the **Why?** button;
   a few more output tokens per verdict). `VERDICT_BUTTONS=false` restores the previous prompt.

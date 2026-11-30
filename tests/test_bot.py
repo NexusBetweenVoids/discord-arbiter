@@ -311,7 +311,10 @@ async def test_appeal_right_after_verdict_is_not_on_cooldown(bot):
     await bot.on_message(FakeMessage(f"<@{BOT_ID}> who's right?", author=2))
     it = FakeInteraction(user_id=2)
     await cmd(bot, "appeal").callback(it, argument="pineapple is soggy")
-    assert it.edits[-1].startswith("⚖️ Final ruling")
+    assert (
+        it.edits[-1]
+        == "⚖️ **User2** appeals:\n> pineapple is soggy\n\n⚖️ Final ruling: Kim wins again"
+    )
 
 
 async def test_status_defers_first(bot):
