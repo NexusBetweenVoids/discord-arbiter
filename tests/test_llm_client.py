@@ -15,7 +15,7 @@ from .fakes.openai_server import FakeOpenAIServer
 async def server():
     srv = FakeOpenAIServer(
         [
-            {"match": "slow", "response": "late", "delay": 2},
+            {"match": "slow", "response": "late", "delay": 0.6},
             {"match": "boom", "status": 500, "response": "upstream exploded"},
             {"match": "selector", "response": '{"intent":"question"}'},
             {"response": '{"kind":"answer"}\nHello from the fake server.'},

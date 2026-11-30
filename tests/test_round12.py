@@ -74,7 +74,7 @@ async def test_keepalive_only_stream_hits_the_hard_deadline(server):
     """A provider that only sends SSE keep-alive comments never trips the idle timeout:
     before round 12 the summon hung forever. Now the hard deadline ends it."""
     server.rules = [{"keepalive": True, "keepalive_interval": 0.05}]
-    c = client(server.url, timeout=0.3, deadline=1.0)
+    c = client(server.url, timeout=0.2, deadline=0.5)
     t0 = time.monotonic()
     with pytest.raises(LLMError) as exc:
         await asyncio.wait_for(drain(c.stream([{"role": "user", "content": "hi"}])), 5)
@@ -86,7 +86,7 @@ async def test_keepalive_only_stream_hits_the_hard_deadline(server):
 
 async def test_keepalive_whitespace_complete_hits_the_hard_deadline(server):
     server.rules = [{"keepalive": True, "keepalive_interval": 0.05}]
-    c = client(server.url, timeout=0.3, deadline=1.0)
+    c = client(server.url, timeout=0.2, deadline=0.5)
     with pytest.raises(LLMError) as exc:
         await asyncio.wait_for(c.complete([{"role": "user", "content": "hi"}]), 5)
     assert exc.value.user_message == messages.LLM_TIMEOUT
@@ -233,7 +233,7 @@ async def test_fallback_model_answers_when_primary_fails(server):
 
 async def test_fallback_after_primary_deadline(server):
     server.rules = [{"keepalive": True, "model": "primary"}, {"response": OK_REPLY}]
-    primary = client(server.url, timeout=0.3, deadline=0.8)
+    primary = client(server.url, timeout=0.2, deadline=0.4)
     fb = client(server.url, model="fallback/model")
     chat = ResilientChat(primary, fallback=fb, retries=1, sleep=Sleeps())
     assert await chat.complete([{"role": "user", "content": "hi"}]) == OK_REPLY
@@ -828,6 +828,8 @@ async def test_crash_loop_wait_then_sigterm_exits_cleanly(tmp_path, monkeypatch)
 
     monkeypatch.setattr(entry, "crash_backoff", long_wait)
     monkeypatch.setattr(entry, "install_signal_handlers", on_signal_soon)
+    real_wait = entry.wait_unless_closed
+    monkeypatch.setattr(entry, "wait_unless_closed", lambda b, s: real_wait(b, s, step=0.01))
     started = []
     monkeypatch.setattr(ArbiterBot, "start", lambda *a, **k: started.append(1))
     t0 = time.monotonic()
