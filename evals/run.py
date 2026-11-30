@@ -478,6 +478,10 @@ def live_client() -> LLMClient:
         model=os.environ["LLM_MODEL"],
         timeout=float(os.environ.get("LLM_TIMEOUT", "60")),
         reasoning=reasoning_param(os.environ.get("LLM_REASONING")),
+        # Same provider routing as the bot (default: providers that don't keep data).
+        provider_prefs=json.loads(
+            os.environ.get("OPENROUTER_PROVIDER_PREFS") or '{"data_collection": "deny"}'
+        ),
     )
 
 
