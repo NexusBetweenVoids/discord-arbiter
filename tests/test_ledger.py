@@ -173,7 +173,7 @@ async def test_ledger_off_by_default_and_admin_toggle(bot):  # noqa: F811
     on = type("C", (), {"value": "on"})()
     it = FakeInteraction(perms=Perms())
     await cmd(bot, "arbiter", "ledger").callback(it, mode=on)
-    assert "Manage Server is required" in it.timeline[-1]
+    assert "You need Manage Server" in it.timeline[-1]
     assert not await ledger.is_enabled(bot.db, GUILD, False)
     it = FakeInteraction(perms=Perms(manage_guild=True))
     await cmd(bot, "arbiter", "ledger").callback(it, mode=on)
@@ -197,7 +197,7 @@ async def test_default_enabled_setting(monkeypatch, tmp_path, db):
     b = ArbiterBot(Settings(), db)  # type: ignore[call-arg]
     try:
         it = FakeInteraction()
-        await cmd(b, "record").callback(it, user=None, private=True)
+        await cmd(b, "record").callback(it, user=None, private=True)  # pyright: ignore[reportCallIssue]
         assert it.timeline[0] == "defer(ephemeral=True)"
         assert "no recorded verdicts" in it.edits[-1]
     finally:

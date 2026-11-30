@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord import app_commands
 
+from arbiter import messages as msg
+from arbiter.commands import can_manage_server, reply_private
 from arbiter.db import Database
 from arbiter.output import NO_MENTIONS
 
@@ -40,9 +42,6 @@ META_KEY = "ledger:enabled:{guild_id}"
 PERIODS: dict[str, float | None] = {"week": 7 * 86400.0, "month": 30 * 86400.0, "all": None}
 PERIOD_LABEL = {"week": "last 7 days", "month": "last 30 days", "all": "all time"}
 LEADERBOARD_SIZE = 10
-DISABLED_TEXT = (
-    "📒 The ledger is off in this server — an admin can turn it on with `/arbiter ledger on`."
-)
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +78,7 @@ class Record:
     appeals_won: int = 0
     appeals_lost: int = 0
     streak: int = 0  # > 0: current win streak; < 0: current losing streak
-    history: list[tuple[float, bool]] = field(default_factory=list, repr=False)
+    history: list[tuple[float, bool]] = field(default_factory=list[tuple[float, bool]], repr=False)
 
     @property
     def total(self) -> int:
@@ -234,12 +233,8 @@ def leaderboard(recs: Mapping[int, Record], n: int = LEADERBOARD_SIZE) -> list[R
 # DB access (read-only)
 # ---------------------------------------------------------------------------
 async def load(db: Database, guild_id: int) -> tuple[list[_Row], list[tuple[int, int, int | None]]]:
-    rows = await db._fetchall(  # read-only, guild-scoped
-        "SELECT id, kind, winner, parties, snapshot, created_at, appeal_of FROM verdicts "
-        "WHERE guild_id=? ORDER BY created_at, id",
-        (guild_id,),
-    )
-    out = []
+    rows = await db.guild_verdict_rows(guild_id)
+    out: list[_Row] = []
     for r in rows:
         snap = json.loads(r["snapshot"])
         # Only author ids/names are needed for winner matching; drop message text early.
@@ -256,12 +251,7 @@ async def load(db: Database, guild_id: int) -> tuple[list[_Row], list[tuple[int,
                 appeal_of=r["appeal_of"],
             )
         )
-    appeals = await db._fetchall(
-        "SELECT a.verdict_id, a.user_id, a.result_verdict_id FROM appeals a "
-        "JOIN verdicts v ON v.id = a.verdict_id WHERE v.guild_id=?",
-        (guild_id,),
-    )
-    return out, [(a[0], a[1], a[2]) for a in appeals]
+    return out, await db.guild_appeal_rows(guild_id)
 
 
 async def guild_records(
@@ -315,7 +305,7 @@ def streak_text(streak: int) -> str:
 def record_text(name: str, rec: Record | None) -> str:
     who = plain_name(name)
     if rec is None or (rec.total == 0 and rec.appeals_won == 0 and rec.appeals_lost == 0):
-        return f"📒 {who} has no recorded verdicts in this server yet."
+        return msg.no_record(who)
     pct = f" ({round(100 * rec.wins / rec.total)}%)" if rec.total else ""
     appeals = rec.appeals_won + rec.appeals_lost
     return (
@@ -329,7 +319,7 @@ def leaderboard_text(
 ) -> str:
     title = f"🏆 **Leaderboard** · {PERIOD_LABEL[period]}"
     if not ranked:
-        return f"{title}\nNo verdicts with a winner yet."
+        return f"{title}\n{msg.LEADERBOARD_EMPTY}"
     lines = [title]
     for i, r in enumerate(ranked, 1):
         name = plain_name(names.get(r.user_id) or f"user {r.user_id}")
@@ -371,9 +361,7 @@ def register(bot: ArbiterBot) -> None:
         assert interaction.guild_id is not None  # noqa: S101
         if await is_enabled(bot.db, interaction.guild_id, default):
             return True
-        await interaction.response.send_message(
-            DISABLED_TEXT, ephemeral=True, allowed_mentions=NO_MENTIONS
-        )
+        await reply_private(interaction, msg.LEDGER_OFF, ephemeral=True)
         return False
 
     @tree.command(name="record", description="Wins, losses and streak from Arbiter's verdicts")
@@ -427,6 +415,7 @@ def register(bot: ArbiterBot) -> None:
         raise RuntimeError("register ledger after commands.register")
 
     @admin.command(name="ledger", description="Turn /record and /leaderboard on/off here")
+    @app_commands.describe(mode="on: /record and /leaderboard work here; off: disabled")
     @app_commands.choices(
         mode=[
             app_commands.Choice(name="on", value="on"),
@@ -434,16 +423,14 @@ def register(bot: ArbiterBot) -> None:
         ]
     )
     async def ledger_toggle(interaction: discord.Interaction, mode: app_commands.Choice[str]):
-        perms = interaction.permissions
-        if not (getattr(perms, "administrator", False) or getattr(perms, "manage_guild", False)):
-            await interaction.response.send_message("Manage Server is required.", ephemeral=True)
+        if not can_manage_server(interaction.permissions):
+            await reply_private(interaction, msg.NEED_MANAGE_SERVER, ephemeral=True)
             return
         assert interaction.guild_id is not None  # noqa: S101
         on = mode.value == "on"
         await set_enabled(bot.db, interaction.guild_id, on)
         await interaction.response.send_message(
-            "📒 Ledger on: `/record` and `/leaderboard` now work in this server."
-            if on
-            else "📒 Ledger off: `/record` and `/leaderboard` are disabled here.",
+            msg.LEDGER_ON_OK if on else msg.LEDGER_OFF_OK,
             ephemeral=True,
+            allowed_mentions=NO_MENTIONS,
         )

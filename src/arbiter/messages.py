@@ -7,7 +7,7 @@ by the prompts and the output filter); neither are admin data views (``/arbiter 
 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
-📥 import · 🤔 clarifying question · ✅ admin/alias change done.
+📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger.
 
 Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
 live tests recognise them by that shape.
@@ -200,6 +200,19 @@ def alias_ignored_ok(word: str) -> str:
     return f"✅ “{word}” will never be treated as a nickname."
 
 
+# ---------------------------------------------------------------- ledger (LEDGER_DEFAULT_ENABLED)
+LEDGER_OFF = (
+    "📒 The ledger is off in this server — an admin can turn it on with /arbiter ledger on."
+)
+LEDGER_ON_OK = "✅ Ledger on — /record and /leaderboard now work in this server."
+LEDGER_OFF_OK = "✅ Ledger off — /record and /leaderboard are disabled in this server."
+LEADERBOARD_EMPTY = "No verdicts with a winner yet."
+
+
+def no_record(name: str) -> str:
+    return f"📒 {name} has no recorded verdicts in this server yet."
+
+
 # ---------------------------------------------------------------- help / version
 HELP = "\n".join(
     (
@@ -255,6 +268,7 @@ def catalogue() -> dict[str, str]:
         "ignore_word_length": ignore_word_length(32),
         "alias_set_ok": alias_set_ok("Al", "Alice"),
         "alias_ignored_ok": alias_ignored_ok("lol"),
+        "no_record": no_record("Alice"),
         "version": version("1.0.0", "abc123def456", "m", "same"),
     }
     out.update({f"{k}()": v for k, v in samples.items()})

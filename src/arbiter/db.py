@@ -987,6 +987,23 @@ class Database:
             (result_id, verdict_id, user_id),
         )
 
+    async def guild_verdict_rows(self, guild_id: int) -> list[aiosqlite.Row]:
+        """Every verdict/appeal row of a guild, oldest first (read-only; for the ledger)."""
+        return await self._fetchall(
+            "SELECT id, kind, winner, parties, snapshot, created_at, appeal_of FROM verdicts "
+            "WHERE guild_id=? ORDER BY created_at, id",
+            (guild_id,),
+        )
+
+    async def guild_appeal_rows(self, guild_id: int) -> list[tuple[int, int, int | None]]:
+        """``(verdict_id, appellant_id, result_verdict_id)`` for every appeal in a guild."""
+        rows = await self._fetchall(
+            "SELECT a.verdict_id, a.user_id, a.result_verdict_id FROM appeals a "
+            "JOIN verdicts v ON v.id = a.verdict_id WHERE v.guild_id=?",
+            (guild_id,),
+        )
+        return [(int(a[0]), int(a[1]), None if a[2] is None else int(a[2])) for a in rows]
+
     # ------------------------------------------------------------------ usage
     async def usage_today(self, guild_id: int, now: float | None = None) -> int:
         row = await self._fetchone(
