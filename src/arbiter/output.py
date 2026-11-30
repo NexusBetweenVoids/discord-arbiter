@@ -35,6 +35,8 @@ _ID_NUM = re.compile(r"#(\d{1,6})")
 _EMPTY_PARENS = re.compile(r"\s*[\(\[]\s*(?:[,;:&–—-]|and|see|in|at)?\s*[\)\]]")
 _SPACE_BEFORE_PUNCT = re.compile(r"[ \t]+([,.;:!?)\]])")
 _MULTISPACE = re.compile(r"[ \t]{2,}")
+# A "range" whose ends are the same time ("23:51–23:51") reads as a glitch: show one time.
+_SAME_TIME_RANGE = re.compile(r"(?<![\d:])(\d{1,2}:\d{2})\s*[–—-]\s*\1(?![\d:])")
 # Status/clarify emojis are reserved for progress lines; a final answer never starts with them.
 _LEADING_STATUS = re.compile(r"^\s*(?:🔍|🔎)\ufe0f?\s*")
 
@@ -118,6 +120,7 @@ def filter_output(
     ids = {str(i).lstrip("#") for i in internal_ids}
     if ids:
         t = strip_internal_ids(t, ids)
+    t = _SAME_TIME_RANGE.sub(r"\1", t)
     if final:
         t = _LEADING_STATUS.sub("", t, count=1)
 

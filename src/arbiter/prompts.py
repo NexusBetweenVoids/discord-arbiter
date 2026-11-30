@@ -114,7 +114,8 @@ def render_messages(
         a = datetime.fromtimestamp(msgs[0].created_at, tz)
         b = datetime.fromtimestamp(msgs[-1].created_at, tz)
         fmt = "%d %b %Y %H:%M" if a.date() != b.date() or with_dates else "%H:%M"
-        span = f"{a.strftime(fmt)}–{b.strftime(fmt)}"
+        start, end = a.strftime(fmt), b.strftime(fmt)
+        span = start if start == end else f"{start}–{end}"
     return RenderedWindow(lines, s2i, i2s, tokens, span)
 
 
@@ -168,6 +169,8 @@ Intent rules:
 Selection rules:
 - Pick every message relevant to the asked topic; relevant messages may be non-contiguous and
   separated by unrelated chatter or time gaps. Prefer the most recent matching discussion.
+- If "previous_verdict" is given, the summon replies to that earlier ruling (e.g. "judge it
+  again", "why?"): pick the messages of THAT dispute, even if a newer discussion exists.
 - Only use ids that appear in the candidate list.
 - To save output, write a run of consecutive ids as an inclusive range "a-b" (e.g. "12-40"),
   but ONLY when EVERY message from a to b is relevant. If unrelated messages sit in between,
