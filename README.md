@@ -379,8 +379,9 @@ appealed: those are final (`⚖️ That ruling came from an appeal and is final 
 
 **One summon at a time per channel.** Summons (and appeals) in the same channel run one after
 the other; a waiting one shows `⚖️ Waiting for the summon before this one…`. If a verdict on
-the same dispute was posted while it waited, a plain "who's right?" gets a link to that verdict
-instead of a second AI call. A summon that can't start within 60 s gets `⏳ I'm still busy … —
+the same dispute was posted while it waited, a "who's right?" that replies to one of that
+verdict's messages gets a link to it instead of a second AI call (without such a reply it runs
+normally). A summon that can't start within 60 s gets `⏳ I'm still busy … —
 try again in a minute.`
 
 **Without Read Message History** a member can still summon (and appeal) in a watched channel,
@@ -435,7 +436,7 @@ Design details: [docs/SPEC.md](docs/SPEC.md).
 - **Edits and deletes are mirrored.** Deleted messages are removed from the message table and
   the full-text index and never reach the AI in new summons. On disk, SQLite's
   `secure_delete` overwrites the freed pages with zeros, and the daily maintenance merges the
-  full-text index (`'optimize'`), which drops the deleted messages' index entries. **Backups
+  full-text index incrementally, which drops the deleted messages' index entries. **Backups
   are not rewritten:** a deleted message stays in the nightly backups (and the
   `BACKUP_COPY_DIR` copy) until they rotate out, i.e. for up to `BACKUP_KEEP` days (default 7);
   `pre-migrate-…` / `pre-restore-…` copies are never pruned automatically.
@@ -536,7 +537,7 @@ backup problems, and `docker inspect` health ([runbook](docs/RUNBOOK.md#reading-
 - **Pre-migration backup** `pre-migrate-v<a>-to-v<b>-<stamp>Z.sqlite3` before any schema
   migration; if it fails the bot refuses to start (exit 5). Never pruned.
 - **Maintenance** after the nightly backup: bounded `PRAGMA optimize`, daily incremental FTS5
-  merge (2-minute budget; then `'optimize'`), `wal_checkpoint(TRUNCATE)` when the WAL exceeds
+  merge (2-minute budget, short steps), `wal_checkpoint(TRUNCATE)` when the WAL exceeds
   64 MB.
   `PRAGMA optimize` also runs on clean shutdown.
 - **Admin CLI** (`python -m arbiter.admin`, inside the container):

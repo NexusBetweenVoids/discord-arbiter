@@ -186,8 +186,33 @@ def test_may_appeal():
     assert not parties.may_appeal(_v([BOB]), KIM)  # winner
     assert not parties.may_appeal(_v([BOB]), LEE)  # bystander
     assert not parties.may_appeal(_v([BOB]), 77)  # not even in the dispute
-    assert all(parties.may_appeal(_v([]), u) for u in (KIM, BOB, LEE))  # no clear loser
-    assert not parties.may_appeal(_v([]), 77)
+    assert not parties.may_appeal(_v([KIM, BOB]), KIM)  # the winner, even if listed
+    split = _v([])
+    split.winner = "the counter-argument"
+    assert all(parties.may_appeal(split, u) for u in (KIM, BOB, LEE))  # no clear loser
+    assert not parties.may_appeal(split, 77)
+    # Winner matched but no other loser matched: nobody (never the winner) may appeal.
+    assert not any(parties.may_appeal(_v([]), u) for u in (KIM, BOB, LEE))
+
+
+async def test_losers_matched_beyond_a_basis_narrowed_to_the_winner(db, clock):
+    """Review finding: winner Kim, losers [Bob], trailer ids = Kim's message only. Bob isn't
+    a party of the narrowed basis but must still be the (only) one who may appeal."""
+    arb = FakeLLM(
+        [
+            json.dumps({"kind": "verdict", "winner": "Kim", "losers": ["Bob"], "ids": [1]})
+            + "\n⚖️ Kim wins — better argument.",
+            ruling("Bob"),
+        ]
+    )
+    p, r = await _verdict_by_bob(db, clock, arb)
+    v = await db.get_verdict(r.verdict_id)
+    assert v.parties == [KIM] and v.losers == [BOB]
+    assert not parties.may_appeal(v, KIM) and parties.may_appeal(v, BOB)
+    kim = await p.appeal(GUILD, CHAN_A, KIM, "Kim", "", Rec())
+    assert kim.text == msgs.APPEAL_NOT_PARTY
+    bob = await p.appeal(GUILD, CHAN_A, BOB, "Bob", "", Rec())
+    assert bob.kind == "verdict"
 
 
 async def _lee_dispute(db, clock, arb, *, summoner=BOB):
@@ -400,7 +425,8 @@ async def test_second_summon_waits_and_points_to_the_fresh_verdict(bot):  # noqa
     bot.pipeline.arbiter = SlowLLM(gate)
     bot.limiter.cfg = dataclasses.replace(bot.limiter.cfg, enabled=False)
     first = FakeMessage(f"<@{BOT_ID}> who's right?", author=BOB)
-    second = FakeMessage(f"<@{BOT_ID}> who's right here?", author=KIM)
+    anchor = (await bot.db.get_window(CHAN_A, 0))[0].id  # one of the disputed messages
+    second = FakeMessage(f"<@{BOT_ID}> who's right here?", author=KIM, reply_to=anchor)
     t1 = asyncio.create_task(bot.on_message(first))
     await gate.started.wait()
     t2 = asyncio.create_task(bot.on_message(second))
@@ -475,20 +501,25 @@ async def test_appeal_waiting_too_long_is_private_busy(bot, monkeypatch):  # noq
 async def test_ruled_while_waiting_skips_other_requests(db, clock):
     p, r = await _verdict_by_bob(db, clock, FakeLLM([verdict_reply()]))
     since = clock() - 1
-    assert await p.ruled_while_waiting(req("who's right?"), since) is not None
-    assert await p.ruled_while_waiting(req("who's right?"), clock() + 1) is None  # older
-    assert await p.ruled_while_waiting(req("tldr"), since) is None
-    assert await p.ruled_while_waiting(req("what is the capital of France?"), since) is None
-    assert await p.ruled_while_waiting(req("who's right?", mode="summary"), since) is None
-    assert await p.ruled_while_waiting(req("who's right?", clarified=True), since) is None
-    restricted = req("who's right?", history_restricted=True)
-    assert await p.ruled_while_waiting(restricted, since) is None
+
+    def anchored(text="who's right?", **kw):
+        return req(text, reply_to_id=101, **kw)  # 101 is one of the verdict's messages
+
+    assert await p.ruled_while_waiting(anchored(), since) is not None
+    assert await p.ruled_while_waiting(anchored(), clock() + 1) is None  # older
+    # No reply anchor: nothing says it's the same dispute -> runs normally.
+    for text in ("who's right?", "hi", "thoughts on this?", ""):
+        assert await p.ruled_while_waiting(req(text), since) is None
+    assert await p.ruled_while_waiting(anchored("tldr"), since) is None
+    assert await p.ruled_while_waiting(anchored("what is the capital of France?"), since) is None
+    assert await p.ruled_while_waiting(anchored(mode="summary"), since) is None
+    assert await p.ruled_while_waiting(anchored(clarified=True), since) is None
+    assert await p.ruled_while_waiting(anchored(history_restricted=True), since) is None
     assert await p.ruled_while_waiting(req("who's right?", reply_to_id=999), since) is None
-    assert await p.ruled_while_waiting(req("who's right?", reply_to_id=101), since) is not None
     await db.set_verdict_message(r.verdict_id, 8080)
-    follow = req("who's right?", reply_to_bot_message_id=8080)
+    follow = req("who's right?", reply_to_id=8080, reply_to_bot_message_id=8080)
     assert await p.ruled_while_waiting(follow, since) is None
-    hit = await p.ruled_while_waiting(req("who's right?"), since)
+    hit = await p.ruled_while_waiting(anchored(), since)
     assert hit is not None and hit.kind == "cached" and "/8080>" in hit.text
 
 
@@ -575,3 +606,89 @@ def test_maintenance_connection_secure_delete_and_fts_optimize(tmp_path):
         assert n.fetchone()[0] == 30
     finally:
         con.close()
+
+
+# =========================================================================== review fixes
+async def test_busy_counts_a_waiter_between_release_and_takeover():
+    locks = KeyedLocks()
+    release = asyncio.Event()
+    entered: list[str] = []
+
+    async def holder() -> None:
+        async with locks.hold(7):
+            entered.append("a")
+            await release.wait()
+
+    async def waiter() -> None:
+        async with locks.hold(7):
+            entered.append("b")
+
+    a = asyncio.create_task(holder())
+    await asyncio.sleep(0)
+    b = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    release.set()
+    while not a.done():  # noqa: ASYNC110 - step the loop exactly until A has released
+        await asyncio.sleep(0)
+    # A released; B is woken but hasn't run yet: a newcomer must still queue.
+    assert entered == ["a"] and locks.busy(7)
+    await b
+    assert not locks.busy(7) and len(locks) == 0
+
+
+def test_fts_merge_never_runs_a_full_optimize(tmp_path):
+    path = tmp_path / "y.sqlite3"
+    con = sqlite3.connect(path)
+    con.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(content)")
+    for i in range(20):
+        con.execute("INSERT INTO messages_fts(content) VALUES (?)", (f"w{i}",))
+        con.commit()
+    con.close()
+    con = maintenance._connect(str(path))
+    seen: list[str] = []
+    con.set_trace_callback(seen.append)
+    try:
+        _, complete = maintenance.fts_merge(con)
+    finally:
+        con.close()
+    assert complete and seen
+    assert not any("'optimize'" in s for s in seen)
+
+
+async def test_restricted_invoker_skips_the_verdict_cache_and_gets_own_key(db, clock):
+    arb = FakeLLM([verdict_reply(ids=(1, 2, 3)), verdict_reply(winner="Bob", ids=(1,))])
+    p, r = await _verdict_by_bob(db, clock, arb)  # everyone's messages, cached
+    # Bob without history: only his own message is visible; never the cached verdict.
+    r2 = await p.run(req("who's right?", history_restricted=True), Rec())
+    assert r2.kind == "verdict" and r2.verdict_id != r.verdict_id
+    v2 = await db.get_verdict(r2.verdict_id)
+    assert v2.cache_key.startswith("restricted:")
+    # A normal summon on the same (one-message) set never gets the restricted verdict.
+    assert await p.find_cached_verdict(CHAN_A, v2.message_ids) is None
+
+
+async def test_restricted_invoker_never_sees_another_members_question(db, clock):
+    sel = FakeLLM()
+    arb = FakeLLM([verdict_reply(winner="Kim", ids=(1, 2, 3)), ruling("Bob")])
+    await seed_dispute(db)
+    p = make(db, clock, sel, arb)
+    first = req("SECRET QUESTION by Kim about the pizza")
+    first.user_id = KIM
+    r = await p.run(first, Rec())
+    # Bob (a loser) appeals without Read Message History.
+    a = await p.appeal(GUILD, CHAN_A, BOB, "Bob", "", Rec(), history_restricted=True)
+    assert a.kind == "verdict"
+    assert "SECRET QUESTION" not in arb.calls[-1]["messages"][1]["content"]
+    # Follow-up on a verdict whose messages are gone goes through the selector: no question.
+    await db.set_verdict_message(r.verdict_id, 9090)
+    await db.delete_messages([101, 102, 103])
+    await db.insert_messages(
+        [msg(f"filler {i}", author=BOB, name="Bob", t=NOW - 100 + i) for i in range(120)]
+    )
+    sel.responses.append(
+        json.dumps({"intent": "question", "confidence": 0.9, "message_ids": ["1"]})
+    )
+    arb.responses.append(answer_reply("Because."))
+    f = req("why?", reply_to_bot_message_id=9090, history_restricted=True)
+    await p.run(f, Rec())
+    assert sel.calls and "SECRET QUESTION" not in sel.calls[-1]["messages"][1]["content"]

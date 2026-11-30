@@ -75,7 +75,8 @@ Answered by the owner on 2026-11-30 and implemented in the "open questions 4–2
 7. **`#N` removal in replies** (#19 Q5). *No change:* accepted as is.
 8. **Concurrent summons in one channel** (#19 Q6). *Decision: fully serialise.* Summons and
    appeals in a channel run one at a time (AI call to posted reply). A summon that waited and
-   finds a fresh verdict on the same dispute links to it instead of calling the AI; after 60 s
+   finds a fresh verdict on the same dispute (it replies to one of that verdict's messages)
+   links to it instead of calling the AI; after 60 s
    of waiting it gets a short "busy, try again" line.
 9. **Free follow-up scope** (#21 Q1). *Decision:* only the verdict's parties and its summoner
    (`verdicts.summoner_id`), within 30 minutes of the verdict; everyone else goes through the
@@ -90,7 +91,8 @@ Answered by the owner on 2026-11-30 and implemented in the "open questions 4–2
     (similarity ≥ 0.8) within 2 minutes — a typo fix, dropped. Deletes still propagate to the
     message store as before.
 13. **Deleted data on disk** (#21 Q5). *Decision:* `PRAGMA secure_delete=ON` (bot and
-    maintenance connections); the FTS5 merge runs daily and ends with `'optimize'`; the
+    maintenance connections); the incremental FTS5 merge runs daily (no full-index
+    `'optimize'` under the write lock); the
     retention of deleted data in backups (up to `BACKUP_KEEP` days; pre-migrate/pre-restore
     copies until removed by hand) is documented in RUNBOOK "Deleted data and retention" and the
     README privacy notes.

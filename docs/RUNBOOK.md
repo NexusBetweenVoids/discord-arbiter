@@ -133,8 +133,10 @@ What happens when someone deletes a message (owner decision 2026-11-30):
   bot mirrors Discord's delete event). `PRAGMA secure_delete=ON` overwrites the freed pages
   with zeros, so the text doesn't linger in free pages of `arbiter.sqlite3`.
 - **Full-text index:** FTS5 keeps a "deleted" marker in its segments until they are merged.
-  The daily maintenance after the 03:00 UTC backup merges the index (2-minute budget) and, once
-  fully merged, runs FTS5 `'optimize'`; `maintenance.last` in the log shows the steps.
+  The daily maintenance after the 03:00 UTC backup merges the index incrementally in short
+  steps (2-minute budget; an unfinished merge continues the next day), which drops those
+  markers. No FTS5 `'optimize'` (it would rewrite the whole index under the write lock);
+  `maintenance.last` in the log shows the steps.
 - **Verdict snapshots** keep a deleted message (marked deleted for appeals/follow-ups) unless it
   was a typo fix the author re-posted within ~2 minutes. `purge-channel` removes them with the
   channel's verdicts.
@@ -146,6 +148,13 @@ What happens when someone deletes a message (owner decision 2026-11-30):
 
 To remove a whole channel's data now: `python -m arbiter.admin purge-channel <id> --yes`, then
 wait `BACKUP_KEEP` days (or delete older backups by hand) for it to leave the backups too.
+
+### Rolling back below schema v8
+
+`/arbiter verdicts off` run on an image older than schema v8 (after a rollback) does not set
+`verdicts_explicit`. Threads still inherit correctly after rolling forward, but a thread you
+turned on/off *in the thread itself* while rolled back would follow its parent again: re-run
+`/arbiter verdicts` in such threads (and channels) once the v8 image is back.
 
 ## Reading status and logs
 

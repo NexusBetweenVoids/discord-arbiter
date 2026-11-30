@@ -25,8 +25,8 @@ Schema **v8** (additive; the usual verified `pre-migrate-v7-to-v8-…` snapshot 
   instead."), without an AI call. Follow-up questions ("why?") are still answered.
 - **Summons in a channel run one at a time** (Q8), from the AI call to the posted reply
   (appeals included). A waiting summon shows "⚖️ Waiting for the summon before this one…"; if a
-  verdict was posted meanwhile, a plain "who's right?" gets a link to it instead of a second AI
-  call (no more "(already ruled)" flicker); after 60 s: "⏳ I'm still busy with another summon in
+  verdict was posted meanwhile, a "who's right?" replying to one of its messages gets a link to
+  it instead of a second AI call (no more "(already ruled)" flicker); after 60 s: "⏳ I'm still busy with another summon in
   this channel — try again in a minute."
 - **Free follow-up scope** (Q9): the one cooldown-free follow-up per verdict is limited to the
   verdict's parties and its summoner (`verdicts.summoner_id`), within 30 minutes of the verdict.
@@ -49,7 +49,8 @@ Schema **v8** (additive; the usual verified `pre-migrate-v7-to-v8-…` snapshot 
 - **Paused hint for @mentions** (Q18): "⏸️ Arbiter is paused in this server — an admin can run
   /arbiter resume." at most once per member and channel every 10 minutes.
 - **Deleted data on disk** (Q13): `PRAGMA secure_delete=ON` on the bot's and the maintenance
-  connection; the FTS5 merge now runs daily (was weekly) and finishes with `'optimize'`. The
+  connection; the incremental FTS5 merge now runs daily (was weekly), dropping deleted
+  messages' index entries (no full-index `'optimize'` under the write lock). The
   retention of deleted data in backups (`BACKUP_KEEP` days) is documented in the README and the
   runbook.
 

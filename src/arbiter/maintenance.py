@@ -7,10 +7,11 @@ keeps working (it waits at most ``busy_timeout`` for the short locks taken here)
 * ``PRAGMA optimize`` (bounded by ``analysis_limit``) refreshes planner statistics.
 * Daily, the FTS5 index is merged incrementally (``'merge'`` with a negative page count, the
   stepwise equivalent of ``'optimize'``): every step is its own short write transaction, so
-  the write lock is never held for long, and the work is bounded by a time budget. Once the
-  merge has finished, a final ``'optimize'`` (cheap on a merged index) drops what is left of
-  deleted messages' index entries (owner decision 2026-11-30: deleted data shouldn't linger).
-  The connection uses ``secure_delete`` like the bot's, so freed pages are zeroed.
+  the write lock is never held for long, and the work is bounded by a time budget. Merging
+  segments drops the delete markers of deleted messages, so their index entries don't linger
+  (owner decision 2026-11-30). There is deliberately no ``'optimize'``: it rewrites the whole
+  index in one transaction under the write lock. The connection uses ``secure_delete`` like
+  the bot's, so freed pages are zeroed.
 * ``PRAGMA wal_checkpoint(TRUNCATE)`` when the ``-wal`` file has grown past a threshold
   (a PASSIVE checkpoint first does the bulk of the copying without blocking anyone).
 
@@ -140,8 +141,6 @@ def fts_merge(
         )
         steps += 1
         if con.total_changes - before < 2:
-            # Fully merged: 'optimize' is now cheap and leaves exactly one clean segment.
-            con.execute(f"INSERT INTO {FTS_TABLE}({FTS_TABLE}) VALUES('optimize')")
             return steps, True
         if time.monotonic() - start >= budget or _stop.is_set():
             return steps, False

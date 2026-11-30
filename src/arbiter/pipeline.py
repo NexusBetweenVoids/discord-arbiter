@@ -272,9 +272,10 @@ class KeyedLocks:
         return len(self._locks)
 
     def busy(self, key: int) -> bool:
-        """Someone holds the lock for ``key`` right now (a new ``hold`` would wait)."""
+        """Someone holds or waits for the lock for ``key`` (a new ``hold`` would queue). Also
+        true in the moment between a release and the next waiter taking it over."""
         entry = self._locks.get(key)
-        return entry is not None and entry[0].locked()
+        return entry is not None and (entry[0].locked() or entry[1] > 0)
 
     @contextlib.asynccontextmanager
     async def hold(self, key: int, *, max_wait: float | None = None) -> AsyncGenerator[None]:
@@ -626,7 +627,10 @@ class Pipeline:
             # Follow-up on a verdict whose messages are gone/unknown: describe the ruling so
             # the selector picks that same dispute, not just the most recent discussion.
             payload["previous_verdict"] = {
-                "question": prompts.escape_untrusted(prev.question, 300),
+                # Another member's summon text: not for an invoker without history access.
+                "question": None
+                if req.history_restricted
+                else prompts.escape_untrusted(prev.question, 300),
                 "winner": prompts.escape_name(prev.winner) if prev.winner else None,
                 "verdict": prompts.escape_untrusted(prev.answer, 300),
             }
@@ -709,7 +713,9 @@ class Pipeline:
 
         # Follow-ups on a verdict and clarify continuations are new questions about a ruling:
         # they never get the "(already ruled)" cache (SPEC §4.4 cache is for re-asks only).
-        no_cache = prev_verdict is not None or req.clarified
+        # A history-restricted invoker never gets (or seeds the cache of) a verdict built from
+        # messages they can't read: no cache lookups, and their verdicts get their own key.
+        no_cache = prev_verdict is not None or req.clarified or req.history_restricted
         # A follow-up that isn't asking for a re-judgement ("why?", "strongest point?") is
         # answered as a question: answer limits, no new verdict row.
         follow_up_question = (
@@ -1053,8 +1059,15 @@ class Pipeline:
         winner = str(header.get("winner"))[:100] if header and header.get("winner") else None
         based_parties = sorted({m.author_id for m in based})
         snapshot = [_snapshot(m, names) for m in based]
+        # Losers are matched against everyone the arbiter was shown: the basis may have been
+        # narrowed (trailer ids) to the winner's own messages.
+        shown: dict[int, set[str]] = {}
+        for m in [*selected, *window]:
+            shown.setdefault(m.author_id, set()).update(
+                {m.author_name, names.get(m.author_id, m.author_name)}
+            )
         losers = parties.verdict_losers(
-            winner, (header or {}).get("losers"), based_parties, snapshot
+            winner, (header or {}).get("losers"), based_parties, snapshot, people=shown
         )
         async with self._verdict_locks.hold(req.channel_id):
             # A concurrent summon on the same message set may have ruled while this one was
@@ -1082,7 +1095,8 @@ class Pipeline:
                     parties=based_parties,
                     snapshot=snapshot,
                     created_at=self.clock(),
-                    cache_key=message_set_key(cache_ids),
+                    cache_key=("restricted:" if req.history_restricted else "")
+                    + message_set_key(cache_ids),
                     losers=losers,
                     summoner_id=req.user_id,
                 )
@@ -1161,14 +1175,18 @@ class Pipeline:
 
     async def ruled_while_waiting(self, req: SummonRequest, since: float) -> PipelineResult | None:
         """Summons in a channel are serialised (open question 8). When one waited and a
-        verdict was produced in the channel meanwhile, a plain "who's right?" (same dispute)
-        is pointed at that verdict instead of calling the AI again. Questions, catch-ups,
-        recalls, follow-ups and clarify answers always run."""
+        verdict was produced in the channel meanwhile, a plain "who's right?" that replies to
+        (is anchored on) a message that verdict covered — the same dispute — is pointed at it
+        instead of calling the AI again. Without such an anchor ("hi", "thoughts on this?")
+        nothing says it is the same dispute, so it runs normally; so do questions, catch-ups,
+        recalls, follow-ups and clarify answers."""
         if req.mode != "ask" or req.clarified or req.history_restricted:
             return None
+        if req.reply_to_id is None:
+            return None  # no anchor: can't tell it's the same dispute
         if keyword_intent(req.text) is not None or recall_hint(req.text) is not None:
             return None
-        if question_scope(req.text, replying=req.reply_to_id is not None) is not None:
+        if question_scope(req.text, replying=True) is not None:
             return None
         if req.reply_to_bot_message_id is not None and (
             await self.db.verdict_by_bot_message(req.channel_id, req.reply_to_bot_message_id)
@@ -1177,7 +1195,7 @@ class Pipeline:
         v = await self.db.last_verdict(req.channel_id)
         if v is None or v.created_at < since:
             return None
-        if req.reply_to_id is not None and req.reply_to_id not in v.message_ids:
+        if req.reply_to_id not in v.message_ids:
             return None  # anchored on a message that verdict didn't cover
         url = (
             f"https://discord.com/channels/{v.guild_id}/{v.channel_id}/{v.bot_message_id}"
@@ -1297,7 +1315,10 @@ class Pipeline:
                 "appellant": prompts.escape_name(user_name),
                 "appeal_argument": prompts.escape_untrusted(argument or "(no argument given)", 800),
                 "original_verdict": prompts.escape_untrusted(last.answer, 600),
-                "original_question": prompts.escape_untrusted(last.question, 300),
+                # The summoner's text (often another member's): withheld without history access.
+                "original_question": None
+                if history_restricted
+                else prompts.escape_untrusted(last.question, 300),
                 "messages": [_snapshot_line(s, self.cfg.tz) for s in snap],
             }
             if _has_markers(snap):

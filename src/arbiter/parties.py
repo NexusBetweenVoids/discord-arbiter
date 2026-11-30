@@ -3,12 +3,13 @@ it went against, and who may appeal it (owner decision 2026-11-30, open question
 
 * ``parties`` are the authors of the messages a verdict was based on — the people in the
   dispute, but also anyone who chimed in.
-* ``losers`` are the parties the verdict went against. The arbiter names them in its header
-  (``"losers": [...]``); they are stored with the verdict (schema v8). When the header has
-  none (or none can be matched), everyone but the matched winner counts as a loser. ``[]``
-  means no clear loser (no matchable winner either, e.g. a split call).
-* Only the losers may appeal; with no clear loser, every party may. Verdicts stored before
-  schema v8 have ``losers = None`` and are derived the same way from their winner.
+* ``losers`` are the people the verdict went against. The arbiter names them in its header
+  (``"losers": [...]``); the names are matched against everyone the arbiter was shown (not
+  only the verdict's basis) and stored with the verdict (schema v8). When the header has none
+  (or none can be matched), every party but the matched winner counts as a loser. ``[]``
+  means no clear loser when no winner matched either (e.g. a split call).
+* Only the losers may appeal; the matched winner never may. With no clear loser every party
+  may. Verdicts stored before schema v8 have ``losers = None`` and are derived the same way.
 """
 
 from __future__ import annotations
@@ -75,13 +76,24 @@ def verdict_losers(
     raw_losers: Any,
     parties: Sequence[int],
     snapshot: Iterable[Mapping[str, Any]],
+    *,
+    people: Mapping[int, Iterable[str]] | None = None,
 ) -> list[int]:
-    """The parties a verdict went against (see the module docstring)."""
-    snapshot = list(snapshot)
-    winner_id = resolve_name(winner, parties, snapshot, {})
+    """The people a verdict went against (see the module docstring).
+
+    ``people``: everyone the arbiter was shown (author id -> names), not only the authors of
+    the messages the verdict was finally based on — a verdict whose basis was narrowed to the
+    winner's own messages still names the loser, who must be matched (and may appeal)."""
+    pool_snapshot = list(snapshot)
+    pool = list(dict.fromkeys(parties))
+    for uid, names in (people or {}).items():
+        if uid not in pool:
+            pool.append(uid)
+        pool_snapshot.extend({"author_id": uid, "author": n} for n in names if n)
+    winner_id = resolve_name(winner, pool, pool_snapshot, {})
     names = _names(raw_losers)
     if names:
-        ids = {resolve_name(n, parties, snapshot, {}) for n in names}
+        ids = {resolve_name(n, pool, pool_snapshot, {}) for n in names}
         found = sorted(i for i in ids if i is not None and i != winner_id)
         if found:
             return found
@@ -98,6 +110,15 @@ def losers_of(v: VerdictRecord) -> list[int]:
 
 
 def may_appeal(v: VerdictRecord, user_id: int) -> bool:
-    """Only someone the verdict went against; with no clear loser, any party."""
+    """Only someone the verdict went against — never its (matched) winner. With no clear
+    loser (no matchable winner and no named loser) any party may; a matched winner with
+    nobody else to appeal means nobody may."""
+    winner_id = resolve_name(v.winner, v.parties, v.snapshot, {})
+    if winner_id is not None and user_id == winner_id:
+        return False
     losers = losers_of(v)
-    return user_id in (losers or v.parties)
+    if losers:
+        return user_id in losers
+    if winner_id is not None:
+        return False
+    return user_id in v.parties
