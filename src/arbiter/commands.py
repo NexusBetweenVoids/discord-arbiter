@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Mapping, Sequence
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
     from arbiter.bot import ArbiterBot
 
 log = logging.getLogger(__name__)
+
+AUTOCOMPLETE_TIMEOUT = 2.0
 
 # Kept for callers/tests that import them from here; the wording lives in arbiter.messages.
 WATCH_NOTICE = msg.WATCH_NOTICE
@@ -145,6 +148,22 @@ def mention_names(guild: Any) -> Mapping[int, str]:
 # ---------------------------------------------------------------------------
 # Responding (round 11: one way to answer, never a stuck "thinking…")
 # ---------------------------------------------------------------------------
+ANSWERED = "arbiter_answered"
+
+
+def mark_answered(interaction: Any) -> None:
+    """Record that the invoker has seen a final text, so a later failure (e.g. the database
+    locked while linking a delivered verdict) never deletes it (see ``on_error``)."""
+    extras = getattr(interaction, "extras", None)
+    if isinstance(extras, dict):
+        extras[ANSWERED] = True
+
+
+def was_answered(interaction: Any) -> bool:
+    extras = getattr(interaction, "extras", None)
+    return isinstance(extras, dict) and bool(extras.get(ANSWERED))
+
+
 async def reply_private(interaction: discord.Interaction, text: str, *, ephemeral: bool) -> None:
     """Show ``text`` (a refusal or error) only to the invoker.
 
@@ -155,21 +174,31 @@ async def reply_private(interaction: discord.Interaction, text: str, *, ephemera
     one thing that must never happen is a placeholder left thinking forever."""
     if not interaction.response.is_done():
         await interaction.response.send_message(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
+        mark_answered(interaction)
+        return
+    if was_answered(interaction):
+        # Something was already delivered (maybe a public answer): never replace or delete
+        # it, just add a private line.
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
         return
     if ephemeral:
         await interaction.edit_original_response(content=text, allowed_mentions=NO_MENTIONS)
+        mark_answered(interaction)
         return
     try:
         await interaction.delete_original_response()
     except discord.HTTPException:
         await interaction.edit_original_response(content=text, allowed_mentions=NO_MENTIONS)
+        mark_answered(interaction)
         return
+    mark_answered(interaction)
     await interaction.followup.send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
 
 
 async def answer(interaction: discord.Interaction, text: str) -> None:
-    """Final text of a command deferred with ``defer_private``."""
+    """Final text of a deferred command (edited into the placeholder)."""
     await interaction.edit_original_response(content=text, allowed_mentions=NO_MENTIONS)
+    mark_answered(interaction)
 
 
 async def defer_private(interaction: discord.Interaction) -> None:
@@ -420,13 +449,15 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         default_permissions=discord.Permissions(manage_guild=True),
     )
 
-    async def admin_deferred(interaction: discord.Interaction) -> bool:
+    async def admin_deferred(interaction: discord.Interaction, *, public: bool = False) -> bool:
         """Server-side Manage Server check (default_permissions only hides the command;
-        server admins can re-grant it per role), then an ephemeral deferral."""
+        server admins can re-grant it per role), then the deferral: ephemeral for admin-only
+        output (status, cap), public for state changes members should see (pause, resume,
+        verdicts — so they know why Arbiter went quiet)."""
         if not can_manage_server(interaction.permissions):
             await reply_private(interaction, msg.NEED_MANAGE_SERVER, ephemeral=True)
             return False
-        await defer_private(interaction)
+        await interaction.response.defer(ephemeral=not public, thinking=True)
         return True
 
     @admin.command(name="status", description="Watched channels, usage, model, backups, storage")
@@ -438,7 +469,7 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
 
     @admin.command(name="pause", description="Stop answering in this server (still records)")
     async def pause(interaction: discord.Interaction):
-        if not await admin_deferred(interaction):
+        if not await admin_deferred(interaction, public=True):
             return
         assert interaction.guild_id is not None  # noqa: S101
         await bot.db.set_paused(interaction.guild_id, True)
@@ -446,7 +477,7 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
 
     @admin.command(name="resume", description="Resume answering in this server")
     async def resume(interaction: discord.Interaction):
-        if not await admin_deferred(interaction):
+        if not await admin_deferred(interaction, public=True):
             return
         assert interaction.guild_id is not None  # noqa: S101
         await bot.db.set_paused(interaction.guild_id, False)
@@ -461,11 +492,11 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         ]
     )
     async def verdicts(interaction: discord.Interaction, mode: app_commands.Choice[str]):
-        if not await admin_deferred(interaction):
+        if not await admin_deferred(interaction, public=True):
             return
         assert interaction.channel_id is not None  # noqa: S101
         if not await bot.db.is_watched(interaction.channel_id):
-            await answer(interaction, msg.NOT_WATCHED)
+            await reply_private(interaction, msg.NOT_WATCHED, ephemeral=False)
             return
         on = mode.value == "on"
         await bot.db.set_verdicts_enabled(interaction.channel_id, on)
@@ -538,7 +569,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             exc_info=error,
         )
         # The deferral's visibility isn't known here: the "public" path also works for an
-        # ephemeral one (delete the placeholder, then a private follow-up).
+        # ephemeral one (delete the placeholder, then a private follow-up). If a final text
+        # was already delivered, reply_private only adds a private follow-up (no delete).
         with contextlib.suppress(discord.HTTPException):
             await reply_private(interaction, msg.INTERNAL_ERROR, ephemeral=False)
 
@@ -556,9 +588,25 @@ async def alias_choices(
         if uid is not None and uid != interaction.user.id:
             return []
         uid = interaction.user.id
-    rows = await bot.db.list_aliases(
-        interaction.guild_id, ["confirmed", "manual"], None if uid is None else [uid]
-    )
+    gid = interaction.guild_id
+
+    async def lookup() -> tuple[list[Any], set[str]]:
+        users = None if uid is None else [uid]
+        rows = await bot.db.list_aliases(gid, ["confirmed", "manual"], users)
+        return list(rows), set(await bot.db.ignored_words(gid))
+
+    try:
+        # Autocomplete must answer within Discord's 3 s: a busy database means no suggestions.
+        rows, ignored = await asyncio.wait_for(lookup(), AUTOCOMPLETE_TIMEOUT)
+    except TimeoutError:
+        return []
     cur = current.strip().casefold()
-    names = sorted({r["alias"] for r in rows if cur in r["alias"].casefold()}, key=str.casefold)
+    names = sorted(
+        {
+            r["alias"]
+            for r in rows
+            if r["alias_norm"] not in ignored and cur in r["alias"].casefold()
+        },
+        key=str.casefold,
+    )
     return [app_commands.Choice(name=n[:100], value=n[:32]) for n in names[:25]]

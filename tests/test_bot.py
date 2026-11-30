@@ -107,6 +107,7 @@ class FakeInteraction:
         self.guild_id = GUILD
         self.user = SimpleNamespace(id=user_id, name=f"u{user_id}", display_name=f"User{user_id}")
         self.permissions = perms or Perms()
+        self.extras: dict = {}
         self.edits: list[str] = []
         self.followups: list[tuple[str, bool]] = []
         tl = self.timeline

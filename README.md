@@ -77,8 +77,8 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 | `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
 | `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused, last backup, DB/WAL size, free disk |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`, 1000); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
-| `/arbiter pause` / `/arbiter resume` | Manage Server (ephemeral) | Stop/resume answering in this server (still records) |
-| `/arbiter verdicts on\|off` | Manage Server (ephemeral) | Per-channel no-verdicts mode |
+| `/arbiter pause` / `/arbiter resume` | Manage Server (public confirmation) | Stop/resume answering in this server (still records) |
+| `/arbiter verdicts on\|off` | Manage Server (public confirmation) | Per-channel no-verdicts mode |
 | `/help` | anyone (ephemeral) | What Arbiter does, with example invocations |
 | `/version` | anyone (ephemeral) | Version, git commit, model ids |
 

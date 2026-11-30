@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
 import re
@@ -128,22 +129,67 @@ ADMIN = Perms(manage_guild=True, manage_channels=True)
 
 
 @pytest.mark.parametrize(
-    ("path", "kwargs", "expect"),
+    ("path", "kwargs", "expect", "ephemeral"),
     [
-        (("arbiter", "pause"), {}, messages.PAUSED_OK),
-        (("arbiter", "resume"), {}, messages.RESUMED_OK),
+        # State changes members should see (why Arbiter went quiet) stay public.
+        (("arbiter", "pause"), {}, messages.PAUSED_OK, False),
+        (("arbiter", "resume"), {}, messages.RESUMED_OK, False),
         (
             ("arbiter", "verdicts"),
             {"mode": discord.app_commands.Choice(name="off", value="off")},
             messages.VERDICTS_OFF_OK,
+            False,
         ),
-        (("aliases", "list"), {}, messages.NO_ALIASES),
+        (("arbiter", "cap"), {}, None, True),
+        (("arbiter", "status"), {}, None, True),
+        (("aliases", "list"), {}, messages.NO_ALIASES, True),
     ],
 )
-async def test_db_commands_defer_privately_then_edit(bot, path, kwargs, expect):  # noqa: F811
+async def test_db_commands_defer_then_edit(bot, path, kwargs, expect, ephemeral):  # noqa: F811
     it = FakeInteraction(perms=ADMIN)
     await cmd(bot, *path).callback(it, **kwargs)
-    assert it.timeline == ["defer(ephemeral=True)", "edit"] and it.edits == [expect]
+    assert it.timeline == [f"defer(ephemeral={ephemeral})", "edit"]
+    if expect is not None:
+        assert it.edits == [expect]
+
+
+async def test_verdicts_in_unwatched_channel_refuses_privately(bot):  # noqa: F811
+    it = FakeInteraction(perms=ADMIN, channel=FakeChannel(CHAN_B))
+    choice = discord.app_commands.Choice(name="off", value="off")
+    await cmd(bot, "arbiter", "verdicts").callback(it, mode=choice)
+    assert it.timeline == ["defer(ephemeral=False)", "delete", "followup"]
+    assert it.followups == [(messages.NOT_WATCHED, True)]
+
+
+async def test_error_after_public_answer_never_deletes_it(bot, monkeypatch):  # noqa: F811
+    """Review of #22: a failure *after* the answer was delivered (e.g. database locked while
+    linking the verdict) must not let on_error delete the public answer."""
+    await seed(bot.db)
+    bot.pipeline.arbiter.responses.append(verdict())
+
+    async def locked(*a, **kw):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(bot.db, "set_verdict_message", locked)
+    it = FakeInteraction()
+    it.command = SimpleNamespace(name="ask")
+    with pytest.raises(RuntimeError):
+        await cmd(bot, "ask").callback(it, question="who's right?")
+    assert it.edits[-1].startswith("⚖️ Kim wins")
+    await bot.tree.on_error(it, discord.app_commands.AppCommandError("x"))
+    assert "delete" not in it.timeline
+    assert it.edits[-1].startswith("⚖️ Kim wins")
+    assert it.followups == [(messages.INTERNAL_ERROR, True)]
+
+
+async def test_error_after_private_refusal_adds_a_line_only(bot):  # noqa: F811
+    it = FakeInteraction()
+    await it.response.defer(ephemeral=False, thinking=True)
+    await commands.reply_private(it, messages.PAUSED, ephemeral=False)
+    it.command = SimpleNamespace(name="tldr")
+    await bot.tree.on_error(it, discord.app_commands.AppCommandError("x"))
+    assert it.timeline == ["defer(ephemeral=False)", "delete", "followup", "followup"]
+    assert it.followups == [(messages.PAUSED, True), (messages.INTERNAL_ERROR, True)]
 
 
 async def test_admin_refusal_is_instant_and_private(bot):  # noqa: F811
@@ -249,6 +295,22 @@ async def test_reply_private_falls_back_to_edit_when_delete_fails():
 
 
 # ---------------------------------------------------------------- mention path
+def test_hint_kinds_are_throttled_separately(bot):  # noqa: F811
+    assert bot._hint_due("not_watched", CHAN_A, 2)  # noqa: SLF001
+    assert not bot._hint_due("not_watched", CHAN_A, 2)  # noqa: SLF001
+    assert bot._hint_due("no_history", CHAN_A, 2)  # noqa: SLF001
+
+
+async def test_daily_cap_never_shows_more_than_the_cap(db):
+    t = 1_700_000_000.0
+    lim = Limiter(db, LimitConfig(guild_daily_cap=5), lambda: t)
+    for _ in range(3):
+        await db.increment_usage(GUILD, t)
+    await db.set_daily_cap(GUILD, 2)  # lowered below today's usage
+    refused = await lim.check_and_record(GUILD, CHAN_A, 1)
+    assert refused.startswith("🛑 Daily limit reached (2/2)")
+
+
 async def test_not_watched_hint_is_throttled(bot):  # noqa: F811
     ch = FakeChannel(CHAN_B)
     first = FakeMessage(f"<@{BOT_ID}> hi", channel=ch)
@@ -286,3 +348,18 @@ async def test_alias_remove_autocomplete_is_scoped_to_what_you_may_edit(bot):  #
     assert [c.value for c in await commands.alias_choices(bot, it, "")] == ["Bobby", "Kimmy"]
     it.namespace = SimpleNamespace(member=SimpleNamespace(id=1))
     assert [c.value for c in await commands.alias_choices(bot, it, "KIM")] == ["Kimmy"]
+
+    await bot.db.add_ignore(GUILD, "kimmy")  # ignore-list words are hidden, as in /aliases list
+    it.namespace = SimpleNamespace(member=None)
+    assert [c.value for c in await commands.alias_choices(bot, it, "")] == ["Bobby"]
+
+
+async def test_alias_autocomplete_gives_up_on_a_busy_database(bot, monkeypatch):  # noqa: F811
+    async def slow(*a, **kw):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(bot.db, "list_aliases", slow)
+    monkeypatch.setattr(commands, "AUTOCOMPLETE_TIMEOUT", 0.05)
+    it = FakeInteraction(user_id=2)
+    it.namespace = SimpleNamespace(member=None)
+    assert await commands.alias_choices(bot, it, "") == []

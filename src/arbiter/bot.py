@@ -166,6 +166,7 @@ class InteractionProgress(ProgressEditor):
             await commands.reply_private(self.interaction, text, ephemeral=False)
             return None
         sent = await self._send(text)
+        commands.mark_answered(self.interaction)
         return sent.id
 
 
@@ -262,7 +263,7 @@ class ArbiterBot(discord.Client):
         # (verdict id, user id) pairs that already used their cooldown-free follow-up.
         self._follow_ups: OrderedDict[tuple[int, int], None] = OrderedDict()
         # (channel id, user id) -> when the "need Read Message History" hint was last sent.
-        self._hints: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._hints: OrderedDict[tuple[str, int, int], float] = OrderedDict()
         # Roots of a /watch whose thread import jobs are still being created.
         self._enumerating: set[int] = set()
         commands.register(self)
@@ -536,7 +537,7 @@ class ArbiterBot(discord.Client):
             await self.db.mark_summon(stored.id)
         if not recorded:
             with contextlib.suppress(discord.HTTPException):
-                if self._hint_due(message.channel.id, message.author.id):
+                if self._hint_due("not_watched", message.channel.id, message.author.id):
                     await message.reply(
                         msg.NOT_WATCHED, mention_author=False, allowed_mentions=NO_MENTIONS
                     )
@@ -545,7 +546,7 @@ class ArbiterBot(discord.Client):
         if paused:
             return  # paused: record, but stay silent
         if not await self.member_can_read_history(message):
-            if self._hint_due(message.channel.id, message.author.id):
+            if self._hint_due("no_history", message.channel.id, message.author.id):
                 with contextlib.suppress(discord.HTTPException):
                     await message.reply(
                         msg.NO_HISTORY,
@@ -624,10 +625,11 @@ class ArbiterBot(discord.Client):
                 return True
         return commands.can_read_history(perms)
 
-    def _hint_due(self, channel_id: int, user_id: int) -> bool:
-        """At most one NO_HISTORY_HINT per user and channel every HINT_INTERVAL seconds."""
+    def _hint_due(self, kind: str, channel_id: int, user_id: int) -> bool:
+        """At most one hint of ``kind`` ("not_watched" / "no_history") per user and channel
+        every HINT_INTERVAL seconds; each kind is throttled separately."""
         now = time.monotonic()
-        key = (channel_id, user_id)
+        key = (kind, channel_id, user_id)
         last = self._hints.get(key)
         if last is not None and now - last < HINT_INTERVAL:
             return False

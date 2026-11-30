@@ -63,8 +63,8 @@ Not intended for public distribution.
 | `/watch`, `/unwatch` | Manage Channels | Channel enrolment |
 | `/arbiter status` | Manage Server (ephemeral) | Watched channels, message counts, today's usage, model, paused state, last backup (+ copy), DB/WAL size, free disk (warns < 1 GB or < 10 %) |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View/set this guild's daily summon cap, 1–`GUILD_DAILY_CAP_MAX` (1000); `reset` clears the override (same setting as the CLI `set-cap`) |
-| `/arbiter pause` / `resume` | Manage Server (ephemeral) | Stop/resume answering in this guild (still records) |
-| `/arbiter verdicts off\|on` | Manage Server (ephemeral) | Per-channel no-verdicts mode (answers/tldr still work) |
+| `/arbiter pause` / `resume` | Manage Server (public confirmation) | Stop/resume answering in this guild (still records) |
+| `/arbiter verdicts off\|on` | Manage Server (public confirmation) | Per-channel no-verdicts mode (answers/tldr still work) |
 | `/help` | anyone (ephemeral) | ≤8 lines: what Arbiter does + example invocations (incl. @mention); no links |
 | `/version` | anyone (ephemeral) | Bot version, git commit, model ids |
 

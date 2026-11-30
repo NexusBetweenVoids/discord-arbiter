@@ -97,8 +97,9 @@ class Limiter:
                 raise
             if used + self._inflight[guild_id] > cap:
                 await self.finish(claimed, ok=False)
-                # In-flight requests count as used (this refused one is not).
-                shown = used + self._inflight[guild_id]
+                # In-flight requests count as used (this refused one is not); never shown
+                # above the cap (a cap lowered below today's usage reads "cap/cap").
+                shown = min(used + self._inflight[guild_id], cap)
                 return msg.daily_cap(shown, cap, 86400 - claimed.at % 86400)
         return claimed
 
