@@ -100,6 +100,17 @@ Per guild, stored in SQLite, viewable via `/aliases list`:
 3. **Manual:** `/alias set|remove|ignore`. Manual entries always win.
 - Alias length cap 32 chars. Verdicts use display names; aliases are only for resolving who's who.
 
+### 3.8 Optional features (merged 2026-11-30, PRs #13–#15, #17, #18)
+Each has one switch; no schema change (state lives in `meta`).
+
+| Feature | Switch (default) | Behaviour |
+|---|---|---|
+| Ledger | `/arbiter ledger on\|off` per server; `LEDGER_DEFAULT_ENABLED` (`false`) | `/record [user]`, `/leaderboard [week\|month\|all]` computed from stored verdicts; no AI call, nothing posted unprompted |
+| Reaction summon | `REACTION_SUMMON` (`false`), `REACTION_SUMMON_EMOJI` (`⚖️`) | The first ⚖️ on a message in a watched channel summons a judgement anchored there (same rules as a bare `@Arbiter` reply); adds the non-privileged Guild Message Reactions intent |
+| Welcome | `WELCOME_MESSAGE` (`false`) | One ≤4-line, ping-free message per server, on join or first `/watch` |
+| Evidence links | `EVIDENCE_LINKS` (`false`) | One code-built jump link to the deciding message under a new verdict (never a model-written URL) |
+| Verdict buttons | `VERDICT_BUTTONS` (`true`), `VERDICT_BUTTONS_HOURS` (`24`) | **Appeal** (parties only, once each, same gate as `/appeal`) and **Why?** (private stored reason, no AI call) under new verdict replies. **No button may delete, hide or dismiss a verdict**; the retired `arb:v:del:<id>` custom id on older replies only gets a private "no longer available" line and a re-drawn view |
+
 ## 4. AI pipeline
 
 ```
@@ -168,6 +179,9 @@ tested against `src/arbiter/config.py`. Groups:
 - **Usage limits:** master switch, user/channel cooldowns, guild daily cap and its upper bound.
 - **Storage and logging:** DB path, heartbeat path, backup retention, second backup copy and
   instance folder, log level and format, trusted bot ids (integration tester only).
+- **Optional features (§3.8):** `LEDGER_DEFAULT_ENABLED`, `REACTION_SUMMON`,
+  `REACTION_SUMMON_EMOJI`, `WELCOME_MESSAGE`, `EVIDENCE_LINKS` (all off by default) and
+  `VERDICT_BUTTONS` (on) with `VERDICT_BUTTONS_HOURS`.
 
 Invalid values stop the bot at start (exit 2), naming the setting but never its value.
 
@@ -220,7 +234,7 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 
 ## 13. Discord application setup (owner)
 1. Developer Portal → Arbiter application → Bot → token.
-2. Privileged intents: **Message Content** and **Server Members** (enabled; without them the bot exits with code 4).
+2. Privileged intents: **Message Content** and **Server Members** (enabled; without them the bot exits with code 4). `REACTION_SUMMON=true` also subscribes to the non-privileged Guild Message Reactions intent (nothing to enable). Verdict buttons need no intent or permission.
 3. Invite with scopes `bot` + `applications.commands`; permissions: View Channels, Read Message History, Send Messages, Send Messages in Threads, Embed Links (integer 274877991936; + Manage Threads to import private archived threads).
 4. Tester bot: created and invited to the test server ✅.
 5. Tokens only in `.env` on the Docker host.
@@ -248,6 +262,7 @@ Collected in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md) (owner questions from the ro
 | 14 | #26 | 2026-11-30 | Test quality: property tests, coverage 92→96 %, mutation check, 6 bugs fixed |
 | 15 | #25 | 2026-11-30 | Observability: summon log line, rolling metrics + daily rollups (schema v7), `LOG_FORMAT=json`, compact status |
 | 16 | #27 | 2026-11-30 | Code health: pyright strict, broader ruff, module split, dead code removed |
+| — | #13, #14, #15, #18, #17 | 2026-11-30 | Optional features (§3.8): ledger, reaction summon, welcome, evidence links (all off) and verdict buttons (on, no delete button) |
 | 17 | — | 2026-11-30 | Documentation sweep: README restructure, runbook, open questions, changelog, docs-drift tests |
 
 Details per round: [CHANGELOG.md](../CHANGELOG.md).

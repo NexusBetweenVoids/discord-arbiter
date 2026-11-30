@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from arbiter import evidence, prompts, telemetry
+from arbiter import evidence, prompts, telemetry, verdict_extras
 from arbiter import messages as msg
 from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
 from arbiter.clarify import (
@@ -117,6 +117,9 @@ class PipelineConfig:
     # EVIDENCE_LINKS: the arbiter names the deciding message (short id, hidden header) and a
     # code-built jump link to it is appended to the verdict (arbiter.evidence).
     evidence_links: bool = False
+    # VERDICT_BUTTONS: the arbiter adds a short hidden "why" to its verdict header, stored for
+    # the "Why?" button (verdict_extras).
+    verdict_reason: bool = False
 
 
 Mode = Literal["ask", "tldr", "summary", "recall"]
@@ -797,6 +800,8 @@ class Pipeline:
             system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
         if self.cfg.evidence_links and verdicts_enabled and mode in ("auto", "verdict"):
             system += "\n\n" + evidence.KEY_PROMPT
+        if self.cfg.verdict_reason and verdicts_enabled and mode in ("auto", "verdict"):
+            system += "\n\n" + verdict_extras.WHY_PROMPT
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -923,6 +928,11 @@ class Pipeline:
                 channel_id=req.channel_id,
                 allowed_urls=allowed_urls,
             )
+        if self.cfg.verdict_reason:
+            reason = verdict_extras.reason_from_header(
+                header, names=names, internal_ids=rendered.short_to_id.keys()
+            )
+            await verdict_extras.save_reason(self.db, verdict_id, reason)
         return PipelineResult(
             body, "verdict", verdict_id=verdict_id, selected_ids=based_ids, selector_skipped=skip
         )
@@ -936,13 +946,19 @@ class Pipeline:
         user_name: str,
         argument: str,
         progress: Progress,
+        *,
+        verdict_id: int | None = None,
     ) -> PipelineResult:
+        """Appeal the channel's last verdict, or (``verdict_id``, the verdict's Appeal button)
+        that verdict in this channel; same party / once-per-party / final rules either way."""
         # One appeal at a time per channel: the first ruling is final, so a concurrent appeal
         # by the other party must see it instead of producing a second, contradicting one.
         ev = telemetry.current()
         ev.kind, ev.path = "appeal", "direct"
         async with self._appeal_locks.hold(channel_id):
-            return await self._appeal(guild_id, channel_id, user_id, user_name, argument, progress)
+            return await self._appeal(
+                guild_id, channel_id, user_id, user_name, argument, progress, verdict_id
+            )
 
     async def _appeal(
         self,
@@ -952,15 +968,20 @@ class Pipeline:
         user_name: str,
         argument: str,
         progress: Progress,
+        verdict_id: int | None = None,
     ) -> PipelineResult:
         ev = telemetry.current()
         watched = await self.db.get_watched(channel_id)
         if watched is not None and not watched.verdicts_enabled:
             ev.refuse("verdicts_off")
             return PipelineResult(msg.VERDICTS_OFF, "info")
-        # The newest original verdict (an appeal ruling written later must not hide a verdict
-        # made while that appeal was being judged).
-        last = await self.db.last_verdict(channel_id, kind="verdict")
+        if verdict_id is None:
+            # The newest original verdict (an appeal ruling written later must not hide a
+            # verdict made while that appeal was being judged).
+            last = await self.db.last_verdict(channel_id, kind="verdict")
+        else:
+            # The Appeal button under that verdict (VERDICT_BUTTONS); same rules below.
+            last = await self.db.get_verdict(verdict_id, channel_id)
         if last is None:
             ev.refuse("no_verdict")
             return PipelineResult(msg.APPEAL_NO_VERDICT, "info")
@@ -1008,8 +1029,11 @@ class Pipeline:
             }
             await progress.status(msg.RECONSIDERING)
             names = {s["author_id"]: s["author"] for s in snap}
+            system = prompts.arbiter_system("appeal", want_ids=False)
+            if self.cfg.verdict_reason:
+                system += "\n\n" + verdict_extras.WHY_PROMPT
             header, body, _ = await self._generate(
-                prompts.arbiter_system("appeal", want_ids=False),
+                system,
                 prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
                 progress,
                 limits_kind="verdict",
@@ -1053,6 +1077,10 @@ class Pipeline:
             )
         )
         await self.db.complete_appeal(last.id, user_id, rid)
+        if self.cfg.verdict_reason:
+            await verdict_extras.save_reason(
+                self.db, rid, verdict_extras.reason_from_header(header, names=names)
+            )
         return PipelineResult(body, "verdict", verdict_id=rid, selected_ids=last.message_ids)
 
     # ----------------------------------------------------------------- recall

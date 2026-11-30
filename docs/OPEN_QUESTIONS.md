@@ -39,7 +39,7 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
 | 25 | Crash-loop guard timings | #23 Q5 | Default kept |
 | 26 | Timeouts no longer retried | #23 Q6 | Default kept |
 | 27 | Round 13 live eval run and merge | #24 | Open |
-| 28 | Opt-in feature PRs | #13–#15, #17, #18 | Open |
+| 28 | Opt-in feature PRs | #13–#15, #17, #18 | Resolved (owner decision 2026-11-30) |
 | 29 | Rolling back across a schema migration | round 17 | Open |
 | 30 | Private vulnerability reporting | round 17 | Open |
 
@@ -121,15 +121,18 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
     (`uv run python -m evals.run --live --json evals-live.json` with the production model) and
     compare the `planted_error` category and `format_ok` counts before merging. It may need a
     rebase onto rounds 14–17.
-28. **Opt-in feature PRs** (all off by default, each with its own env toggle; no schema change):
-    - #13 Ledger: `/record` and `/leaderboard` from stored verdicts.
-    - #14 Reaction summon: ⚖️ on a message summons a judgement (adds the non-privileged
-      reactions intent).
-    - #15 Welcome: one short message per server on join or first `/watch`.
-    - #17 Verdict buttons: Appeal / Why? / 🗑 under verdict replies.
-    - #18 Evidence links: a jump link to the deciding message under verdicts.
-
-    Decide which to merge; they predate rounds 9–16 and will need rebasing.
+28. **Opt-in feature PRs** (no schema change). *Resolved — owner decision 2026-11-30:* all
+    five merged.
+    - #13 Ledger: approved as-is — off by default (`LEDGER_DEFAULT_ENABLED=false`,
+      `/arbiter ledger on|off` per server).
+    - #14 Reaction summon: approved as-is — off by default (`REACTION_SUMMON=false`; adds the
+      non-privileged reactions intent when on).
+    - #15 Welcome: approved as-is — off by default (`WELCOME_MESSAGE=false`).
+    - #18 Evidence links: approved as an optional feature, off by default
+      (`EVIDENCE_LINKS=false`).
+    - #17 Verdict buttons: approved with changes — the 🗑 delete button was removed (no button
+      may delete, hide or dismiss a verdict; stale 🗑 buttons answer "no longer available")
+      and the feature is **on by default** (`VERDICT_BUTTONS=true`).
 
 ## Open — found in round 17
 

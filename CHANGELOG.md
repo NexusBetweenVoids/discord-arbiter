@@ -8,6 +8,32 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Optional features — 2026-11-30 (#13, #14, #15, #18, #17)
+
+Owner decision 2026-11-30 (see `docs/OPEN_QUESTIONS.md` #28). No schema change.
+
+#### Added
+- Ledger (#13): `/record`, `/leaderboard` and `/arbiter ledger on|off`, computed from stored
+  verdicts. Off by default (`LEDGER_DEFAULT_ENABLED=false`).
+- Reaction summon (#14): ⚖️ (`REACTION_SUMMON_EMOJI`) on a message in a watched channel
+  summons a judgement anchored there. Off by default (`REACTION_SUMMON=false`); when on, the
+  bot also subscribes to the non-privileged Guild Message Reactions intent.
+- Welcome (#15): one short, ping-free message per server on join or first `/watch`. Off by
+  default (`WELCOME_MESSAGE=false`).
+- Evidence links (#18): a code-built jump link to the deciding message under new verdicts.
+  Off by default (`EVIDENCE_LINKS=false`).
+- Verdict buttons (#17): **Appeal** and **Why?** under new verdict replies, removed after
+  `VERDICT_BUTTONS_HOURS` (24). **On by default** (`VERDICT_BUTTONS=true`); no button can
+  delete, hide or dismiss a verdict — the proposed 🗑 button was dropped, and its custom id
+  only answers "no longer available" privately.
+
+#### Changed
+- Because verdict buttons are on by default, the arbiter prompt for verdicts and appeals now
+  asks for a short hidden `"why"` field in the line-1 header (stored for the **Why?** button;
+  a few more output tokens per verdict). `VERDICT_BUTTONS=false` restores the previous prompt.
+- `python -m arbiter.admin purge-channel` also deletes the verdicts' stored reasons and button
+  state.
+
 ### Round 17 — documentation sweep
 
 #### Added

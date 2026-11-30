@@ -8,7 +8,7 @@ by the prompts and the output filter); neither are admin data views (``/arbiter 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
 📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger ·
-🔗 evidence link.
+🔗 evidence link · ⌛/💭 verdict buttons.
 
 Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
 live tests recognise them by that shape.
@@ -106,6 +106,22 @@ APPEAL_NO_VERDICT = "⚖️ There's no verdict to appeal in this channel."
 APPEAL_FINAL = "⚖️ That ruling came from an appeal and is final."
 APPEAL_NOT_PARTY = "⚖️ Only a party in the last verdict can appeal it."
 APPEAL_ALREADY = "⚖️ You already appealed this verdict — each party gets one appeal."
+
+# ---------------------------------------------------------------- verdict buttons (VERDICT_BUTTONS)
+BUTTONS_EXPIRED = "⌛ These buttons have expired — use /appeal or summon me again."
+BUTTONS_OFF = "⚖️ These buttons are turned off."
+VERDICT_GONE = "📭 That verdict no longer exists."
+APPEAL_NOT_PARTY_HERE = "⚖️ Only a party in this verdict can appeal it."
+NO_REASON = "📭 No reason was recorded for this verdict."
+BUTTON_RETIRED = "📭 That button is no longer available."
+APPEAL_MODAL_TITLE = "Appeal this verdict"
+APPEAL_MODAL_LABEL = "Why is the verdict wrong? (optional)"
+
+
+def verdict_reason(reason: str) -> str:
+    """The "Why?" button's answer: the arbiter's own (filtered) one-line reason."""
+    return f"💭 {reason}"
+
 
 # ---------------------------------------------------------------- watch / import
 WATCH_NOTICE = (
@@ -301,6 +317,7 @@ def catalogue() -> dict[str, str]:
         "no_record": no_record("Alice"),
         "version": version("1.0.0", "abc123def456", "m", "same"),
         "evidence_line": evidence_line("https://discord.com/channels/1/2/3"),
+        "verdict_reason": verdict_reason("Kim cited the actual rule; Bob only repeated himself."),
     }
     out.update({f"{k}()": v for k, v in samples.items()})
     return out

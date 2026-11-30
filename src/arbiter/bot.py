@@ -19,7 +19,17 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, ledger, logs, maintenance, reaction_summon, telemetry, welcome
+from arbiter import (
+    backup,
+    buttons,
+    commands,
+    ledger,
+    logs,
+    maintenance,
+    reaction_summon,
+    telemetry,
+    welcome,
+)
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
@@ -210,6 +220,7 @@ class ArbiterBot(discord.Client):
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
                 evidence_links=settings.evidence_links,
+                verdict_reason=settings.verdict_buttons,
             ),
             selector=self.selector_chat,
             arbiter=self.arbiter_chat,
@@ -289,6 +300,7 @@ class ArbiterBot(discord.Client):
         self.spawn_supervised(self.importer.run_forever, "importer")
         self.spawn_supervised(self._metrics_loop, "metrics")
         self.spawn(self.warm_up_llm(), "llm-warm-up")
+        buttons.setup(self)
 
     def commands_hash(self) -> str:
         version, commit = build_info()
@@ -952,8 +964,19 @@ class ArbiterBot(discord.Client):
         """Post the final text; True if it reached Discord."""
         delivered = False
         msg_id = None
+        view: discord.ui.View | None = None
         try:
-            msg_id = await progress.final(result.text, private=result.kind in PRIVATE_RESULT_KINDS)
+            view = await buttons.safe_view_for(self, result)
+            private = result.kind in PRIVATE_RESULT_KINDS
+            try:
+                msg_id = await progress.final(result.text, private=private, view=view)
+            except discord.HTTPException as exc:
+                if view is None:
+                    raise
+                # Discord rejected the components: the verdict still goes out, without them.
+                log.warning("verdict buttons rejected (%s); posting without", exc.status)
+                view = None
+                msg_id = await progress.final(result.text, private=private)
             delivered = True
         except discord.HTTPException as exc:
             log.warning("could not deliver answer: %s", exc.status)
@@ -969,6 +992,8 @@ class ArbiterBot(discord.Client):
             return delivered
         if result.kind == "verdict" and result.verdict_id is not None:
             await self.db.set_verdict_message(result.verdict_id, msg_id)
+            if view is not None:
+                await buttons.track(self, result)
         elif result.kind == "clarify":
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
         return delivered
@@ -984,8 +1009,15 @@ class ArbiterBot(discord.Client):
         await self.run_summon(req, InteractionProgress(interaction, ephemeral=ephemeral), ticket)
 
     async def run_interaction_appeal(
-        self, interaction: discord.Interaction, argument: str, ticket: Ticket | None
+        self,
+        interaction: discord.Interaction,
+        argument: str,
+        ticket: Ticket | None,
+        *,
+        verdict_id: int | None = None,
     ) -> None:
+        """/appeal (the channel's last verdict) or, with ``verdict_id``, a verdict's Appeal
+        button (VERDICT_BUTTONS)."""
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
         progress = InteractionProgress(interaction)
@@ -1004,6 +1036,7 @@ class ArbiterBot(discord.Client):
                         getattr(interaction.user, "display_name", interaction.user.name),
                         argument,
                         progress,
+                        verdict_id=verdict_id,
                     )
                 except Exception:
                     log.exception("appeal failed")
