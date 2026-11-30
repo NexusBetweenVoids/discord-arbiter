@@ -95,6 +95,15 @@ async def view_for(bot: ArbiterBot, result: PipelineResult) -> discord.ui.View |
     return make_view(result.verdict_id, final=bool(v and v.final))
 
 
+async def safe_view_for(bot: ArbiterBot, result: PipelineResult) -> discord.ui.View | None:
+    """``view_for`` that never raises: a buttons failure must not cost the verdict."""
+    try:
+        return await view_for(bot, result)
+    except Exception:
+        log.exception("could not build verdict buttons; posting without")
+        return None
+
+
 async def track(bot: ArbiterBot, result: PipelineResult) -> None:
     if bot.settings.verdict_buttons and result.kind == "verdict" and result.verdict_id:
         until = time.time() + bot.settings.verdict_buttons_hours * 3600
@@ -190,6 +199,11 @@ class AppealModal(discord.ui.Modal, title=msg.APPEAL_MODAL_TITLE):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await submit_appeal(self.bot, interaction, self.verdict_id, str(self.argument.value or ""))
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, /) -> None:
+        log.error("appeal button failed", exc_info=error)
+        with contextlib.suppress(discord.HTTPException):
+            await reply_private(interaction, msg.INTERNAL_ERROR, ephemeral=False)
+
 
 async def submit_appeal(
     bot: ArbiterBot, interaction: discord.Interaction, verdict_id: int, argument: str
@@ -239,8 +253,10 @@ async def sweep_once(bot: ArbiterBot, now: float | None = None) -> int:
         v = await bot.db.get_verdict(st.verdict_id)
         if v is not None and v.bot_message_id:
             ch: Any = bot.get_channel(v.channel_id)
-            if ch is not None and hasattr(ch, "get_partial_message"):
-                await _strip_view(ch.get_partial_message(v.bot_message_id))
+            if ch is None or not hasattr(ch, "get_partial_message"):
+                # Uncached (e.g. archived thread): a partial channel can still edit the message.
+                ch = bot.get_partial_messageable(v.channel_id)
+            await _strip_view(ch.get_partial_message(v.bot_message_id))
         await verdict_extras.untrack_buttons(bot.db, st.verdict_id)
         n += 1
     return n

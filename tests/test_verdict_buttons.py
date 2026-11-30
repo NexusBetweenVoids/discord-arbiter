@@ -140,7 +140,7 @@ def test_on_by_default(monkeypatch):
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     monkeypatch.setenv("LLM_API_KEY", "x")
     monkeypatch.delenv("VERDICT_BUTTONS", raising=False)
-    s = Settings()  # type: ignore[call-arg]
+    s = Settings(_env_file=None)  # type: ignore[call-arg]
     assert s.verdict_buttons is True and s.verdict_buttons_hours == 24
 
 
@@ -148,7 +148,7 @@ def test_can_be_turned_off(monkeypatch):
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     monkeypatch.setenv("LLM_API_KEY", "x")
     monkeypatch.setenv("VERDICT_BUTTONS", "false")
-    assert Settings().verdict_buttons is False  # type: ignore[call-arg]
+    assert Settings(_env_file=None).verdict_buttons is False  # type: ignore[call-arg]
 
 
 async def test_default_bot_wires_buttons_and_reason(bot):  # noqa: F811
@@ -475,3 +475,86 @@ async def test_appeal_submit_without_read_history_is_private(on):
     await buttons.submit_appeal(on, c, v.id, "")
     assert c.deleted_original and c.followups == [(msg.NO_HISTORY, True)]
     assert (await on.db.last_verdict(CHAN_A)).id == v.id
+
+
+# ---------------------------------------------------------------- review fixes
+def test_meta_prefixes_match_purge():
+    from arbiter.db import VERDICT_META_PREFIXES
+
+    assert set(VERDICT_META_PREFIXES) == {
+        verdict_extras.REASON_PREFIX,
+        verdict_extras.BUTTONS_PREFIX,
+    }
+
+
+async def test_purge_channel_removes_reason_and_button_state(on):
+    _, v = await summon(on)
+    assert await verdict_extras.get_reason(on.db, v.id) is not None
+    await on.db.set_meta("verdict_why:999999", "other channel")  # unrelated row is kept
+    await on.db.purge_channel(CHAN_A)
+    assert await verdict_extras.get_reason(on.db, v.id) is None
+    assert await verdict_extras.get_buttons(on.db, v.id) is None
+    assert await on.db.get_meta("verdict_why:999999") == "other channel"
+
+
+async def test_buttons_failure_still_posts_the_verdict(on, monkeypatch):
+    async def boom(*_a, **_k):
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(buttons, "view_for", boom)
+    m, v = await summon(on)
+    assert m.views == [] and m.log[-1][1].startswith("⚖️ Kim wins")
+    assert v.bot_message_id is not None
+    assert await verdict_extras.get_buttons(on.db, v.id) is None  # nothing to sweep
+
+
+async def test_rejected_components_retry_without_view(on, monkeypatch):
+    calls = []
+    orig = buttons.view_for
+
+    async def view_then_reject(b, result):
+        view = await orig(b, result)
+        calls.append(view)
+        return view
+
+    monkeypatch.setattr(buttons, "view_for", view_then_reject)
+    from arbiter import progress
+
+    real_final = progress.MessageProgress.final
+
+    async def final(self, text, *, private=False, view=None):
+        if view is not None:
+            raise discord.HTTPException(SimpleNamespace(status=400, reason="bad"), "components")
+        return await real_final(self, text, private=private)
+
+    monkeypatch.setattr(progress.MessageProgress, "final", final)
+    m, v = await summon(on)
+    assert calls and calls[0] is not None
+    assert m.log[-1][1].startswith("⚖️ Kim wins") and v.bot_message_id is not None
+    assert await verdict_extras.get_buttons(on.db, v.id) is None
+
+
+async def test_sweep_uses_partial_channel_when_uncached(on):
+    _, v = await summon(on)
+    edits = []
+
+    class Partial:
+        def get_partial_message(self, mid):
+            class P:
+                async def edit(_s, **kw):
+                    edits.append((mid, kw["view"]))
+
+            return P()
+
+    on.get_channel = lambda cid: None
+    on.get_partial_messageable = lambda cid: Partial()
+    assert await buttons.sweep_once(on, now=time.time() + 25 * 3600) == 1
+    assert edits == [(v.bot_message_id, None)]
+
+
+async def test_modal_error_answers_privately(on):
+    _, v = await summon(on)
+    c = Click(v.bot_message_id)
+    modal = buttons.AppealModal(on, v.id)
+    await modal.on_error(c, RuntimeError("x"))
+    assert c.private == [msg.INTERNAL_ERROR] or c.followups == [(msg.INTERNAL_ERROR, True)]

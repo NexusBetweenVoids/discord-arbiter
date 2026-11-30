@@ -46,6 +46,9 @@ from arbiter.schema import MIGRATIONS
 log = logging.getLogger(__name__)
 
 
+# meta key prefixes of per-verdict extras (arbiter.verdict_extras); purge_channel removes them.
+VERDICT_META_PREFIXES = ("verdict_why:", "verdict_buttons:")
+
 METRICS_KEEP_DAYS = 400
 
 
@@ -794,6 +797,12 @@ class Database:
         total = 0
         for cid in [channel_id, *threads]:
             total += await self._write("DELETE FROM messages WHERE channel_id=?", (cid,))
+            for prefix in VERDICT_META_PREFIXES:  # per-verdict extras (VERDICT_BUTTONS)
+                await self._write(
+                    "DELETE FROM meta WHERE key IN "
+                    "(SELECT ? || id FROM verdicts WHERE channel_id=?)",
+                    (prefix, cid),
+                )
             await self._write("DELETE FROM verdicts WHERE channel_id=?", (cid,))
             await self._write("DELETE FROM import_jobs WHERE channel_id=?", (cid,))
             await self._write("DELETE FROM channel_state WHERE channel_id=?", (cid,))

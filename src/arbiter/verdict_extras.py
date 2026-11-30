@@ -19,6 +19,7 @@ from typing import Any
 from arbiter.db import Database
 from arbiter.output import Limits, filter_output
 
+# Both prefixes are listed in db.VERDICT_META_PREFIXES so purge_channel removes them too.
 REASON_PREFIX = "verdict_why:"
 BUTTONS_PREFIX = "verdict_buttons:"
 REASON_LIMITS = Limits(1, 200)

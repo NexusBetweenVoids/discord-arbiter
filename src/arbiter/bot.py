@@ -964,11 +964,19 @@ class ArbiterBot(discord.Client):
         """Post the final text; True if it reached Discord."""
         delivered = False
         msg_id = None
+        view: discord.ui.View | None = None
         try:
-            view = await buttons.view_for(self, result)
-            msg_id = await progress.final(
-                result.text, private=result.kind in PRIVATE_RESULT_KINDS, view=view
-            )
+            view = await buttons.safe_view_for(self, result)
+            private = result.kind in PRIVATE_RESULT_KINDS
+            try:
+                msg_id = await progress.final(result.text, private=private, view=view)
+            except discord.HTTPException as exc:
+                if view is None:
+                    raise
+                # Discord rejected the components: the verdict still goes out, without them.
+                log.warning("verdict buttons rejected (%s); posting without", exc.status)
+                view = None
+                msg_id = await progress.final(result.text, private=private)
             delivered = True
         except discord.HTTPException as exc:
             log.warning("could not deliver answer: %s", exc.status)
@@ -984,7 +992,8 @@ class ArbiterBot(discord.Client):
             return delivered
         if result.kind == "verdict" and result.verdict_id is not None:
             await self.db.set_verdict_message(result.verdict_id, msg_id)
-            await buttons.track(self, result)
+            if view is not None:
+                await buttons.track(self, result)
         elif result.kind == "clarify":
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
         return delivered

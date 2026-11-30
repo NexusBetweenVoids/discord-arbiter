@@ -27,6 +27,13 @@ Owner decision 2026-11-30 (see `docs/OPEN_QUESTIONS.md` #28). No schema change.
   delete, hide or dismiss a verdict — the proposed 🗑 button was dropped, and its custom id
   only answers "no longer available" privately.
 
+#### Changed
+- Because verdict buttons are on by default, the arbiter prompt for verdicts and appeals now
+  asks for a short hidden `"why"` field in the line-1 header (stored for the **Why?** button;
+  a few more output tokens per verdict). `VERDICT_BUTTONS=false` restores the previous prompt.
+- `python -m arbiter.admin purge-channel` also deletes the verdicts' stored reasons and button
+  state.
+
 ### Round 17 — documentation sweep
 
 #### Added
