@@ -507,14 +507,13 @@ async def test_warm_up_touches_both_clients(bot):  # noqa: F811
     assert sorted(seen) == ["arbiter", "selector"]
 
 
-def test_selector_breaker_shows_as_its_own_health_line(bot):  # noqa: F811
+def test_selector_breaker_shows_in_the_llm_status_line(bot):  # noqa: F811
     from arbiter.resilience import CircuitBreaker
 
     bot.selector_chat.breaker = CircuitBreaker(threshold=1, name="selector")
-    assert bot.health_lines() == []
+    assert "selector" not in bot.llm_status_line()
     bot.selector_chat.breaker.record_failure("HTTP 500")
-    lines = bot.health_lines()
-    assert len(lines) == 1 and lines[0].startswith("Selector: ⚠️ provider failing")
+    assert "· selector: ⚠️ provider failing" in bot.llm_status_line()
 
 
 # ======================================================================== entry point
@@ -587,10 +586,9 @@ async def test_wait_unless_closed_times_out():
 
 def test_main_returns_0_on_ctrl_c(monkeypatch):
     monkeypatch.setattr(entry, "harden_process", lambda: None)
-    monkeypatch.setattr(
-        entry, "load_settings", lambda: SimpleNamespace(log_level="INFO", llm_model="m")
-    )
-    monkeypatch.setattr(entry, "apply_log_level", lambda level: None)
+    settings = SimpleNamespace(log_level="INFO", log_format="text", llm_model="m")
+    monkeypatch.setattr(entry, "load_settings", lambda: settings)
+    monkeypatch.setattr(entry.logs, "configure", lambda *a, **k: None)
 
     def interrupted(coro):
         coro.close()
