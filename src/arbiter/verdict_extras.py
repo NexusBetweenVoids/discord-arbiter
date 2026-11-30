@@ -3,8 +3,8 @@
 * A short hidden reason ("why") the arbiter writes into its line-1 JSON header when the
   feature is on. It is filtered like any reply text and stored with the verdict, so the
   "Why?" button never needs another AI call.
-* Which verdict messages carry buttons, who summoned them and until when the buttons live
-  (for the 🗑 permission check and the expiry sweep).
+* Which verdict messages carry buttons and until when the buttons live (for the expiry
+  sweep).
 
 Everything lives in the existing ``meta`` key/value table: no schema migration.
 """
@@ -59,14 +59,11 @@ async def get_reason(db: Database, verdict_id: int) -> str | None:
 @dataclass(frozen=True, slots=True)
 class ButtonState:
     verdict_id: int
-    summoner_id: int | None
     until: float
 
 
-async def track_buttons(db: Database, verdict_id: int, summoner_id: int, until: float) -> None:
-    await db.set_meta(
-        f"{BUTTONS_PREFIX}{verdict_id}", json.dumps({"by": summoner_id, "until": until})
-    )
+async def track_buttons(db: Database, verdict_id: int, until: float) -> None:
+    await db.set_meta(f"{BUTTONS_PREFIX}{verdict_id}", json.dumps({"until": until}))
 
 
 async def get_buttons(db: Database, verdict_id: int) -> ButtonState | None:
@@ -97,8 +94,7 @@ def _parse_state(verdict_id: int, raw: str | None) -> ButtonState | None:
     if not raw:
         return None
     try:
-        d = json.loads(raw)
-        by = d.get("by")
-        return ButtonState(verdict_id, int(by) if by is not None else None, float(d["until"]))
+        # Rows written before 2026-11-30 also carry a "by" (summoner) field; it is ignored.
+        return ButtonState(verdict_id, float(json.loads(raw)["until"]))
     except (ValueError, TypeError, KeyError, AttributeError):
         return None

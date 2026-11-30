@@ -1,11 +1,14 @@
-"""Buttons under verdict replies (VERDICT_BUTTONS, off by default).
+"""Buttons under verdict replies (VERDICT_BUTTONS, on by default).
 
 * **Appeal** — only the verdict's parties, once each; the existing appeal logic
   (``Pipeline.appeal``) decides server-side. Others get a private one-liner.
 * **Why?** — a private one-line reason. Never an AI call: the reason was written by the
   arbiter into its hidden header at verdict time and stored (``verdict_extras``).
-* **🗑** — the summoner or anyone with Manage Messages deletes the verdict message (the stored
-  verdict is kept).
+
+There is deliberately no button that deletes, hides or dismisses a verdict (owner decision
+2026-11-30). Messages posted before that decision may still carry a 🗑 button with the retired
+``arb:v:del:<id>`` custom id: a click only gets a private "no longer available" line and the
+message's buttons are re-drawn without it — nothing is deleted.
 
 The buttons are persistent: their custom ids encode the verdict id and a ``DynamicItem``
 recreates them after a restart. They stop working after ``VERDICT_BUTTONS_HOURS`` and a
@@ -36,8 +39,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 CUSTOM_ID = "arb:v:{action}:{vid}"
+# "del" is a retired action: still matched so that stale buttons are answered (never acted on).
 TEMPLATE = r"arb:v:(?P<action>appeal|why|del):(?P<vid>[0-9]{1,20})"
-ACTIONS = ("appeal", "why", "del")
+ACTIONS = ("appeal", "why")
 SWEEP_INTERVAL = 600
 
 
@@ -51,13 +55,9 @@ def parse_custom_id(cid: str) -> tuple[str, int] | None:
 
 
 def _button(action: str, verdict_id: int) -> discord.ui.Button[Any]:
-    label, style, emoji = {
-        "appeal": ("Appeal", discord.ButtonStyle.secondary, None),
-        "why": ("Why?", discord.ButtonStyle.secondary, None),
-        "del": (None, discord.ButtonStyle.secondary, "🗑️"),
-    }[action]
+    label = {"appeal": "Appeal", "why": "Why?"}.get(action, "—")
     return discord.ui.Button(
-        label=label, style=style, emoji=emoji, custom_id=custom_id(action, verdict_id)
+        label=label, style=discord.ButtonStyle.secondary, custom_id=custom_id(action, verdict_id)
     )
 
 
@@ -95,10 +95,10 @@ async def view_for(bot: ArbiterBot, result: PipelineResult) -> discord.ui.View |
     return make_view(result.verdict_id, final=bool(v and v.final))
 
 
-async def track(bot: ArbiterBot, result: PipelineResult, summoner_id: int) -> None:
+async def track(bot: ArbiterBot, result: PipelineResult) -> None:
     if bot.settings.verdict_buttons and result.kind == "verdict" and result.verdict_id:
         until = time.time() + bot.settings.verdict_buttons_hours * 3600
-        await verdict_extras.track_buttons(bot.db, result.verdict_id, summoner_id, until)
+        await verdict_extras.track_buttons(bot.db, result.verdict_id, until)
 
 
 # ---------------------------------------------------------------------------
@@ -115,10 +115,12 @@ async def _strip_view(message: Any) -> None:
         await message.edit(view=None, allowed_mentions=NO_MENTIONS)
 
 
-def can_delete(user_id: int, summoner_id: int | None, perms: Any) -> bool:
-    if summoner_id is not None and user_id == summoner_id:
-        return True
-    return bool(getattr(perms, "administrator", False) or getattr(perms, "manage_messages", False))
+async def _redraw_view(message: Any, verdict_id: int, *, final: bool) -> None:
+    """Replace a stale message's buttons with the current set (drops a retired 🗑)."""
+    if message is None:
+        return
+    with contextlib.suppress(discord.HTTPException, AttributeError):
+        await message.edit(view=make_view(verdict_id, final=final), allowed_mentions=NO_MENTIONS)
 
 
 async def handle_click(
@@ -148,21 +150,17 @@ async def handle_click(
     if action == "why":
         reason = await verdict_extras.get_reason(bot.db, verdict_id)
         await _private(interaction, msg.verdict_reason(reason) if reason else msg.NO_REASON)
-    elif action == "del":
-        if not can_delete(user_id, state.summoner_id if state else None, interaction.permissions):
-            await _private(interaction, msg.DELETE_NOT_ALLOWED)
-            return
-        await _private(interaction, msg.DELETED)
-        if message is not None:
-            with contextlib.suppress(discord.HTTPException):
-                await message.delete()
-        await verdict_extras.untrack_buttons(bot.db, verdict_id)
     elif action == "appeal":
         refusal = await appeal_refusal(bot, v, user_id)
         if refusal:
             await _private(interaction, refusal)
             return
         await interaction.response.send_modal(AppealModal(bot, verdict_id))
+    else:
+        # A retired action (the old 🗑 "del"): answer privately and re-draw the message's
+        # buttons without it. Never deletes, edits the text of, or hides the verdict.
+        await _private(interaction, msg.BUTTON_RETIRED)
+        await _redraw_view(message, verdict_id, final=bool(v.final))
 
 
 async def appeal_refusal(bot: ArbiterBot, v: Any, user_id: int) -> str | None:

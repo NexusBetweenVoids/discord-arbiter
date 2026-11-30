@@ -984,7 +984,7 @@ class ArbiterBot(discord.Client):
             return delivered
         if result.kind == "verdict" and result.verdict_id is not None:
             await self.db.set_verdict_message(result.verdict_id, msg_id)
-            await buttons.track(self, result, user_id)
+            await buttons.track(self, result)
         elif result.kind == "clarify":
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
         return delivered

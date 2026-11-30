@@ -161,7 +161,7 @@ name of the offending setting (never its value).
 | `RECALL_MAX_TOKENS` | `15000` | Token cap on the excerpts `/recall` sends to the model |
 | `IMPORT_FULL_HISTORY` | `true` | Import a channel's whole history on `/watch` |
 | `DISPLAY_TIMEZONE` | `UTC` | IANA timezone for HH:MM timestamps shown to the model and in answers |
-| `VERDICT_BUTTONS` | `false` | Proposal: **Appeal** / **Why?** / **🗑** buttons under each new verdict reply ([details](#commands)) |
+| `VERDICT_BUTTONS` | `true` | **Appeal** / **Why?** buttons under each new verdict reply; no button removes a verdict ([details](#commands)) |
 | `VERDICT_BUTTONS_HOURS` | `24` | How long those buttons work before they are removed (> 0, at most 336) |
 
 ### Usage limits
@@ -259,13 +259,14 @@ builds the link itself, and only for a message of this channel that the arbiter 
 Anything else (no id, a range, an unknown id) means no line. Cached "(already ruled)" replies
 and appeals have no link.
 
-**Verdict buttons** (proposal, off; `VERDICT_BUTTONS=true`) put three buttons under each new
-verdict reply: **Appeal** (the verdict's parties only, once each — same rules as `/appeal`, with
-an optional argument in a pop-up), **Why?** (a private one-line reason the arbiter wrote into its
-hidden header at verdict time; no extra AI call) and **🗑** (the summoner or anyone with Manage
-Messages deletes the reply; the stored verdict is kept). Buttons survive restarts and are removed
-after `VERDICT_BUTTONS_HOURS`; their state lives in the `meta` table. No new permissions or
-intents.
+**Verdict buttons** (on by default; `VERDICT_BUTTONS=false` turns them off) put two buttons
+under each new verdict reply: **Appeal** (the verdict's parties only, once each — same rules as
+`/appeal`, with an optional argument in a pop-up) and **Why?** (a private one-line reason the
+arbiter wrote into its hidden header at verdict time; no extra AI call). There is deliberately
+no button to delete, hide or dismiss a verdict; a 🗑 left on a reply posted by an earlier
+version only answers privately "no longer available" and the buttons are re-drawn without it.
+Buttons survive restarts and are removed after `VERDICT_BUTTONS_HOURS`; their state lives in
+the `meta` table. No new permissions or intents.
 
 **Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
 try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on

@@ -1,4 +1,5 @@
-"""VERDICT_BUTTONS (proposal, off by default): Appeal / Why? / 🗑 under verdict replies."""
+"""VERDICT_BUTTONS (on by default): Appeal / Why? under verdict replies — and no way to
+delete, hide or dismiss a verdict through them (owner decision 2026-11-30)."""
 
 from __future__ import annotations
 
@@ -112,6 +113,13 @@ class Click:
 
 
 @pytest.fixture
+def off(bot):  # noqa: F811
+    bot.settings.verdict_buttons = False
+    bot.pipeline.cfg = dataclasses.replace(bot.pipeline.cfg, verdict_reason=False)
+    return bot
+
+
+@pytest.fixture
 def on(bot):  # noqa: F811
     bot.settings.verdict_buttons = True
     bot.pipeline.cfg = dataclasses.replace(bot.pipeline.cfg, verdict_reason=True)
@@ -128,11 +136,30 @@ async def summon(b, *, author=BOB, why="Kim cited the rule; Bob repeated."):
 
 
 # ---------------------------------------------------------------- config / off
-def test_off_by_default(monkeypatch):
+def test_on_by_default(monkeypatch):
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.delenv("VERDICT_BUTTONS", raising=False)
     s = Settings()  # type: ignore[call-arg]
-    assert s.verdict_buttons is False and s.verdict_buttons_hours == 24
+    assert s.verdict_buttons is True and s.verdict_buttons_hours == 24
+
+
+def test_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setenv("VERDICT_BUTTONS", "false")
+    assert Settings().verdict_buttons is False  # type: ignore[call-arg]
+
+
+async def test_default_bot_wires_buttons_and_reason(bot):  # noqa: F811
+    """The stock bot (default settings) attaches buttons and asks for the hidden reason."""
+    assert bot.settings.verdict_buttons is True
+    assert bot.pipeline.cfg.verdict_reason is True
+    m, v = await summon(bot)
+    assert [i.item.custom_id for i in m.views[0].children] == [
+        f"arb:v:appeal:{v.id}",
+        f"arb:v:why:{v.id}",
+    ]
 
 
 def test_hours_validated(monkeypatch):
@@ -143,19 +170,19 @@ def test_hours_validated(monkeypatch):
         Settings()  # type: ignore[call-arg]
 
 
-async def test_off_no_view_no_reason_no_prompt(bot):  # noqa: F811
-    m, v = await summon(bot)
+async def test_off_no_view_no_reason_no_prompt(off):
+    m, v = await summon(off)
     assert m.views == []
-    assert await verdict_extras.get_reason(bot.db, v.id) is None
-    assert await verdict_extras.get_buttons(bot.db, v.id) is None
-    system = bot.pipeline.arbiter.calls[-1]["messages"][0]["content"]
+    assert await verdict_extras.get_reason(off.db, v.id) is None
+    assert await verdict_extras.get_buttons(off.db, v.id) is None
+    system = off.pipeline.arbiter.calls[-1]["messages"][0]["content"]
     assert '"why"' not in system
 
 
-async def test_click_while_off_answers_privately_and_strips(bot):  # noqa: F811
-    _, v = await summon(bot)
+async def test_click_while_off_answers_privately_and_strips(off):
+    _, v = await summon(off)
     c = Click(v.bot_message_id)
-    await buttons.handle_click(bot, c, "why", v.id)
+    await buttons.handle_click(off, c, "why", v.id)
     assert c.private == [msg.BUTTONS_OFF]
     assert len(c.msg_log) == 1 and c.msg_log[0][1]["view"] is None
 
@@ -167,11 +194,11 @@ async def test_verdict_gets_persistent_buttons_and_reason(on):
     view = m.views[0]
     assert view.timeout is None  # persistent
     ids = [i.item.custom_id for i in view.children]
-    assert ids == [f"arb:v:appeal:{v.id}", f"arb:v:why:{v.id}", f"arb:v:del:{v.id}"]
+    assert ids == [f"arb:v:appeal:{v.id}", f"arb:v:why:{v.id}"]
     assert m.log[-1][1].startswith("⚖️ Kim wins")
     assert await verdict_extras.get_reason(on.db, v.id) == "Kim cited the rule; Bob repeated."
     st = await verdict_extras.get_buttons(on.db, v.id)
-    assert st.summoner_id == BOB and st.until == pytest.approx(time.time() + 24 * 3600, abs=60)
+    assert st.until == pytest.approx(time.time() + 24 * 3600, abs=60)
     system = on.pipeline.arbiter.calls[-1]["messages"][0]["content"]
     assert verdict_extras.WHY_PROMPT in system
 
@@ -190,7 +217,7 @@ def test_custom_id_roundtrip_and_template():
 
 def test_final_ruling_has_no_appeal_button():
     view = buttons.make_view(7, final=True)
-    assert [i.item.custom_id for i in view.children] == ["arb:v:why:7", "arb:v:del:7"]
+    assert [i.item.custom_id for i in view.children] == ["arb:v:why:7"]
 
 
 async def test_dynamic_item_rebuilds_from_custom_id():
@@ -256,7 +283,6 @@ async def test_appeal_party_once_through_modal(on):
     # The final ruling gets Why?/🗑 but no Appeal button, and its own stored reason.
     assert [i.item.custom_id for i in kw["view"].children] == [
         f"arb:v:why:{final.id}",
-        f"arb:v:del:{final.id}",
     ]
     assert await verdict_extras.get_reason(on.db, final.id) == "Bob had the source."
     # Same party again → already appealed; the other party → final.
@@ -315,28 +341,83 @@ async def test_appeal_targets_this_verdict_not_the_latest(on):
     assert final.appeal_of == v1.id
 
 
-# ---------------------------------------------------------------- 🗑
-async def test_delete_by_stranger_refused(on):
+# ---------------------------------------------------------------- no removal path
+def test_no_button_can_remove_a_verdict():
+    """No action, label or emoji offers deleting / hiding / dismissing a verdict."""
+    assert buttons.ACTIONS == ("appeal", "why")
+    for final in (False, True):
+        for child in buttons.make_view(7, final=final).children:
+            b = child.item
+            assert ":del:" not in (b.custom_id or "")
+            assert b.emoji is None or "🗑" not in str(b.emoji)
+            assert (b.label or "").lower() in ("appeal", "why?")
+    assert not hasattr(buttons, "can_delete")
+    assert not hasattr(msg, "DELETED") and not hasattr(msg, "DELETE_NOT_ALLOWED")
+
+
+@pytest.mark.parametrize(
+    ("user_id", "perms"),
+    [
+        (CARL, None),  # the summoner (could delete before 2026-11-30)
+        (KIM, Perms(manage_messages=True)),  # a moderator
+        (KIM, Perms(administrator=True)),
+        (BOB, None),  # a stranger
+    ],
+)
+async def test_stale_delete_button_never_deletes(on, user_id, perms):
+    """A message posted before the change still has arb:v:del:<id>: nothing is deleted, the
+    clicker gets a private line and the buttons are re-drawn without 🗑."""
     _, v = await summon(on, author=CARL)
-    c = Click(v.bot_message_id, user_id=KIM)
+    c = Click(v.bot_message_id, user_id=user_id, perms=perms)
+    item = await buttons.VerdictButton.from_custom_id(
+        None, None, re.fullmatch(buttons.TEMPLATE, f"arb:v:del:{v.id}")
+    )
+    await buttons.handle_click(on, c, item.action, item.verdict_id)
+    assert c.private == [msg.BUTTON_RETIRED]
+    assert all(kind != "delete" for kind, _ in c.msg_log)
+    assert len(c.msg_log) == 1 and c.msg_log[0][0] == "edit"
+    redrawn = [i.item.custom_id for i in c.msg_log[0][1]["view"].children]
+    assert redrawn == [f"arb:v:appeal:{v.id}", f"arb:v:why:{v.id}"]
+    assert set(c.msg_log[0][1]) <= {"view", "allowed_mentions"}  # text untouched
+    assert (await on.db.last_verdict(CHAN_A)).id == v.id
+    assert await verdict_extras.get_buttons(on.db, v.id) is not None  # still tracked
+
+
+async def test_stale_delete_button_when_gone_expired_or_off_never_deletes(on):
+    _, v = await summon(on)
+    admin = Perms(administrator=True)
+    c = Click(v.bot_message_id, channel_id=CHAN_B, perms=admin)  # wrong channel
     await buttons.handle_click(on, c, "del", v.id)
-    assert c.private == [msg.DELETE_NOT_ALLOWED] and c.msg_log == []
+    assert c.private == [msg.VERDICT_GONE] and c.msg_log == []
+    c = Click(123456, perms=admin)  # replayed onto another message
+    await buttons.handle_click(on, c, "del", v.id)
+    assert c.private == [msg.VERDICT_GONE] and c.msg_log == []
+    await verdict_extras.track_buttons(on.db, v.id, time.time() - 1)  # expired
+    c = Click(v.bot_message_id, perms=admin)
+    await buttons.handle_click(on, c, "del", v.id)
+    assert c.private == [msg.BUTTONS_EXPIRED]
+    assert [kind for kind, _ in c.msg_log] == ["edit"]
+    on.settings.verdict_buttons = False  # feature turned off
+    c = Click(v.bot_message_id, perms=admin)
+    await buttons.handle_click(on, c, "del", v.id)
+    assert c.private == [msg.BUTTONS_OFF]
+    assert [kind for kind, _ in c.msg_log] == ["edit"]
+    assert (await on.db.last_verdict(CHAN_A)).id == v.id
 
 
-async def test_delete_by_summoner(on):
-    _, v = await summon(on, author=CARL)
+async def test_stale_delete_button_on_final_ruling_redraws_why_only(on):
+    _, v = await summon(on)
+    await on.db.conn.execute("UPDATE verdicts SET final=1 WHERE id=?", (v.id,))
+    await on.db.conn.commit()
     c = Click(v.bot_message_id, user_id=CARL)
     await buttons.handle_click(on, c, "del", v.id)
-    assert c.private == [msg.DELETED] and ("delete", None) in c.msg_log
-    assert await on.db.last_verdict(CHAN_A) is not None  # stored verdict kept
-    assert await verdict_extras.get_buttons(on.db, v.id) is None
+    assert [i.item.custom_id for i in c.msg_log[0][1]["view"].children] == [f"arb:v:why:{v.id}"]
 
 
-async def test_delete_with_manage_messages(on):
-    _, v = await summon(on, author=CARL)
-    c = Click(v.bot_message_id, user_id=KIM, perms=Perms(manage_messages=True))
-    await buttons.handle_click(on, c, "del", v.id)
-    assert ("delete", None) in c.msg_log
+async def test_legacy_button_state_with_summoner_still_parses(db):
+    await db.set_meta(f"{verdict_extras.BUTTONS_PREFIX}9", json.dumps({"by": 2, "until": 5.0}))
+    st = await verdict_extras.get_buttons(db, 9)
+    assert st == verdict_extras.ButtonState(9, 5.0)
 
 
 # ---------------------------------------------------------------- isolation / expiry
@@ -352,7 +433,7 @@ async def test_button_on_other_channel_or_message_is_gone(on):
 
 async def test_expired_buttons_refuse_and_strip(on):
     _, v = await summon(on)
-    await verdict_extras.track_buttons(on.db, v.id, BOB, time.time() - 1)
+    await verdict_extras.track_buttons(on.db, v.id, time.time() - 1)
     c = Click(v.bot_message_id, user_id=KIM)
     await buttons.handle_click(on, c, "appeal", v.id)
     assert c.private == [msg.BUTTONS_EXPIRED] and c.modals == []
@@ -382,8 +463,8 @@ async def test_sweep_removes_expired_buttons(on):
 async def test_meta_prefix_scan_ignores_other_keys(db):
     await db.set_meta("verdict_buttonsX", "nope")
     await db.set_meta("verdict_buttons:abc", "{}")
-    await verdict_extras.track_buttons(db, 5, 1, 10.0)
-    await verdict_extras.track_buttons(db, 6, 1, 1e12)
+    await verdict_extras.track_buttons(db, 5, 10.0)
+    await verdict_extras.track_buttons(db, 6, 1e12)
     got = await verdict_extras.expired_buttons(db, now=100.0)
     assert [s.verdict_id for s in got] == [5]
 

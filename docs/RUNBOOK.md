@@ -112,6 +112,23 @@ verified databases; copy one into `/opt/discord-arbiter/data/backups/` (owned by
   means the heartbeat is older than 3 minutes (not connected to Discord). Backups never affect
   health.
 
+## Feature switches
+
+Set in Dockhand's env editor, then **Deploy** (restart) — see the
+[README](../README.md#configuration) for details.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `VERDICT_BUTTONS` | `true` | **Appeal** / **Why?** buttons under new verdicts; `VERDICT_BUTTONS_HOURS` (24) until they are removed. There is no delete button. Set `false` to stop adding them; existing buttons then answer "turned off" privately and are removed on click |
+| `EVIDENCE_LINKS` | `false` | Jump link to the deciding message under new verdicts |
+| `REACTION_SUMMON` | `false` | ⚖️ reaction (`REACTION_SUMMON_EMOJI`) summons a judgement; adds the non-privileged reactions intent (no portal change) |
+| `WELCOME_MESSAGE` | `false` | One welcome per server on join or first `/watch` |
+| `LEDGER_DEFAULT_ENABLED` | `false` | `/record` + `/leaderboard` where no admin ran `/arbiter ledger on\|off` |
+
+A verdict reply posted before 2026-11-30 may still show a 🗑 button. Clicking it deletes
+nothing: the clicker sees "📭 That button is no longer available." and the reply's buttons are
+re-drawn without it.
+
 ## Common failures
 
 ### Token invalid (exit 3)

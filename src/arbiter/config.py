@@ -107,9 +107,9 @@ class Settings(BaseSettings):
     # --- additions beyond SPEC §5 (all optional) ---
     # Timezone used when rendering HH:MM timestamps for the model and in answers.
     display_timezone: str = "UTC"
-    # Proposal (off by default): Appeal / Why? / 🗑 buttons under verdict replies; they stop
-    # working and are removed after VERDICT_BUTTONS_HOURS.
-    verdict_buttons: bool = False
+    # Appeal / Why? buttons under verdict replies (on by default; there is no delete button);
+    # they stop working and are removed after VERDICT_BUTTONS_HOURS.
+    verdict_buttons: bool = True
     verdict_buttons_hours: float = 24
     # Heartbeat file touched by the bot and checked by `python -m arbiter.healthcheck`.
     heartbeat_path: str | None = None

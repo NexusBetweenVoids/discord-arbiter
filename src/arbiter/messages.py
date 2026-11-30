@@ -8,7 +8,7 @@ by the prompts and the output filter); neither are admin data views (``/arbiter 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
 📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger ·
-🔗 evidence link · ⌛/💭/🗑️ verdict buttons.
+🔗 evidence link · ⌛/💭 verdict buttons.
 
 Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
 live tests recognise them by that shape.
@@ -113,8 +113,7 @@ BUTTONS_OFF = "⚖️ These buttons are turned off."
 VERDICT_GONE = "📭 That verdict no longer exists."
 APPEAL_NOT_PARTY_HERE = "⚖️ Only a party in this verdict can appeal it."
 NO_REASON = "📭 No reason was recorded for this verdict."
-DELETE_NOT_ALLOWED = "🔒 Only the summoner or someone with Manage Messages can delete this."
-DELETED = "🗑️ Deleted — the stored verdict is kept."
+BUTTON_RETIRED = "📭 That button is no longer available."
 APPEAL_MODAL_TITLE = "Appeal this verdict"
 APPEAL_MODAL_LABEL = "Why is the verdict wrong? (optional)"
 
