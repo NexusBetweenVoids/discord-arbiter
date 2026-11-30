@@ -1,4 +1,4 @@
-"""Discord client: events, summons, progress messages, background tasks (thin layer)."""
+"""Discord client: events, summons, delivery and background tasks (thin layer)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import hashlib
 import json
 import logging
 import math
-import random
 import sqlite3
 import sys
 import time
@@ -35,10 +34,23 @@ from arbiter.ingest import (
 )
 from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
 from arbiter.llm import LLMClient
-from arbiter.output import NO_MENTIONS, STATUS, filter_output
+from arbiter.output import NO_MENTIONS
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
+from arbiter.progress import (
+    EDIT_MIN_INTERVAL,
+    InteractionProgress,
+    MessageProgress,
+    ProgressEditor,
+    keep_typing,
+)
 from arbiter.resilience import CircuitBreaker, ResilientChat
 from arbiter.summon import decide_summon
+from arbiter.supervisor import (
+    SUPERVISOR_BASE_DELAY,
+    SUPERVISOR_HEALTHY_AFTER,
+    SUPERVISOR_MAX_DELAY,
+    supervise,
+)
 
 log = logging.getLogger(__name__)
 
@@ -46,17 +58,9 @@ HEARTBEAT_INTERVAL = 30
 SYNC_CONCURRENCY = 4  # channels gap-filled in parallel after (re)connecting
 BACKUP_HOUR_UTC = 3
 COUNT_CACHE_TTL = 300.0
-# Progress edits are spaced at least this far apart: with the final edit that keeps a summon
-# within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
-EDIT_MIN_INTERVAL = 1.25
 FOLLOW_UP_MEMORY = 10_000
 HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / no history) per user
 COUNT_CACHE_MAX = 2048
-# Supervised background loops (heartbeat, backup/maintenance, importer) are restarted after a
-# crash with exponential backoff; a loop that ran this long resets the backoff.
-SUPERVISOR_BASE_DELAY = 2.0
-SUPERVISOR_MAX_DELAY = 300.0
-SUPERVISOR_HEALTHY_AFTER = 600.0
 # Event-handler errors of the same kind (e.g. "disk full" on every message) log one line at
 # most this often instead of a traceback per event.
 EVENT_ERROR_LOG_INTERVAL = 300.0
@@ -86,157 +90,21 @@ def make_intents() -> discord.Intents:
     return intents
 
 
-class ProgressEditor:
-    """Per-summon progress output that never blocks the pipeline (SPEC §3.4).
-
-    ``status``/``partial`` only record the newest text and return at once; one background
-    task sends it (superseded texts are dropped, order is kept). ``final`` stops further
-    progress output, waits for an edit already in flight (so it can't land after the answer)
-    and then sends the answer itself — the final text always wins and nothing is edited
-    after it. A failed progress edit is logged, never fatal."""
-
-    min_interval = EDIT_MIN_INTERVAL
-
-    def __init__(self) -> None:
-        self._pending: str | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._closed = False
-        self._sending = False
-        self._last_sent: float | None = None
-
-    async def _send(self, text: str) -> Any:  # pragma: no cover - abstract
-        raise NotImplementedError
-
-    def _submit(self, text: str) -> None:
-        if self._closed:
-            return
-        self._pending = text
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._drain(), name="progress-editor")
-
-    async def _drain(self) -> None:
-        while self._pending is not None and not self._closed:
-            if self._last_sent is not None:
-                wait = self._last_sent + self.min_interval - time.monotonic()
-                if wait > 0:
-                    await asyncio.sleep(wait)  # newer texts keep replacing _pending meanwhile
-                    continue
-            text, self._pending = self._pending, None
-            self._sending = True
-            try:
-                await self._send(text)
-            except Exception as exc:  # noqa: BLE001 - progress output is best effort
-                log.debug("progress edit failed: %s", getattr(exc, "status", exc))
-            finally:
-                self._sending = False
-                self._last_sent = time.monotonic()
-
-    async def status(self, text: str) -> None:
-        self._submit(filter_output(text, STATUS))
-
-    async def partial(self, text: str) -> None:
-        self._submit(text)
-
-    async def _close(self) -> None:
-        self._closed = True
-        self._pending = None
-        task = self._task
-        if task is not None and not task.done():
-            if not self._sending:
-                task.cancel()  # only waiting for its edit slot: the final goes now
-            # asyncio.wait never raises the task's own cancellation/exception, but a
-            # cancellation of *this* coroutine (e.g. bot shutdown) still propagates.
-            await asyncio.wait({task})
-
-
-class MessageProgress(ProgressEditor):
-    """Status reply to a mention summon, edited in place into the final answer."""
-
-    def __init__(self, source: discord.Message) -> None:
-        super().__init__()
-        self.source = source
-        self.message: discord.Message | None = None
-
-    async def _send(self, text: str) -> None:
-        if self.message is None:
-            self.message = await self.source.reply(
-                text, mention_author=False, allowed_mentions=NO_MENTIONS
-            )
-        else:
-            await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
-
-    async def final(self, text: str, *, private: bool = False) -> int | None:
-        # A message can't be private: refusals/errors are replies like any answer.
-        await self._close()
-        await self._send(text)
-        return self.message.id if self.message else None
-
-
-class InteractionProgress(ProgressEditor):
-    """Deferred slash-command response, edited in place."""
-
-    def __init__(self, interaction: discord.Interaction, *, ephemeral: bool = False) -> None:
-        super().__init__()
-        self.interaction = interaction
-        self.ephemeral = ephemeral
-
-    async def _send(self, text: str) -> Any:
-        return await self.interaction.edit_original_response(
-            content=text, allowed_mentions=NO_MENTIONS
-        )
-
-    async def final(self, text: str, *, private: bool = False) -> int | None:
-        """``private``: a refusal/error line — only the invoker sees it, even when the
-        command's answer would have been public (commands.reply_private)."""
-        await self._close()
-        if private and not self.ephemeral:
-            await commands.reply_private(self.interaction, text, ephemeral=False)
-            return None
-        sent = await self._send(text)
-        commands.mark_answered(self.interaction)
-        return sent.id
-
-
-async def keep_typing(channel: Any) -> None:
-    """Typing indicator as a background task: started without waiting for Discord, cancelled
-    when the summon is done. A failure only loses the indicator, never the summon."""
-    try:
-        async with channel.typing():
-            await asyncio.Event().wait()
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        log.debug("typing indicator failed: %s", getattr(exc, "status", exc))
-
-
-async def supervise(
-    factory: Callable[[], Coroutine[Any, Any, Any]],
-    name: str,
-    *,
-    sleep: Callable[[float], Coroutine[Any, Any, Any]] = asyncio.sleep,
-    clock: Callable[[], float] = time.monotonic,
-    base: float = SUPERVISOR_BASE_DELAY,
-    cap: float = SUPERVISOR_MAX_DELAY,
-    healthy_after: float = SUPERVISOR_HEALTHY_AFTER,
-) -> None:
-    """Run ``factory()`` forever: restart it after an exception or return, with jittered
-    exponential backoff (reset once a run lasted ``healthy_after`` s). Cancellation ends it."""
-    failures = 0
-    while True:
-        started = clock()
-        try:
-            await factory()
-            log.error("background loop %s returned unexpectedly; restarting", name)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("background loop %s crashed; restarting", name)
-        if clock() - started >= healthy_after:
-            failures = 0
-        failures += 1
-        delay = min(cap, base * 2 ** (failures - 1)) * (0.5 + random.random() / 2)  # noqa: S311
-        log.info("restarting %s in %.0fs (crash #%d)", name, delay, failures)
-        await sleep(delay)
+# Re-exported: progress output and the loop supervisor moved to their own modules in round 16.
+__all__ = [
+    "EDIT_MIN_INTERVAL",
+    "SUPERVISOR_BASE_DELAY",
+    "SUPERVISOR_HEALTHY_AFTER",
+    "SUPERVISOR_MAX_DELAY",
+    "ArbiterBot",
+    "InteractionProgress",
+    "MessageProgress",
+    "ProgressEditor",
+    "keep_typing",
+    "make_intents",
+    "requested_kind",
+    "supervise",
+]
 
 
 class ArbiterBot(discord.Client):
