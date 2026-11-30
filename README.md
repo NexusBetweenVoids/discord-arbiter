@@ -77,9 +77,16 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 | `/watch [channel]` / `/unwatch [channel]` | Manage Channels | Start/stop logging (data is kept) |
 | `/arbiter status` | Manage Server (ephemeral) | Watched channels, counts, import progress, usage, model, paused, last backup, DB/WAL size, free disk |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`, 1000); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
-| `/arbiter pause` / `/arbiter resume` | Manage Server | Stop/resume answering in this server (still records) |
-| `/arbiter verdicts on\|off` | Manage Server | Per-channel no-verdicts mode |
+| `/arbiter pause` / `/arbiter resume` | Manage Server (ephemeral) | Stop/resume answering in this server (still records) |
+| `/arbiter verdicts on\|off` | Manage Server (ephemeral) | Per-channel no-verdicts mode |
+| `/help` | anyone (ephemeral) | What Arbiter does, with example invocations |
 | `/version` | anyone (ephemeral) | Version, git commit, model ids |
+
+Refusals and errors are one line saying what happened and what to do next (e.g. `⏳ Cooldown:
+try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
+slash commands only you see them. Every fixed string lives in `src/arbiter/messages.py`
+(snapshot-tested). `/arbiter …`, `/watch` and `/unwatch` are hidden from members without
+Manage Server / Manage Channels (still checked server-side).
 
 Replying to an Arbiter message only summons it if the reply text contains an explicit
 `@Arbiter` (Discord's automatic reply-ping doesn't count) — except when answering its

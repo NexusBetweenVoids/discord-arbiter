@@ -1,0 +1,257 @@
+"""Every fixed user-visible string Arbiter sends, in one place (round 11).
+
+Voice: one line, an emoji that says what kind of line it is, then *what happened* and — for
+refusals and errors — *what to do next / when*, joined by " — " and ending with a period.
+Never a stack trace, exception text or internal id. Model output is not in here (it is shaped
+by the prompts and the output filter); neither are admin data views (``/arbiter status``).
+
+Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
+⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
+📥 import · 🤔 clarifying question · ✅ admin/alias change done.
+
+Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
+live tests recognise them by that shape.
+"""
+
+from __future__ import annotations
+
+# ---------------------------------------------------------------- progress (in-flight)
+DELIBERATING = "⚖️ Deliberating…"
+RECONSIDERING = "⚖️ Reconsidering…"
+SEARCHING_HISTORY = "🔎 Searching this channel's history…"
+
+
+def reading(n: int) -> str:
+    return f"🔍 Reading {n} messages…"
+
+
+def re_reading(n: int) -> str:
+    return f"🔍 Re-reading {n} messages…"
+
+
+def reading_old(n: int) -> str:
+    return f"📜 Reading {n} old messages…"
+
+
+# ---------------------------------------------------------------- gates / refusals
+NOT_WATCHED = "👁️ I'm not watching this channel — someone with Manage Channels can run /watch."
+NO_HISTORY = "🔒 You need Read Message History in this channel to ask me about it."
+PAUSED = "⏸️ Arbiter is paused in this server — an admin can run /arbiter resume."
+NEED_MANAGE_SERVER = "🔒 You need Manage Server to do that."
+ALIAS_SELF_ONLY = "🔒 You can only change your own aliases — Manage Server is needed for others."
+
+
+def need_manage_channels(label: str) -> str:
+    return f"🔒 You need Manage Channels in {label} to do that."
+
+
+def cooldown_user(seconds: int) -> str:
+    return f"⏳ Cooldown: try again in {seconds}s."
+
+
+def cooldown_channel(seconds: int) -> str:
+    return f"⏳ Channel cooldown: try again in {seconds}s."
+
+
+def _span(seconds: float) -> str:
+    m = max(1, int(seconds) // 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+def daily_cap(used: int, cap: int, reset_in: float) -> str:
+    return f"🛑 Daily limit reached ({used}/{cap}) — resets 00:00 UTC (in {_span(reset_in)})."
+
+
+# ---------------------------------------------------------------- errors (always "try …")
+LLM_EMPTY = "⚠️ The AI provider returned nothing — try again."
+LLM_TIMEOUT = "⚠️ The AI provider timed out — try again."
+LLM_RATE_LIMITED = "⚠️ The AI provider is rate limiting — try again in a minute."
+LLM_AUTH = "⚠️ The AI provider rejected the bot's credentials — tell the bot owner."
+LLM_UNREACHABLE = "⚠️ Couldn't reach the AI provider — try again."
+LLM_ERROR = "⚠️ The AI provider had an error — try again."
+LLM_UNEXPECTED = "⚠️ Something went wrong talking to the AI — try again."
+DISCORD_ERROR = "⚠️ Discord had an error — try again."
+INTERNAL_ERROR = "⚠️ Something went wrong — try again."
+NO_ANSWER = "⚠️ I couldn't come up with an answer — try rephrasing."
+NO_RULING = "⚠️ I couldn't reach a ruling — try again."
+
+# ---------------------------------------------------------------- answers without a ruling
+VERDICTS_OFF = "⚖️ Verdicts are off in this channel — questions, /tldr and /summarize still work."
+RECALL_NOTHING = (
+    "📭 I couldn't find anything about that in this channel's history — try other words."
+)
+
+
+def nothing_to_summarise(hours: int) -> str:
+    return f"📭 Nothing to summarise from the last {hours} h here — try again once people talk."
+
+
+CLARIFY_DEFAULT = "🤔 What should I rule on?"
+ALREADY_RULED = " (already ruled)"
+
+# ---------------------------------------------------------------- appeal
+APPEAL_NO_VERDICT = "⚖️ There's no verdict to appeal in this channel."
+APPEAL_FINAL = "⚖️ That ruling came from an appeal and is final."
+APPEAL_NOT_PARTY = "⚖️ Only a party in the last verdict can appeal it."
+APPEAL_ALREADY = "⚖️ You already appealed this verdict — each party gets one appeal."
+
+# ---------------------------------------------------------------- watch / import
+WATCH_NOTICE = (
+    "👁️ Arbiter is now logging this channel and its threads. Being here means consent to being "
+    "logged and judged — summon me with @Arbiter or /ask."
+)
+WATCH_FORUM_POST_TITLE = "Arbiter is logging this forum"
+UNWATCH_NOTICE = "🙈 Arbiter stopped logging this channel (stored history is kept)."
+CANT_WATCH_HERE = "⚠️ I can't watch this channel — pick a text channel, forum or thread."
+IMPORT_NOTHING = "📥 History import finished — nothing older to import."
+
+
+def watch_started(label: str) -> str:
+    return f"👁️ Now logging {label} — history import started."
+
+
+def already_watching(label: str) -> str:
+    return f"👁️ Already watching {label}."
+
+
+def cant_post(label: str) -> str:
+    return (
+        f"🔒 I can't post in {label}, so I won't log it — "
+        "give me View Channel and Send Messages there."
+    )
+
+
+def unwatched(label: str) -> str:
+    return f"🙈 Stopped logging {label} — stored history is kept."
+
+
+def not_watched_target(label: str) -> str:
+    return f"👁️ {label} isn't watched — nothing to stop."
+
+
+def imported(count_text: str, n: int, year: int) -> str:
+    noun = "message" if n == 1 else "messages"
+    return f"📥 Imported {count_text} {noun} back to {year}."
+
+
+# ---------------------------------------------------------------- admin
+PAUSED_OK = "⏸️ Arbiter paused in this server (still recording) — /arbiter resume to undo."
+RESUMED_OK = "▶️ Arbiter resumed in this server."
+VERDICTS_ON_OK = "✅ Verdicts are on in this channel."
+VERDICTS_OFF_OK = "✅ Verdicts are off in this channel (answers, /tldr and /summarize still work)."
+CAP_VALUE_AND_RESET = "⚠️ Both a value and reset were given — use one or the other."
+NO_WATCHED_CHANNELS = "No watched channels. Use /watch in a channel."
+
+
+def cap_out_of_range(cap_max: int) -> str:
+    return f"⚠️ That cap is out of range — use 1–{cap_max}."
+
+
+def cap_view(*, cap: int, src: str, used: int, limits_off: bool) -> str:
+    off = " · ⚠ limits are disabled (LIMITS_ENABLED=false)" if limits_off else ""
+    return f"Daily summon cap: **{cap}** ({src}) · used today {used}{off}"
+
+
+def cap_reset_ok(default: int, old: int) -> str:
+    return f"✅ Daily summon cap reset to the bot default ({default}; was {old})."
+
+
+def cap_set_ok(new: int, old: int) -> str:
+    return f"✅ Daily summon cap set to {new} (was {old}) — resets 00:00 UTC."
+
+
+# ---------------------------------------------------------------- aliases
+NO_ALIASES = "No known aliases yet."
+ALIAS_REMOVED = "✅ Alias removed."
+ALIAS_NOT_RECORDED = "⚠️ That alias isn't recorded for that member — see /aliases list."
+ALIAS_EMPTY = "⚠️ That alias is empty — type a nickname."
+ALIAS_BAD_CHARS = (
+    "⚠️ That alias has characters I can't use — use only letters, digits, spaces and . ' - or _."
+)
+ALIAS_IGNORED_WORD = "⚠️ That word is on this server's alias ignore list — pick another nickname."
+
+
+def alias_too_long(max_len: int) -> str:
+    return f"⚠️ That alias is too long — use at most {max_len} characters."
+
+
+def alias_is_member_name(alias: str) -> str:
+    return (
+        f"⚠️ “{alias}” is another member's name, so it can't be an alias — "
+        "verdicts and /recall would mix the two people up."
+    )
+
+
+def alias_limit(n: int) -> str:
+    return f"⚠️ A member can have at most {n} manual aliases — remove one first."
+
+
+def ignore_word_length(max_len: int) -> str:
+    return f"⚠️ That word is too long — use 1–{max_len} characters."
+
+
+def alias_set_ok(alias: str, name: str) -> str:
+    return f"✅ “{alias}” now refers to {name}."
+
+
+def alias_ignored_ok(word: str) -> str:
+    return f"✅ “{word}” will never be treated as a nickname."
+
+
+# ---------------------------------------------------------------- help / version
+HELP = "\n".join(
+    (
+        "**Arbiter** settles arguments and answers questions from this channel's chat — "
+        "short answers, always a winner, never pings.",
+        "• `@Arbiter who's right about pineapple pizza?` — a verdict on the current argument",
+        "• `/ask` — the same as a mention; reply to a verdict to follow up",
+        "• `/tldr` · `/summarize` — catch up (`-private` versions only you see)",
+        "• `/recall` — ask about old history, e.g. “when did we first talk about Elden Ring?”",
+        "• `/appeal` — a party can appeal the last verdict once",
+        "Works in channels someone with Manage Channels has set up with `/watch`.",
+    )
+)
+
+
+def version(version: str, commit: str, model: str, selector: str) -> str:
+    return f"Arbiter {version} · commit {commit} · model `{model}` · selector {selector}"
+
+
+def catalogue() -> dict[str, str]:
+    """Every message with sample arguments — snapshot-tested so wording changes are explicit."""
+    out: dict[str, str] = {}
+    for name, value in sorted(globals().items()):
+        if name.isupper() and isinstance(value, str):
+            out[name] = value
+    samples = {
+        "reading": reading(143),
+        "re_reading": re_reading(12),
+        "reading_old": reading_old(40),
+        "need_manage_channels": need_manage_channels("#general"),
+        "cooldown_user": cooldown_user(12),
+        "cooldown_channel": cooldown_channel(3),
+        "daily_cap": daily_cap(200, 200, 3 * 3600 + 12 * 60),
+        "daily_cap_minutes": daily_cap(50, 50, 30),
+        "nothing_to_summarise": nothing_to_summarise(24),
+        "watch_started": watch_started("#general"),
+        "already_watching": already_watching("#general"),
+        "cant_post": cant_post("#general"),
+        "unwatched": unwatched("#general"),
+        "not_watched_target": not_watched_target("#general"),
+        "imported": imported("12.3k", 12345, 2019),
+        "imported_one": imported("1", 1, 2024),
+        "cap_out_of_range": cap_out_of_range(1000),
+        "cap_view": cap_view(cap=200, src="bot default", used=12, limits_off=False),
+        "cap_reset_ok": cap_reset_ok(200, 50),
+        "cap_set_ok": cap_set_ok(50, 200),
+        "alias_too_long": alias_too_long(32),
+        "alias_is_member_name": alias_is_member_name("Bob"),
+        "alias_limit": alias_limit(10),
+        "ignore_word_length": ignore_word_length(32),
+        "alias_set_ok": alias_set_ok("Al", "Alice"),
+        "alias_ignored_ok": alias_ignored_ok("lol"),
+        "version": version("1.0.0", "abc123def456", "m", "same"),
+    }
+    out.update({f"{k}()": v for k, v in samples.items()})
+    return out

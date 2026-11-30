@@ -254,7 +254,7 @@ async def test_follow_up_on_verdict_is_not_blocked_by_cooldown(bot):
     # an unrelated new summon by the same user is still on cooldown
     other = FakeMessage(f"<@{BOT_ID}> and now?")
     await bot.on_message(other)
-    assert "Slow down" in other.log[-1][1]
+    assert other.log[-1][1].startswith("⏳ Cooldown:")
 
 
 async def test_failed_summon_costs_no_quota_and_no_cooldown(bot):
