@@ -172,3 +172,11 @@ async def test_slash_appeal_refusal_is_private(bot):  # noqa: F811
     await cmd(bot, "appeal").callback(it, argument="SECRET")
     assert it.followups == [(msg.APPEAL_NO_VERDICT, True)]
     assert all("SECRET" not in (e or "") for e in it.edits)
+
+
+def test_other_line_breaks_controls_and_blank_fillers_go():
+    raw = "a b c\x85d\x0be\x0cf\x00g­h"
+    assert public_user_text(raw, APPEAL_ARGUMENT_CHARS) == "a b c d e fgh"
+    name = public_user_text("ㅤᅟᅠﾠ⠀", output.NAME_CHARS)
+    assert name == ""
+    assert msg.appeal_statement(name, "").startswith("⚖️ **Someone** appeals:")

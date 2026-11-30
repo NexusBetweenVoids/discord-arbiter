@@ -189,6 +189,10 @@ def one_line(text: str, max_chars: int = 200) -> str:
 APPEAL_ARGUMENT_CHARS = 500
 # Longest display name shown in a public line.
 NAME_CHARS = 40
+# Line breaks of any kind fold to a space (the quote stays one line); remaining control
+# characters, soft hyphens and blank-looking fillers go (a name of only fillers is empty).
+_PUBLIC_BREAKS = re.compile(r"[\r\n\v\f\x1c-\x1e\x85  ]+")
+_PUBLIC_BLANKS = re.compile(r"[\x00-\x08\x0e-\x1b\x7f\xadᅟᅠㅤﾠ⠀]")
 
 
 def public_user_text(text: str, max_chars: int) -> str:
@@ -198,7 +202,7 @@ def public_user_text(text: str, max_chars: int) -> str:
     @everyone/@here, links, invites and headings go — folded onto one line, with any
     trailer-shaped JSON (``{"ids"…``) cut out and markdown escaped, so it can't ping anyone,
     restyle or break out of the bot's own formatting. The result may be empty."""
-    t = strip_invisible(text.replace("\r", "")).replace("\n", " ")
+    t = _PUBLIC_BLANKS.sub("", _PUBLIC_BREAKS.sub(" ", strip_invisible(text)))
     t = split_trailer(t)[1]
     t = filter_output(t, Limits(1, max_chars))
     # Filtering can join fragments into a new trailer opener: cut once more.

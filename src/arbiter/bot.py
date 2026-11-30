@@ -1021,7 +1021,9 @@ class ArbiterBot(discord.Client):
 
         Public: once admitted, the appeal's message shows who appealed and their (filtered)
         argument above the progress and the final ruling, so the channel sees both. Refusals
-        and errors stay private and never show the argument."""
+        stay private and never show the argument; an error after admission (no ruling) deletes
+        the public message and answers privately, and the party keeps their appeal. The quote
+        is the filtered argument; the AI gets the original as untrusted data."""
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
         display = getattr(interaction.user, "display_name", interaction.user.name)
