@@ -118,3 +118,17 @@ def test_output_budget_sees_through_the_resilient_wrapper():
     assert output_budget(ResilientChat(off), 600) == 600
     assert output_budget(ResilientChat(on), 600) == 600 + REASONING_ALLOWANCE
     assert output_budget(ResilientChat(off, fallback=on), 600) == 600 + REASONING_ALLOWANCE
+
+
+def test_based_relaxes_the_fact_check_and_other_personalities_keep_it():
+    """The fact-check rule sits in the VERDICT RULES; `based` (vibes rulings allowed, with a
+    wink) names it as relaxed, the other personalities pick the winner on the facts."""
+    based = " ".join(prompts.PERSONALITY_FRAGMENTS["based"].split())
+    assert 'who asked" and its fact check are relaxed' in based
+    for name in ("spicy", "roast"):
+        assert "fact check" not in prompts.PERSONALITY_FRAGMENTS[name]
+    verdict = prompts.with_personality(prompts.arbiter_system("verdict"), "based")
+    assert "Check claims against your" in verdict  # still there; based says it's relaxed
+    stable, fragment = prompts.split_cacheable(verdict)
+    assert stable == prompts.arbiter_system("verdict")
+    assert fragment == prompts.PERSONALITY_FRAGMENTS["based"]

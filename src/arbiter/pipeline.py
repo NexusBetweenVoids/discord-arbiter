@@ -917,13 +917,9 @@ class Pipeline:
             alias_duties=skip,
         )
         if self.cfg.evidence_links and verdicts_enabled and mode in ("auto", "verdict"):
-            system += "
-
-" + evidence.KEY_PROMPT
+            system += "\n\n" + evidence.KEY_PROMPT
         if self.cfg.verdict_reason and verdicts_enabled and mode in ("auto", "verdict"):
-            system += "
-
-" + verdict_extras.WHY_PROMPT
+            system += "\n\n" + verdict_extras.WHY_PROMPT
         system = await self.personality_system(req.guild_id, system)
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)

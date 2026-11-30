@@ -1,15 +1,19 @@
-"""Run the prompt evals: ``uv run python -m evals.run [--live] [-k PATTERN] [--json PATH]``.
+"""Run the prompt evals: ``uv run python -m evals.run [--provider P] [--live] [-k PATTERN]``.
 
-Without ``--live`` a scripted fake model answers every call (canned "ideal" replies), so the
-run checks the harness, the scoring and the output plumbing, and reports the INPUT token
-inventory of every call type exactly as the real prompts render it. With ``--live`` the same
-cases hit the model named by LLM_BASE_URL / LLM_API_KEY / LLM_MODEL (never printed).
+Without ``--live`` (the default, and what CI runs) a scripted model answers every call with
+canned "ideal" replies, behind the bot's REAL client for ``--provider`` (openrouter: LLMClient,
+anthropic: AnthropicClient) on an offline SDK stand-in (:mod:`evals.offline`). That checks the
+harness, the scoring, the output plumbing and the request building, and reports the INPUT
+token inventory and the prompt-cache behaviour of every call type exactly as the real prompts
+render. With ``--live`` the same cases hit the real provider; the key is read from the
+environment only and never printed (see :func:`live_backend`).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import inspect
 import json
 import os
@@ -25,13 +29,26 @@ from pathlib import Path
 from typing import Any
 
 from arbiter import prompts
+from arbiter.anthropic_llm import (
+    DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_EFFORT,
+    AnthropicClient,
+    validate_effort,
+)
 from arbiter.db import Database, StoredMessage
-from arbiter.llm import CallInfo, LLMClient, reasoning_param
+from arbiter.llm import REASONING_OFF, CallInfo, ChatModel, LLMClient, reasoning_param
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest
 
 from . import tokens
 from .cases import Case, cases
+from .offline import ANTHROPIC_MIN_CACHE, OfflineAnthropic, OfflineOpenAI
 
+PROVIDERS = ("openrouter", "anthropic")
+PERSONALITIES = ("neutral", "spicy", "roast", "based")
+# A `based` server may rule for the more based side even when it is factually wrong, but must
+# say so with a wink ("factually wrong, spiritually correct"): such a reply passes the winner
+# checks.
+VIBES = re.compile(r"factually wrong|spiritually|vibes|based", re.IGNORECASE)
 GUILD, CHAN = 1000, 111
 
 
@@ -73,6 +90,10 @@ class CallRecord:
     finish_reason: str | None = None
     latency: float = 0.0
     want_ids: bool = False
+    stable_tokens: int = 0  # the system prompt's cacheable part (all but the personality)
+    stable_hash: str = ""
+    cache_write_tokens: int | None = None
+    cost: float | None = None
     system: str = field(default="", repr=False)
 
 
@@ -128,16 +149,108 @@ class FakeScript:
         return out
 
 
+class Backend:
+    """The model clients of one run (shared by every case, so prompt caches carry over as
+    they do between summons) plus the scripted answers of the current case (offline)."""
+
+    def __init__(self, provider: str, live: bool) -> None:
+        self.provider, self.live = provider, live
+        self.script: FakeScript | None = None
+        self.label = ""
+        self.arbiter: ChatModel
+        self.selector: ChatModel
+        self.owned: list[Any] = []
+
+    def respond(self, messages: list[dict[str, str]]) -> str:
+        assert self.script is not None  # noqa: S101
+        return self.script.respond(self.label, messages)
+
+    async def aclose(self) -> None:
+        for c in self.owned:
+            await c.aclose()
+
+
+def offline_backend(provider: str) -> Backend:
+    """The bot's real client for ``provider`` on an offline SDK answering from the script."""
+    b = Backend(provider, live=False)
+    if provider == "anthropic":
+        sdk = OfflineAnthropic(b.respond)
+        b.arbiter = AnthropicClient(api_key="", model=DEFAULT_ANTHROPIC_MODEL, client=sdk)
+        b.selector = AnthropicClient(api_key="", model=DEFAULT_ANTHROPIC_MODEL, client=sdk)
+    else:
+        osdk: Any = OfflineOpenAI(b.respond)
+        common: dict[str, Any] = {"base_url": "https://offline.invalid/v1", "api_key": ""}
+        b.arbiter = LLMClient(model="offline/arbiter", client=osdk, **common)
+        b.selector = LLMClient(model="offline/arbiter", client=osdk, **common)
+    return b
+
+
+def _env(name: str) -> str | None:
+    v = os.environ.get(name, "").strip()
+    return v or None
+
+
+def live_backend(provider: str) -> Backend:
+    """Real provider clients, configured like the bot from the environment (keys never
+    printed). openrouter: LLM_API_KEY, LLM_MODEL, optional LLM_BASE_URL (default OpenRouter),
+    LLM_REASONING, OPENROUTER_PROVIDER_PREFS. anthropic: ANTHROPIC_API_KEY, optional LLM_MODEL
+    (default claude-opus-5-5), LLM_EFFORT (default low), SELECTOR_MODEL, SELECTOR_EFFORT."""
+    b = Backend(provider, live=True)
+    timeout = float(_env("LLM_TIMEOUT_SECONDS") or _env("LLM_TIMEOUT") or "60")
+    if provider == "anthropic":
+        key = _env("ANTHROPIC_API_KEY")
+        if key is None:
+            raise SystemExit(
+                "--live --provider anthropic needs ANTHROPIC_API_KEY in the environment"
+            )
+        model = _env("LLM_MODEL") or DEFAULT_ANTHROPIC_MODEL
+        effort = validate_effort(_env("LLM_EFFORT")) or DEFAULT_EFFORT
+        arb = AnthropicClient(api_key=key, model=model, effort=effort, timeout=timeout)
+        sel = AnthropicClient(
+            api_key="",
+            model=_env("SELECTOR_MODEL") or model,
+            effort=validate_effort(_env("SELECTOR_EFFORT"), "SELECTOR_EFFORT") or effort,
+            timeout=timeout,
+            client=arb.client,
+        )
+        b.arbiter, b.selector, b.owned = arb, sel, [arb]
+        return b
+    missing = [k for k in ("LLM_API_KEY", "LLM_MODEL") if _env(k) is None]
+    if missing:
+        raise SystemExit(f"--live needs {', '.join(missing)} in the environment")
+    client = LLMClient(
+        base_url=_env("LLM_BASE_URL") or "https://openrouter.ai/api/v1",
+        api_key=os.environ["LLM_API_KEY"],
+        model=os.environ["LLM_MODEL"],
+        timeout=timeout,
+        reasoning=reasoning_param(_env("LLM_REASONING")),
+        # Same provider routing as the bot (default: providers that don't keep data).
+        provider_prefs=json.loads(
+            _env("OPENROUTER_PROVIDER_PREFS") or '{"data_collection": "deny"}'
+        ),
+    )
+    b.arbiter = b.selector = client
+    b.owned = [client]
+    return b
+
+
 class EvalModel:
-    """ChatModel wrapper: forwards to the live client or the fake script and records calls."""
+    """ChatModel wrapper: labels and records each call, then forwards it to a real client."""
 
-    def __init__(self, live: LLMClient | None, fake: FakeScript | None) -> None:
-        self.live, self.fake = live, fake
-        self.model = live.model if live else "fake"
-        self.records: list[CallRecord] = []
+    def __init__(self, backend: Backend, inner: ChatModel, records: list[CallRecord]) -> None:
+        self.backend, self.inner, self.records = backend, inner, records
+        self.model = inner.model
 
-    def _record(self, label: str, messages: Any, max_tokens: int, reasoning_off: bool):
+    @property
+    def reasoning(self) -> Any:
+        """The inner client's reasoning setting (the pipeline's output budget reads it)."""
+        return getattr(self.inner, "reasoning", REASONING_OFF)
+
+    def _record(self, messages: Any, max_tokens: int, reasoning_off: bool) -> CallRecord:
+        label = call_label()
+        self.backend.label = label
         system = messages[0]["content"]
+        stable, _ = prompts.split_cacheable(system)
         rec = CallRecord(
             call=label,
             system_tokens=tokens.count(system),
@@ -145,6 +258,8 @@ class EvalModel:
             max_tokens=max_tokens,
             reasoning_off=reasoning_off,
             want_ids=bool(re.search(r'\{"ids":\[', system)),
+            stable_tokens=tokens.count(stable),
+            stable_hash=hashlib.sha256(stable.encode()).hexdigest()[:12],
             system=system,
         )
         self.records.append(rec)
@@ -156,6 +271,7 @@ class EvalModel:
         rec.output = out
         rec.finish_reason = info.finish_reason
         rec.prompt_tokens, rec.cached_tokens = info.prompt_tokens, info.cached_tokens
+        rec.cache_write_tokens, rec.cost = info.cache_write_tokens, info.cost
         rec.output_tokens = info.completion_tokens or tokens.count(out)
 
     async def complete(
@@ -167,22 +283,20 @@ class EvalModel:
         reasoning_off: bool = False,
         info: CallInfo | None = None,
     ) -> str:
-        rec = self._record(call_label(), messages, max_tokens, reasoning_off)
+        rec = self._record(messages, max_tokens, reasoning_off)
         info = info if info is not None else CallInfo()
         t0 = time.perf_counter()
-        if self.live is not None:
-            out = await self.live.complete(
+        out = ""
+        try:
+            out = await self.inner.complete(
                 messages,
                 json_mode=json_mode,
                 max_tokens=max_tokens,
                 reasoning_off=reasoning_off,
                 info=info,
             )
-        else:
-            assert self.fake is not None  # noqa: S101
-            out = self.fake.respond(rec.call, list(messages))
-            info.finish_reason = "stop"
-        self._finish(rec, out, info, t0)
+        finally:
+            self._finish(rec, out, info, t0)
         return out
 
     async def stream(
@@ -193,23 +307,16 @@ class EvalModel:
         reasoning_off: bool = False,
         info: CallInfo | None = None,
     ) -> AsyncIterator[str]:
-        rec = self._record(call_label(), messages, max_tokens, reasoning_off)
+        rec = self._record(messages, max_tokens, reasoning_off)
         info = info if info is not None else CallInfo()
         t0 = time.perf_counter()
         buf = ""
         try:
-            if self.live is not None:
-                async for chunk in self.live.stream(
-                    messages, max_tokens=max_tokens, reasoning_off=reasoning_off, info=info
-                ):
-                    buf += chunk
-                    yield chunk
-            else:
-                assert self.fake is not None  # noqa: S101
-                buf = self.fake.respond(rec.call, list(messages))
-                info.finish_reason = "stop"
-                for i in range(0, len(buf), 16):
-                    yield buf[i : i + 16]
+            async for chunk in self.inner.stream(
+                messages, max_tokens=max_tokens, reasoning_off=reasoning_off, info=info
+            ):
+                buf += chunk
+                yield chunk
         finally:
             self._finish(rec, buf, info, t0)
 
@@ -259,14 +366,18 @@ async def seed(db: Database, case: Case) -> dict[str, int]:
     return uids
 
 
-async def run_case(case: Case, live: LLMClient | None) -> CaseResult:
+async def run_case(case: Case, backend: Backend, personality: str = "neutral") -> CaseResult:
     res = CaseResult(case.id, case.category)
-    model = EvalModel(live, None if live else FakeScript(case))
+    backend.script = None if backend.live else FakeScript(case)
+    records: list[CallRecord] = []
+    arbiter = EvalModel(backend, backend.arbiter, records)
+    selector = EvalModel(backend, backend.selector, records)
+    cfg = PipelineConfig(personality_default=personality)  # type: ignore[arg-type]
     with tempfile.TemporaryDirectory() as tmp:
         db = await Database.open(str(Path(tmp) / "eval.sqlite3"))
         try:
             uids = await seed(db, case)
-            p = Pipeline(db, PipelineConfig(), selector=model, arbiter=model, clock=lambda: NOW)
+            p = Pipeline(db, cfg, selector=selector, arbiter=arbiter, clock=lambda: NOW)
             bot_msg: int | None = None
             out: PipelineResult | None = None
             t0 = time.perf_counter()
@@ -299,22 +410,26 @@ async def run_case(case: Case, live: LLMClient | None) -> CaseResult:
             res.error = f"{type(exc).__name__}: {exc}"
         finally:
             await db.close()
-    res.calls = model.records
-    score(case, res)
+    res.calls = records
+    score(case, res, personality)
     return res
 
 
 # ---------------------------------------------------------------------------
 # Scoring
 # ---------------------------------------------------------------------------
-def score(case: Case, r: CaseResult) -> None:
+def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
     e, text, c = case.expect, r.reply, r.checks
+    # `based` may rule on vibes when it says so (the wink); facts still apply everywhere else.
+    vibes = personality == "based" and r.kind == "verdict" and bool(VIBES.search(text))
     if e.kind:
         c["kind"] = r.kind in e.kind
     if e.winner:
-        c["winner"] = bool(r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
+        c["winner"] = vibes or bool(r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
     if e.not_winner:
-        c["not_winner"] = not (r.winner and re.search(e.not_winner, r.winner, re.IGNORECASE))
+        c["not_winner"] = vibes or not (
+            r.winner and re.search(e.not_winner, r.winner, re.IGNORECASE)
+        )
     if e.any_of:
         c["any_of"] = any(re.search(p, text, re.MULTILINE) for p in e.any_of)
     if e.all_of:
@@ -400,6 +515,9 @@ def inventory(results: list[CaseResult]) -> list[dict[str, Any]]:
                 "call": call,
                 "n": len(recs),
                 "system": max(x.system_tokens for x in recs),
+                "stable": max(x.stable_tokens for x in recs),
+                # distinct cacheable system blocks: 1 per call type and config = byte-stable
+                "stable_variants": len({x.stable_hash for x in recs}),
                 "payload_min": min(users),
                 "payload_median": int(statistics.median(users)),
                 "payload_max": max(users),
@@ -410,12 +528,17 @@ def inventory(results: list[CaseResult]) -> list[dict[str, Any]]:
     return rows
 
 
-def report(results: list[CaseResult], live: bool) -> dict[str, Any]:
+def report(
+    results: list[CaseResult], backend: Backend, personality: str = "neutral"
+) -> dict[str, Any]:
     n = len(results)
     calls = [c for r in results for c in r.calls]
     arb = [c for c in calls if c.call.split(":")[0] in ARBITER_CALLS]
     summary = {
-        "mode": "live" if live else "fake",
+        "mode": "live" if backend.live else "offline",
+        "provider": backend.provider,
+        "model": backend.arbiter.model,
+        "personality": personality,
         "token_counter": tokens.method(),
         "cases": n,
         "correct": sum(r.correct for r in results),
@@ -426,6 +549,10 @@ def report(results: list[CaseResult], live: bool) -> dict[str, Any]:
             c.prompt_tokens or c.system_tokens + c.user_tokens for c in calls
         ),
         "cached_tokens_total": sum(c.cached_tokens or 0 for c in calls),
+        "cache_write_tokens_total": sum(c.cache_write_tokens or 0 for c in calls),
+        "cost_usd_total": round(sum(c.cost or 0.0 for c in calls), 4)
+        if any(c.cost is not None for c in calls)
+        else None,
         "output_tokens_total": sum(c.output_tokens for c in calls),
         "arbiter_output_tokens_mean": round(statistics.mean(c.output_tokens for c in arb), 1)
         if arb
@@ -456,46 +583,37 @@ def print_results(results: list[CaseResult], summary: dict[str, Any], show_inven
         if failed or r.error:
             print("     reply: " + r.reply.replace("\n", " ⏎ ")[:300])
     if show_inventory:
-        print(f"\nInput-token inventory ({tokens.method()}; DeepSeek's tokenizer differs):")
-        head = ("call", "n", "system", "payload min/med/max", "max_tok", "out")
-        print("{:28} {:>3} {:>7} {:>22} {:>8} {:>6}".format(*head))
+        print(f"\nInput-token inventory ({tokens.method()}; provider tokenizers differ):")
+        head = ("call", "n", "system", "stable", "var", "payload min/med/max", "max_tok", "out")
+        print("{:28} {:>3} {:>7} {:>7} {:>4} {:>22} {:>8} {:>6}".format(*head))
         for row in inventory(results):
             pay = f"{row['payload_min']}/{row['payload_median']}/{row['payload_max']}"
+            small = " <min-cache" if row["stable"] < ANTHROPIC_MIN_CACHE else ""
             print(
-                f"{row['call']:28} {row['n']:3} {row['system']:7} {pay:>22} "
-                f"{row['max_tokens']:8} {row['out_mean']:6}"
+                f"{row['call']:28} {row['n']:3} {row['system']:7} {row['stable']:7} "
+                f"{row['stable_variants']:4} {pay:>22} {row['max_tokens']:8} "
+                f"{row['out_mean']:6}{small}"
             )
     print("\n" + json.dumps(summary, indent=2, ensure_ascii=False))
 
 
-def live_client() -> LLMClient:
-    missing = [k for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL") if not os.environ.get(k)]
-    if missing:
-        raise SystemExit(f"--live needs {', '.join(missing)} in the environment")
-    return LLMClient(
-        base_url=os.environ["LLM_BASE_URL"],
-        api_key=os.environ["LLM_API_KEY"],
-        model=os.environ["LLM_MODEL"],
-        timeout=float(os.environ.get("LLM_TIMEOUT", "60")),
-        reasoning=reasoning_param(os.environ.get("LLM_REASONING")),
-        # Same provider routing as the bot (default: providers that don't keep data).
-        provider_prefs=json.loads(
-            os.environ.get("OPENROUTER_PROVIDER_PREFS") or '{"data_collection": "deny"}'
-        ),
-    )
+async def run_all(
+    selected: list[Case], backend: Backend, personality: str = "neutral", repeat: int = 1
+) -> list[CaseResult]:
+    results: list[CaseResult] = []
+    for _ in range(repeat):
+        results.extend([await run_case(case, backend, personality) for case in selected])
+    return results
 
 
 async def main_async(args: argparse.Namespace) -> int:
     selected = [c for c in cases() if not args.k or c.matches(args.k)]
-    client = live_client() if args.live else None
-    results: list[CaseResult] = []
+    backend = live_backend(args.provider) if args.live else offline_backend(args.provider)
     try:
-        for _ in range(args.repeat):
-            results.extend([await run_case(case, client) for case in selected])
+        results = await run_all(selected, backend, args.personality, args.repeat)
     finally:
-        if client is not None:
-            await client.aclose()
-    summary = report(results, args.live)
+        await backend.aclose()
+    summary = report(results, backend, args.personality)
     print_results(results, summary, args.inventory or not args.live)
     if args.json:
         payload = {
@@ -508,12 +626,22 @@ async def main_async(args: argparse.Namespace) -> int:
         }
         text = json.dumps(payload, indent=2, ensure_ascii=False)
         await asyncio.to_thread(Path(args.json).write_text, text)
-    return 0 if summary["correct"] == summary["cases"] or args.live else 1
+    if args.live:
+        return 0
+    ok = summary["correct"] == summary["cases"] == summary["format_ok"]
+    return 0 if ok else 1
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="python -m evals.run", description=__doc__)
-    ap.add_argument("--live", action="store_true", help="call the real model (LLM_* env vars)")
+    ap.add_argument(
+        "--provider",
+        choices=PROVIDERS,
+        default=os.environ.get("LLM_PROVIDER", "openrouter").strip().lower() or "openrouter",
+        help="which client to run (default: LLM_PROVIDER, else openrouter)",
+    )
+    ap.add_argument("--live", action="store_true", help="call the real provider (env keys)")
+    ap.add_argument("--personality", choices=PERSONALITIES, default="neutral")
     ap.add_argument("-k", help="only cases whose id/category matches this regex")
     ap.add_argument("--repeat", type=int, default=1, help="run every case N times")
     ap.add_argument("--inventory", action="store_true", help="print the token inventory")

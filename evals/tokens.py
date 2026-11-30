@@ -9,7 +9,7 @@ from typing import Any
 @cache
 def _encoder() -> Any:
     try:
-        import tiktoken
+        import tiktoken  # pyright: ignore[reportMissingImports]
     except ImportError:
         return None
     return tiktoken.get_encoding("o200k_base")
