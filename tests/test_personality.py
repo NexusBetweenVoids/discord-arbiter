@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from arbiter import commands, evidence, personality, prompts, verdict_extras
+from arbiter import evidence, personality, prompts, verdict_extras
 from arbiter import messages as msg
 from arbiter.config import Settings
 from arbiter.pipeline import SummonRequest
@@ -125,26 +125,6 @@ async def test_help_and_status_show_personality(bot):  # noqa: F811
     assert len(it.timeline) == 1 and "Personality here: **roast**" in it.timeline[0]
     assert msg.help_text(None) == msg.HELP
     assert len(msg.help_text("based").splitlines()) <= 8 and len(msg.help_text("based")) < 1000
-    guild = SimpleNamespace(id=GUILD, get_channel_or_thread=lambda i: None)
-    text = await bot.status_text(guild)  # type: ignore[arg-type]
-    assert text.splitlines()[1].endswith(" · personality roast")
-
-
-def test_status_text_without_personality_is_unchanged():
-    from zoneinfo import ZoneInfo
-
-    kw = {
-        "paused": False,
-        "limits_enabled": True,
-        "usage": 1,
-        "cap": 2,
-        "model": "m",
-        "selector_model": "m",
-        "channels": [],
-        "tz": ZoneInfo("UTC"),
-    }
-    assert "personality" not in commands.status_text(**kw)  # type: ignore[arg-type]
-    assert "personality spicy" in commands.status_text(**kw, personality="spicy")  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------- prompt fragments

@@ -46,7 +46,6 @@
  "NO_HISTORY": "🔒 You need Read Message History in this channel to ask me about it.",
  "NO_REASON": "📭 No reason was recorded for this verdict.",
  "NO_RULING": "⚠️ I couldn't reach a ruling — try again.",
- "NO_WATCHED_CHANNELS": "No watched channels. Use /watch in a channel.",
  "PAUSED": "⏸️ Arbiter is paused in this server — an admin can run /arbiter resume.",
  "PAUSED_OK": "⏸️ Arbiter paused in this server (still recording) — /arbiter resume to undo.",
  "RECALL_NOTHING": "📭 I couldn't find anything about that in this channel's history — try other words.",

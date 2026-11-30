@@ -369,10 +369,6 @@ async def test_summons_fail_fast_with_one_line_while_provider_is_down(bot):  # n
     assert replies[:2] == [messages.LLM_TIMEOUT] * 2
     assert replies[2] == messages.LLM_CIRCUIT_OPEN
     assert len(dead.calls) == 2  # the third summon never reached the provider
-    it = FakeInteraction(perms=ADMIN)
-    it.guild.get_channel_or_thread = lambda i: None
-    text = await bot.status_text(it.guild)
-    assert "LLM: ⚠️ provider failing" in text
 
 
 # ======================================================================== SQLite
@@ -476,7 +472,7 @@ def test_classify_sqlite_errors():
     assert classify_sqlite_error(sqlite3.OperationalError("disk I/O error")) == "ioerr"
 
 
-async def test_disk_full_shows_in_status_and_events_log_one_line(bot, caplog):  # noqa: F811
+async def test_disk_full_events_log_one_line(bot, caplog):  # noqa: F811
     bot.db.conn = flaky = FlakyConn(bot.db.conn)
     flaky.fail("INSERT OR IGNORE INTO messages", full(), times=5)
     caplog.set_level(logging.INFO)
@@ -487,9 +483,7 @@ async def test_disk_full_shows_in_status_and_events_log_one_line(bot, caplog):  
             await bot.on_error("on_message")
     event_lines = [r for r in caplog.records if "on_message failed" in r.getMessage()]
     assert len(event_lines) == 1 and not any(r.exc_info for r in event_lines)
-    it = FakeInteraction(perms=ADMIN)
-    text = await bot.status_text(it.guild)
-    assert "⚠️ Storage: database full — 3 write(s) failed" in text
+    assert bot.db.write_problem is not None and bot.db.write_problem.count == 3
     bot.db.conn = flaky._conn
 
 
@@ -769,13 +763,6 @@ async def test_limiter_inflight_entries_are_removed(db):
     t = await lim.acquire(GUILD, CHAN_A, 1)
     await lim.finish(t, ok=False)
     assert GUILD not in lim._inflight
-
-
-async def test_count_cache_is_bounded(bot, monkeypatch):  # noqa: F811
-    monkeypatch.setattr("arbiter.bot.COUNT_CACHE_MAX", 10)
-    for cid in range(50):
-        await bot.cached_count(cid)
-    assert len(bot._count_cache) <= 10
 
 
 # ======================================================================== filesystem perms

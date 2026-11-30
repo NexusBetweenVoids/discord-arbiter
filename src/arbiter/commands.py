@@ -6,9 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Mapping, Sequence
-from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional, cast
-from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -16,12 +14,12 @@ from discord import app_commands
 from arbiter import messages as msg
 from arbiter import personality, welcome
 from arbiter.aliases import format_alias_list
-from arbiter.db import ImportJob, WatchedChannel
 from arbiter.limits import Ticket, refusal_reason
 from arbiter.output import NO_MENTIONS, one_line
-from arbiter.pipeline import SummonRequest, format_import_count
+from arbiter.pipeline import SummonRequest
 
 if TYPE_CHECKING:
+    from arbiter.anthropic_llm import Price
     from arbiter.bot import ArbiterBot
 
 log = logging.getLogger(__name__)
@@ -67,175 +65,60 @@ def version_text(version: str, commit: str, arbiter_model: str, selector_model: 
     return msg.version(version, short, arbiter_model, sel)
 
 
-def import_progress(job: ImportJob | None, tz: ZoneInfo) -> str:
-    if job is None:
-        return ""
-    if job.status == "done":
-        return ""
-    if job.status == "skipped":
-        return " · import skipped (no access to history)"
-    retry = " · retrying after errors" if job.failures else ""
-    back = ""
-    if job.oldest_at is not None:
-        back = f", back to {datetime.fromtimestamp(job.oldest_at, tz).strftime('%b %Y')}"
-    return f" · importing ({format_import_count(job.imported)} so far{back}){retry}"
+def format_usd(usd: float) -> str:
+    """$0.0042 below a cent, else $1.23."""
+    return f"${usd:.4f}" if 0 < usd < 0.01 else f"${usd:.2f}"
 
 
-def format_count(n: float) -> str:
-    """12, 950, 1.2k, 34k, 1.5M."""
-    n = float(n or 0)
-    if n < 1000:
-        return f"{n:.0f}"
-    if n < 1_000_000:
-        v = n / 1000
-        return f"{v:.1f}k" if v < 10 else f"{v:.0f}k"
-    return f"{n / 1_000_000:.1f}M"
+def price_text(price: Price | None) -> str:
+    """``$4.00 in · $20.00 out · $0.20 cache read per 1M tokens`` or ``price unknown``."""
+    if price is None:
+        return "price unknown"
+    text = (
+        f"{format_usd(price.input)} in · {format_usd(price.output)} out · "
+        f"{format_usd(price.cache_read)} cache read per 1M tokens"
+    )
+    if price.long_above is not None:
+        text += (
+            f" ({format_usd(price.long_input)} / {format_usd(price.long_output)} above "
+            f"{price.long_above // 1000}k prompt tokens)"
+        )
+    return text
 
 
-def format_ms(ms: float | None) -> str:
-    if ms is None:
-        return "—"
-    return f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
-
-
-def format_cost(usd: float | None) -> str:
-    if not usd:
-        return ""
-    return f"${usd:.4f}" if usd < 0.01 else f"${usd:.2f}"
-
-
-def format_duration(seconds: float) -> str:
-    """Uptime: 45 s, 12 min, 3 h 05 min, 2 d 4 h."""
-    s = max(0, int(seconds))
-    if s < 60:
-        return f"{s} s"
-    if s < 3600:
-        return f"{s // 60} min"
-    if s < 86400:
-        return f"{s // 3600} h {s % 3600 // 60:02d} min"
-    return f"{s // 86400} d {s % 86400 // 3600} h"
-
-
-def usage_text(totals: Mapping[str, float]) -> str:
-    """``120k in (33% cached) / 8.1k out · $0.031`` from rollup counters."""
-    pin = totals.get("prompt_tokens", 0.0)
-    cached = totals.get("cached_tokens", 0.0)
-    out = totals.get("completion_tokens", 0.0)
-    text = f"{format_count(pin)} in"
-    if cached and pin:
-        text += f" ({100 * cached / pin:.0f}% cached)"
-    text += f" / {format_count(out)} out"
-    cost = format_cost(totals.get("cost_usd"))
-    return f"{text} · {cost}" if cost else text
-
-
-def metrics_lines(snap: Any, today: Mapping[str, float], week: Mapping[str, float]) -> list[str]:
-    """Summons, latency and token lines of /arbiter status (``snap``: telemetry.Snapshot)."""
-    lines: list[str] = []
-    if snap.summons:
-        kinds = ", ".join(f"{k} {n}" for k, n in snap.by_kind.most_common(4))
-        parts = [f"Summons 24 h: {snap.summons} ({kinds})", f"{snap.by_outcome.get('ok', 0)} ok"]
-        errors = snap.by_outcome.get("error", 0)
-        if errors:
-            top = ", ".join(f"{k} {n}" for k, n in snap.errors.most_common(2))
-            parts.append(f"⚠️ {errors} failed ({top})")
-        refused = snap.by_outcome.get("refused", 0)
-        if refused:
-            parts.append(f"{refused} refused")
-        if snap.fallbacks:
-            parts.append(f"{snap.fallbacks} via fallback")
-        if snap.cache_eligible:
-            parts.append(f"verdict cache {snap.cache_hits}/{snap.cache_eligible}")
-        lines.append(" · ".join(parts))
-        if snap.p50_ms is not None:
-            lines.append(
-                f"Latency p50/p95: {format_ms(snap.p50_ms)} / {format_ms(snap.p95_ms)}"
-                f" · first token {format_ms(snap.ttft_p50_ms)} / {format_ms(snap.ttft_p95_ms)}"
-            )
-    else:
-        lines.append("Summons 24 h: none")
-    lines.append(f"Tokens today: {usage_text(today)} · 7 d: {usage_text(week)}")
-    return lines
-
-
-def can_view_channel(channel: Any, viewer: Any) -> bool:
-    """May ``viewer`` (the admin running /arbiter status) see this channel's name? Unknown
-    channels and failed permission checks count as no (round 10: names of channels an admin
-    can't view stay hidden). ``viewer`` None: internal caller, names shown."""
-    if viewer is None:
-        return True
-    if channel is None:
-        return bool(getattr(getattr(viewer, "guild_permissions", None), "administrator", False))
-    try:
-        perms = channel.permissions_for(viewer)
-    except Exception:  # noqa: BLE001 - e.g. a thread whose parent isn't cached
-        return False
-    return bool(getattr(perms, "administrator", False) or getattr(perms, "view_channel", False))
-
-
-HIDDEN_CHANNEL = "🔒 (a channel you can't view)"
+def spend_line(label: str, totals: Mapping[str, float]) -> str:
+    """``• 7 days: $3.10 · 80 summons · avg $0.039``; ``≥`` when some calls had no price."""
+    cost = totals.get("cost_usd", 0.0)
+    n = int(totals.get("summons", 0))
+    ge = "≥ " if totals.get("unpriced_calls", 0) else ""
+    if not n:
+        return f"• {label}: {ge}{format_usd(cost)} · no summons"
+    plural = "summon" if n == 1 else "summons"
+    return f"• {label}: {ge}{format_usd(cost)} · {n:,} {plural} · avg {ge}{format_usd(cost / n)}"
 
 
 def status_text(
     *,
-    paused: bool,
-    limits_enabled: bool,
-    usage: int,
-    cap: int,
+    provider: str,
     model: str,
+    price: Price | None,
     selector_model: str,
-    channels: Sequence[tuple[WatchedChannel, str, int, ImportJob | None]],
-    tz: ZoneInfo,
-    max_channels: int = 15,
-    backup_line: str = "",
-    storage_line: str = "",
-    health_lines: Sequence[str] = (),
-    version_line: str = "",
-    overview_line: str = "",
-    metrics: Sequence[str] = (),
-    llm_line: str = "",
-    db_line: str = "",
-    maintenance_line: str = "",
-    personality: str | None = None,
+    selector_price: Price | None,
+    periods: Sequence[tuple[str, Mapping[str, float]]],
 ) -> str:
-    """/arbiter status: a compact block (≈ 15 lines). Optional parts are left out when empty:
-    header (+ version/uptime), usage/model, degraded-mode warnings, overview (gateway, watched,
-    this channel), summons/latency/tokens, LLM, DB, backup (+ maintenance), storage, channels."""
+    """/arbiter status: the current model, its price and this server's spend (owner request
+    2026-11-30: "just show the costs of the current model and how much we've spent")."""
     lines = [
-        f"**Arbiter status** · {'⏸️ paused' if paused else '▶️ active'} · "
-        f"limits {'on' if limits_enabled else 'off'}"
-        + (f" · {version_line}" if version_line else ""),
-        f"Usage today: {usage}/{cap} · model `{model}`"
-        + ("" if selector_model == model else f" · selector `{selector_model}`")
-        + (f" · personality {personality}" if personality else ""),
+        f"**Arbiter costs** · {provider} · model `{model}`",
+        f"Price: {price_text(price)}",
     ]
-    lines.extend(h for h in health_lines if h)
-    if overview_line:
-        lines.append(overview_line)
-    lines.extend(m for m in metrics if m)
-    if llm_line:
-        lines.append(llm_line)
-    if db_line:
-        lines.append(db_line)
-    if backup_line or maintenance_line:
-        lines.append(" · ".join(x for x in (backup_line, maintenance_line) if x))
-    if storage_line:
-        lines.append(storage_line)
-    tops = [c for c in channels if c[0].parent_id is None]
-    threads = [c for c in channels if c[0].parent_id is not None]
-    if not channels:
-        lines.append(msg.NO_WATCHED_CHANNELS)
-    for w, name, count, job in tops[:max_channels]:
-        flags = "" if w.verdicts_enabled else " · verdicts off"
-        lines.append(f"• {name}: {count:,} msgs{flags}{import_progress(job, tz)}")
-    if len(tops) > max_channels:
-        lines.append(f"…and {len(tops) - max_channels} more channels")
-    if threads:
-        t_msgs = sum(c[2] for c in threads)
-        importing = sum(1 for c in threads if c[3] is not None and not c[3].finished)
-        extra = f", {importing} importing" if importing else ""
-        lines.append(f"• {len(threads)} threads/posts: {t_msgs:,} msgs{extra}")
-    return "\n".join(lines)[:1900]
+    if selector_model != model:
+        lines.append(f"Selector `{selector_model}`: {price_text(selector_price)}")
+    lines.append("Spend in this server (UTC days):")
+    lines.extend(spend_line(label, totals) for label, totals in periods)
+    if any(t.get("unpriced_calls", 0) for _, t in periods):
+        lines.append("≥: some calls had no known price, so the real spend is higher.")
+    return "\n".join(lines)
 
 
 def cap_text(*, override: int | None, default: int, used: int, limits_enabled: bool) -> str:
@@ -594,14 +477,12 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         await interaction.response.defer(ephemeral=not public, thinking=True)
         return True
 
-    @admin.command(name="status", description="Watched channels, usage, model, backups, storage")
+    @admin.command(name="status", description="Current model, its price and what we've spent")
     async def status(interaction: discord.Interaction):
         if not await admin_deferred(interaction):
             return
         assert interaction.guild is not None  # noqa: S101
-        text = await bot.status_text(
-            interaction.guild, viewer=interaction.user, here=interaction.channel_id
-        )
+        text = await bot.status_text(interaction.guild)
         await answer(interaction, text)
 
     @admin.command(name="pause", description="Stop answering in this server (still records)")

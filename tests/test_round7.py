@@ -9,13 +9,12 @@ import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from arbiter import admin, backup, maintenance, messages
 from arbiter.backup import BackupError, BackupResult, CopyResult
-from arbiter.commands import cap_set_text, cap_text, status_text
+from arbiter.commands import cap_set_text, cap_text
 from arbiter.db import MIGRATIONS, Database
 from arbiter.maintenance import StorageStats, storage_line
 
@@ -397,29 +396,6 @@ def test_storage_stats_reads_files(tmp_path):
     Path(f"{p}-wal").write_bytes(b"y" * 10)
     s = maintenance.storage_stats(p)
     assert (s.db_size, s.wal_size) == (100, 10) and s.free and s.total
-
-
-def test_status_text_has_storage_line():
-    out = status_text(
-        paused=False,
-        limits_enabled=True,
-        usage=0,
-        cap=200,
-        model="m",
-        selector_model="m",
-        channels=[],
-        tz=ZoneInfo("UTC"),
-        backup_line="Last backup: x",
-        storage_line="Storage: DB 1 KB",
-    )
-    lines = out.splitlines()
-    assert lines[2] == "Last backup: x" and lines[3] == "Storage: DB 1 KB"
-
-
-async def test_bot_status_shows_storage_for_this_guild_only(bot):  # noqa: F811
-    await bot.db.insert_messages([msg("a"), msg("b"), msg("other guild", guild=GUILD + 1)])
-    out = await bot.status_text(SimpleNamespace(id=GUILD, get_channel_or_thread=lambda _i: None))
-    assert "Storage: DB " in out and " · 2 msgs · free " in out
 
 
 # ---------------------------------------------------------------- maintenance

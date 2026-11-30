@@ -8,6 +8,42 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Bounded question context and a cost-only `/arbiter status` — 2026-11-30
+
+#### Fixed
+- **A simple question no longer sends thousands of messages.** Every mention loaded the whole
+  candidate window (24 h, up to `MAX_CONTEXT_TOKENS` = 30k tokens — thousands of short messages
+  in a busy or freshly backfilled channel, since imported messages keep their real timestamps).
+  Above 100 messages the selector always ran over all of it; for a general question it rightly
+  named no messages, and the pipeline then fell back to the newest `SELECTOR_SKIP_TOKENS` (10k)
+  tokens — about 1,100 messages — and a selector range such as `"1-3000"` was sent whole. Now a
+  cheap local check (`window.question_scope`, no AI) runs first: a standalone question ("what's
+  the weather like in Amsterdam today?") gets only the newest `QUESTION_TONE_MSGS` (10)
+  messages and no selector call; a question that refers to the chat (pronouns, "above",
+  "said", a member's name, a mention, a reply) gets the newest `QUESTION_MAX_MSGS` (100) /
+  `QUESTION_MAX_TOKENS` (8000). Verdict/comparison wording, catch-up questions ("what did I
+  miss?"), recall/re-judge phrasing and vague summons keep the normal path, where a selector
+  intent of `question` is capped the same way (tone slice when it named nothing), the
+  selector-failure fallback is limited by `SELECTOR_SKIP_MESSAGES` as well as tokens, and every
+  arbiter call's chat context is capped at `MAX_CONTEXT_TOKENS` (re-judges included).
+  "🔍 Reading N messages…" now counts the messages actually read.
+
+#### Added
+- `QUESTION_MAX_MSGS` (100), `QUESTION_MAX_TOKENS` (8000), `QUESTION_TONE_MSGS` (10).
+- The summon log line has `scope=` (`general`, `chat`, `window`, `selector-question`,
+  `fallback`) and `context_msgs=` (chat messages sent to the arbiter). No content.
+- Daily rollups count `unpriced_calls` (LLM calls without a known cost); rollups older than
+  400 days are folded into a carry-over row instead of being dropped, so all-time spend is kept.
+
+#### Changed
+- **`/arbiter status` shows only costs** (owner request): provider and model, its price per
+  million tokens (input / output / cache read; "price unknown" when not in the price table),
+  the selector's price when it is a different model, and this server's spend today, last 7
+  and 30 days and all time with summons and the average cost per summon; `≥ $x` marks periods
+  with unpriced calls. Same permissions (Manage Server, ephemeral). The health lines (gateway,
+  breaker, DB, backups, storage, channel list, import progress) are gone from Discord; the logs
+  carry them ([runbook](docs/RUNBOOK.md#reading-status-and-logs)).
+
 ### Claude Fable prices — 2026-11-30
 
 #### Added

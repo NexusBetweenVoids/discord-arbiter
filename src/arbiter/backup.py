@@ -14,8 +14,8 @@ kept per from/to pair, and an existing one is reused if a migration is retried.
 never pruned either.
 
 Optional second copy: when ``BACKUP_COPY_DIR`` is set, every successful regular backup is also
-copied there (atomically, verified, same retention). A failed copy is logged and shown in
-``/arbiter status`` but never fails the backup itself.
+copied there (atomically, verified, same retention). A failed copy is logged but never fails
+the backup itself.
 """
 
 from __future__ import annotations

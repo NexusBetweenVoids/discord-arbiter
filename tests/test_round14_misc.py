@@ -15,7 +15,7 @@ import httpx2
 import openai
 import pytest
 
-from arbiter import backup, commands, prompts
+from arbiter import backup, prompts
 from arbiter import messages as msg
 from arbiter.backup import BackupError, BackupResult, CopyResult
 from arbiter.db import MIGRATIONS, ImportJob
@@ -403,38 +403,6 @@ def job(**kw):
     }
     base.update(kw)
     return ImportJob(**{k: v for k, v in base.items() if k in ImportJob.__dataclass_fields__})
-
-
-def test_import_progress_text():
-    from zoneinfo import ZoneInfo
-
-    tz = ZoneInfo("UTC")
-    assert commands.import_progress(None, tz) == ""
-    assert commands.import_progress(job(status="done"), tz) == ""
-    assert "skipped" in commands.import_progress(job(status="skipped"), tz)
-    running = commands.import_progress(job(failures=2, oldest_at=0.0), tz)
-    assert "importing" in running and "Jan 1970" in running and "retrying" in running
-
-
-def test_status_lists_at_most_max_channels():
-    from zoneinfo import ZoneInfo
-
-    rows = [
-        (SimpleNamespace(parent_id=None, verdicts_enabled=True), f"#c{i}", i, None)
-        for i in range(5)
-    ]
-    text = commands.status_text(
-        paused=False,
-        limits_enabled=True,
-        usage=1,
-        cap=10,
-        model="m",
-        selector_model="m",
-        channels=rows,
-        tz=ZoneInfo("UTC"),
-        max_channels=3,
-    )
-    assert "#c2" in text and "#c3" not in text and "…and 2 more channels" in text
 
 
 async def test_alias_set_for_someone_else_needs_manage_server(bot):  # noqa: F811

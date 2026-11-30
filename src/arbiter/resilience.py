@@ -8,7 +8,7 @@ breaker around :class:`arbiter.llm.LLMClient`.
   The SDK's own retries are off (``max_retries=0``) so nothing retries twice.
 * **Fallback** — when the primary model fails for a provider-side reason (not a user/config
   error such as 400/401/403/413) before streaming anything, the same request goes to
-  ``LLM_FALLBACK_MODEL`` once. Logged, counted and shown in ``/arbiter status``.
+  ``LLM_FALLBACK_MODEL`` once. Logged and counted.
 * **Circuit breaker** — ``threshold`` consecutive provider failures within ``window`` seconds
   open the circuit: calls fail fast (one-line error, or straight to the fallback) for
   ``cooldown`` seconds; then one probe call is let through, and its success closes it again.

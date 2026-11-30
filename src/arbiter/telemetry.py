@@ -1,5 +1,5 @@
 """Per-summon telemetry (round 15): one structured log line per summon/command and the
-in-memory rolling metrics behind ``/arbiter status``.
+daily rollups behind the spend in ``/arbiter status`` (plus in-memory rolling metrics).
 
 Every summon runs inside :func:`summon` which puts a :class:`SummonEvent` in a context
 variable. The pipeline annotates it (kind, path, window size, selector time), the LLM client
