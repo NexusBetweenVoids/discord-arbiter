@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from arbiter import evidence, prompts, telemetry, verdict_extras
+from arbiter import evidence, personality, prompts, telemetry, verdict_extras
 from arbiter import messages as msg
 from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
 from arbiter.clarify import (
@@ -120,6 +120,8 @@ class PipelineConfig:
     # VERDICT_BUTTONS: the arbiter adds a short hidden "why" to its verdict header, stored for
     # the "Why?" button (verdict_extras).
     verdict_reason: bool = False
+    # PERSONALITY_DEFAULT: the tone for servers that never ran `/arbiter personality`.
+    personality_default: personality.Personality = "neutral"
 
 
 Mode = Literal["ask", "tldr", "summary", "recall"]
@@ -283,6 +285,12 @@ class Pipeline:
         since = window_since(self.clock(), self.cfg.window_hours)
         newest_first = await self.db.get_window(channel_id, since)
         return trim_to_budget_stable(newest_first, self.cfg.max_context_tokens)
+
+    async def personality_system(self, guild_id: int, system: str) -> str:
+        """``system`` with the server's personality fragment appended last (prompt caching:
+        the shared prefix stays stable); unchanged for "neutral"."""
+        p = await personality.get(self.db, guild_id, self.cfg.personality_default)
+        return prompts.with_personality(system, p)
 
     async def display_names(self, guild_id: int, msgs: Iterable[StoredMessage]) -> dict[int, str]:
         msgs = list(msgs)
@@ -802,6 +810,7 @@ class Pipeline:
             system += "\n\n" + evidence.KEY_PROMPT
         if self.cfg.verdict_reason and verdicts_enabled and mode in ("auto", "verdict"):
             system += "\n\n" + verdict_extras.WHY_PROMPT
+        system = await self.personality_system(req.guild_id, system)
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -1032,6 +1041,7 @@ class Pipeline:
             system = prompts.arbiter_system("appeal", want_ids=False)
             if self.cfg.verdict_reason:
                 system += "\n\n" + verdict_extras.WHY_PROMPT
+            system = await self.personality_system(guild_id, system)
             header, body, _ = await self._generate(
                 system,
                 prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
@@ -1208,7 +1218,9 @@ class Pipeline:
             "excerpts": rendered.lines,
         }
         _, body, _ = await self._generate(
-            prompts.arbiter_system("recall", want_ids=False),
+            await self.personality_system(
+                req.guild_id, prompts.arbiter_system("recall", want_ids=False)
+            ),
             prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
             progress,
             limits_kind="recall",

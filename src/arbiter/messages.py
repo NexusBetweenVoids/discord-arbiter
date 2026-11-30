@@ -8,7 +8,7 @@ by the prompts and the output filter); neither are admin data views (``/arbiter 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
 📥 import · 🤔 clarifying question · ✅ admin/alias change done · 📒 ledger ·
-🔗 evidence link · ⌛/💭 verdict buttons.
+🔗 evidence link · ⌛/💭 verdict buttons · 🎭 personality.
 
 Progress status lines (🔍 ⚖️ 🔎 📜 … ending in "…") are reserved for in-flight edits; the
 live tests recognise them by that shape.
@@ -248,6 +248,15 @@ def no_record(name: str) -> str:
     return f"📒 {name} has no recorded verdicts in this server yet."
 
 
+# ---------------------------------------------------------------- personality (PERSONALITY_DEFAULT)
+def personality_view(name: str, description: str) -> str:
+    return f"🎭 Personality here: **{name}** ({description}) — change it with /arbiter personality."
+
+
+def personality_set_ok(new: str, old: str) -> str:
+    return f"✅ Personality set to **{new}** (was {old}) — new replies use the new tone."
+
+
 # ---------------------------------------------------------------- help / version
 HELP = "\n".join(
     (
@@ -263,6 +272,16 @@ HELP = "\n".join(
         "Works in channels someone with Manage Channels has set up with `/watch`.",
     )
 )
+
+
+def help_text(personality: str | None) -> str:
+    """/help: :data:`HELP`, plus this server's personality when asked in a server."""
+    if personality is None:
+        return HELP
+    return (
+        f"{HELP}\n🎭 Personality here: **{personality}** — "
+        "admins change it with `/arbiter personality`."
+    )
 
 
 # One-time welcome per server (WELCOME_MESSAGE, off by default). Like HELP: several lines.
@@ -328,6 +347,9 @@ def catalogue() -> dict[str, str]:
         "no_record": no_record("Alice"),
         "version": version("1.0.0", "abc123def456", "m", "same"),
         "evidence_line": evidence_line("https://discord.com/channels/1/2/3"),
+        "personality_view": personality_view("spicy", "blunt gamer banter"),
+        "personality_set_ok": personality_set_ok("based", "neutral"),
+        "help_text": help_text("roast"),
         "verdict_reason": verdict_reason("Kim cited the actual rule; Bob only repeated himself."),
     }
     out.update({f"{k}()": v for k, v in samples.items()})

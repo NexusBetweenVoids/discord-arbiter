@@ -100,7 +100,7 @@ Per guild, stored in SQLite, viewable via `/aliases list`:
 3. **Manual:** `/alias set|remove|ignore`. Manual entries always win.
 - Alias length cap 32 chars. Verdicts use display names; aliases are only for resolving who's who.
 
-### 3.8 Optional features (merged 2026-11-30, PRs #13–#15, #17, #18)
+### 3.8 Optional features (merged 2026-11-30, PRs #13–#15, #17, #18; personality added later)
 Each has one switch; no schema change (state lives in `meta`).
 
 | Feature | Switch (default) | Behaviour |
@@ -109,6 +109,7 @@ Each has one switch; no schema change (state lives in `meta`).
 | Reaction summon | `REACTION_SUMMON` (`false`), `REACTION_SUMMON_EMOJI` (`⚖️`) | The first ⚖️ on a message in a watched channel summons a judgement anchored there (same rules as a bare `@Arbiter` reply); adds the non-privileged Guild Message Reactions intent |
 | Welcome | `WELCOME_MESSAGE` (`false`) | One ≤4-line, ping-free message per server, on join or first `/watch` |
 | Evidence links | `EVIDENCE_LINKS` (`false`) | One code-built jump link to the deciding message under a new verdict (never a model-written URL) |
+| Personality | `/arbiter personality [neutral\|spicy\|roast\|based]` per server (Manage Server; no option = view); `PERSONALITY_DEFAULT` (`neutral`) | Tone of every user-facing reply (verdict, answer, tl;dr, summary, clarify, appeal, recall, Why? reason), as a fragment appended **last** to the arbiter system prompt (stable shared prefix; selector and recall planner untouched). `neutral` appends nothing (byte-identical prompts). `spicy`: blunt gamer banter, slang, swearing, no hedging; `roast`: spicy + harsh roast of the loser and a closing roast line; both keep the evidence-based winner. `based`: roast's tone and may pick the more based/funny/contrarian side even when factually wrong, but the verdict must say so in character ("(factually wrong, spiritually correct)"). All keep the functional rules (no @mentions, header/trailer format, length caps; the output filter is unchanged). The fragments are about tone and winner selection only: content safety is left to the model provider and Discord's moderation (owner decision 2026-11-30) |
 | Verdict buttons | `VERDICT_BUTTONS` (`true`), `VERDICT_BUTTONS_HOURS` (`24`) | **Appeal** (parties only, once each, same gate as `/appeal`) and **Why?** (private stored reason, no AI call) under new verdict replies. **No button may delete, hide or dismiss a verdict**; the retired `arb:v:del:<id>` custom id on older replies only gets a private "no longer available" line and a re-drawn view |
 
 ## 4. AI pipeline
@@ -180,8 +181,8 @@ tested against `src/arbiter/config.py`. Groups:
 - **Storage and logging:** DB path, heartbeat path, backup retention, second backup copy and
   instance folder, log level and format, trusted bot ids (integration tester only).
 - **Optional features (§3.8):** `LEDGER_DEFAULT_ENABLED`, `REACTION_SUMMON`,
-  `REACTION_SUMMON_EMOJI`, `WELCOME_MESSAGE`, `EVIDENCE_LINKS` (all off by default) and
-  `VERDICT_BUTTONS` (on) with `VERDICT_BUTTONS_HOURS`.
+  `REACTION_SUMMON_EMOJI`, `WELCOME_MESSAGE`, `EVIDENCE_LINKS` (all off by default),
+  `VERDICT_BUTTONS` (on) with `VERDICT_BUTTONS_HOURS`, and `PERSONALITY_DEFAULT` (`neutral`).
 
 Invalid values stop the bot at start (exit 2), naming the setting but never its value.
 
