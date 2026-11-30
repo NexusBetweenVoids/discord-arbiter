@@ -71,6 +71,7 @@ LLM_AUTH = "⚠️ The AI provider rejected the bot's credentials — tell the b
 LLM_UNREACHABLE = "⚠️ Couldn't reach the AI provider — try again."
 LLM_ERROR = "⚠️ The AI provider had an error — try again."
 LLM_UNEXPECTED = "⚠️ Something went wrong talking to the AI — try again."
+LLM_CIRCUIT_OPEN = "⚠️ The AI provider is failing right now — try again in a minute."
 DISCORD_ERROR = "⚠️ Discord had an error — try again."
 INTERNAL_ERROR = "⚠️ Something went wrong — try again."
 NO_ANSWER = "⚠️ I couldn't come up with an answer — try rephrasing."

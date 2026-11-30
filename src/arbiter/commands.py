@@ -96,6 +96,7 @@ def status_text(
     max_channels: int = 15,
     backup_line: str = "",
     storage_line: str = "",
+    health_lines: Sequence[str] = (),
 ) -> str:
     lines = [
         f"**Arbiter status** · {'⏸️ paused' if paused else '▶️ active'} · "
@@ -103,6 +104,7 @@ def status_text(
         f"Usage today: {usage}/{cap} · model `{model}`"
         + ("" if selector_model == model else f" · selector `{selector_model}`"),
     ]
+    lines.extend(h for h in health_lines if h)
     if backup_line:
         lines.append(backup_line)
     if storage_line:

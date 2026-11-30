@@ -39,6 +39,9 @@ class Ticket:
     done: bool = False
 
 
+PRUNE_AT = 4096
+
+
 class Limiter:
     """Cooldowns are in memory (reset on restart is fine); daily counts live in SQLite."""
 
@@ -71,12 +74,24 @@ class Limiter:
             if prev_chan is not None and now - prev_chan < self.cfg.channel_cooldown:
                 wait = math.ceil(self.cfg.channel_cooldown - (now - prev_chan))
                 return msg.cooldown_channel(wait)
+        self._prune(now)
         if not exempt:
             # Exempt summons (clarify replies, verdict follow-ups, appeals) continue an earlier
             # summon: they neither check nor reset the cooldown timers.
             self._user_last[ukey] = now
             self._channel_last[channel_id] = now
         return Ticket(guild_id, channel_id, user_id, now, prev_user, prev_chan, exempt)
+
+    def _prune(self, now: float) -> None:
+        """Expired cooldown stamps can't refuse anything: drop them once the maps grow (an
+        unbounded dict per user ever seen otherwise). A stamp is kept for twice the longest
+        cooldown so ``finish`` can still restore a previous one."""
+        if len(self._user_last) + len(self._channel_last) < PRUNE_AT:
+            return
+        keep = 2 * max(self.cfg.user_cooldown, self.cfg.channel_cooldown, 1)
+        for d in (self._user_last, self._channel_last):
+            for k in [k for k, t in d.items() if now - t > keep]:
+                del d[k]
 
     async def acquire(
         self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
@@ -107,7 +122,11 @@ class Limiter:
         if ticket.done:
             return
         ticket.done = True
-        self._inflight[ticket.guild_id] = max(0, self._inflight[ticket.guild_id] - 1)
+        left = self._inflight.get(ticket.guild_id, 0) - 1
+        if left > 0:
+            self._inflight[ticket.guild_id] = left
+        else:
+            self._inflight.pop(ticket.guild_id, None)
         if ok:
             await self.db.increment_usage(ticket.guild_id, ticket.at)
             return

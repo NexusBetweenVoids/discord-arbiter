@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import signal
@@ -17,10 +18,26 @@ from arbiter.config import Settings, build_info
 
 log = logging.getLogger("arbiter")
 
+# Exit codes (documented in README "Development"): 0 clean stop, 1 unexpected crash,
+# 2 invalid config, 3 Discord rejected the token, 4 privileged intents disabled,
+# 5 storage unusable (lock held / DB not openable / pre-migration backup failed),
+# 6 database corrupt (startup integrity check failed: restore a backup).
 EXIT_CONFIG = 2
 EXIT_AUTH = 3
 EXIT_INTENTS = 4
 EXIT_STORAGE = 5
+EXIT_CORRUPT = 6
+
+# Crash-loop guard: a run that did not end cleanly is recorded at the next start; after
+# CRASH_THRESHOLD of them within CRASH_WINDOW the bot waits (doubling, capped) before it logs in
+# again, so a crash loop can't burn Discord's daily IDENTIFY budget (1000/day; exceeding it
+# resets the token) or hammer its API on every restart.
+META_RUNNING = "process_running"
+META_CRASHES = "recent_unclean_exits"
+CRASH_WINDOW = 900.0
+CRASH_THRESHOLD = 3
+CRASH_BASE_DELAY = 30.0
+CRASH_MAX_DELAY = 300.0
 
 
 # Third-party loggers that log request bodies / SQL parameters (i.e. chat content) or gateway
@@ -110,13 +127,72 @@ async def run_bot(settings: Settings) -> int:
         lock.release()
 
 
-async def _run_locked(settings: Settings) -> int:
-    from arbiter.backup import BackupError
-    from arbiter.bot import ArbiterBot
-    from arbiter.db import Database
-
+async def crash_backoff(db: Any, now: float) -> float:
+    """Record this start; seconds to wait before connecting to Discord (0 normally)."""
     try:
-        db = await Database.open(settings.db_path, backup_dir=settings.backup_dir)
+        previous_unclean = await db.get_meta(META_RUNNING) == "1"
+        raw = await db.get_meta(META_CRASHES)
+        stamps = [float(t) for t in (json.loads(raw) if raw else [])]
+        crashes = [t for t in stamps if now - t < CRASH_WINDOW]
+        if previous_unclean:
+            crashes.append(now)
+        await db.set_meta(META_CRASHES, json.dumps(crashes))
+        await db.set_meta(META_RUNNING, "1")
+    except Exception as exc:  # noqa: BLE001 - never block startup on bookkeeping
+        log.debug("crash-loop bookkeeping failed: %s", exc)
+        return 0.0
+    if not previous_unclean or len(crashes) < CRASH_THRESHOLD:
+        return 0.0  # a clean stop (e.g. a deploy) before this start: never delayed
+    return min(CRASH_MAX_DELAY, CRASH_BASE_DELAY * 2 ** (len(crashes) - CRASH_THRESHOLD))
+
+
+async def mark_clean_exit(db: Any) -> None:
+    """A clean stop also forgets earlier crashes: the loop (if any) is over."""
+    with contextlib.suppress(Exception):
+        await db.set_meta(META_RUNNING, "0")
+        await db.set_meta(META_CRASHES, "[]")
+
+
+async def wait_unless_closed(bot: Any, seconds: float, step: float = 1.0) -> bool:
+    """Sleep ``seconds`` unless the bot is closed meanwhile (SIGTERM). True if closed."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while not bot.is_closed():
+        left = end - loop.time()
+        if left <= 0:
+            return False
+        await asyncio.sleep(min(step, left))
+    return True
+
+
+async def _run_locked(settings: Settings) -> int:
+    import time
+
+    from arbiter.backup import BackupError, tighten_copy_dir, tighten_permissions
+    from arbiter.bot import ArbiterBot
+    from arbiter.db import Database, DatabaseCorrupt
+
+    # Local /data only here; BACKUP_COPY_DIR (often a NAS) is checked in the background.
+    changed = await asyncio.to_thread(tighten_permissions, settings.backup_dir)
+    if changed:
+        log.info("Made %d backup file(s)/folder(s) owner-only", len(changed))
+    try:
+        db = await Database.open(
+            settings.db_path,
+            backup_dir=settings.backup_dir,
+            startup_check=settings.db_startup_check,
+        )
+    except DatabaseCorrupt as exc:
+        log.error(
+            "Not starting: the database %s is damaged (%s). Nothing was changed. Stop the "
+            "stack and restore the newest verified backup from %s with `python -m "
+            "arbiter.admin restore <file>` (README: Backups & restore → Restore). "
+            "DB_STARTUP_CHECK=off skips this check (only to inspect/salvage).",
+            settings.db_path,
+            exc,
+            settings.backup_dir,
+        )
+        return EXIT_CORRUPT
     except BackupError as exc:
         log.error(
             "Not starting: %s. The database was NOT migrated. Backup dir: %s (must be writable "
@@ -129,11 +205,30 @@ async def _run_locked(settings: Settings) -> int:
         log.error("Cannot open database at %s: %s", settings.db_path, exc)
         return EXIT_STORAGE
     bot = ArbiterBot(settings, db)
+    if settings.backup_copy_path is not None:
+        bot.spawn(
+            tighten_copy_dir(settings.backup_copy_path, settings.arbiter_instance),
+            "copy-dir-perms",
+        )
     loop = asyncio.get_running_loop()
     install_signal_handlers(loop, bot)
+    clean = False
     try:
+        delay = await crash_backoff(db, time.time())
+        if delay:
+            log.warning(
+                "Restarted after %d unclean exits in %d min: waiting %.0fs before connecting "
+                "to Discord (crash-loop guard)",
+                CRASH_THRESHOLD,
+                CRASH_WINDOW // 60,
+                delay,
+            )
+            if await wait_unless_closed(bot, delay):
+                clean = True
+                return 0
         async with bot:
             await bot.start(settings.discord_token.get_secret_value())
+        clean = True
     except discord.LoginFailure:
         log.error("Discord rejected DISCORD_TOKEN (login failed). Check the bot token in .env.")
         return EXIT_AUTH
@@ -146,6 +241,8 @@ async def _run_locked(settings: Settings) -> int:
     finally:
         if not bot.is_closed():
             await bot.close()
+        if clean:
+            await mark_clean_exit(db)
         await db.close()
         remove_signal_handlers(loop)
         remove_heartbeat(settings)

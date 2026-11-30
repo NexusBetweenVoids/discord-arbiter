@@ -27,6 +27,8 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -161,6 +163,102 @@ def make_private(path: str | Path, *, sidecars: bool = False) -> None:
         with contextlib.suppress(OSError):
             if p.exists() and (p.stat().st_mode & 0o777) != PRIVATE_MODE:
                 os.chmod(p, PRIVATE_MODE)
+
+
+PRIVATE_DIR_MODE = 0o700
+
+
+def tighten_permissions(
+    backup_dir: Path, copy_dir: Path | None = None, instance: str = "arbiter"
+) -> list[Path]:
+    """Startup, best effort: backups written before round 10 may still be 644 in a 755
+    folder. ``backup_dir`` becomes 700 and every ``*.sqlite3`` in it and in
+    ``copy_dir/instance`` 600. Symlinks and files we don't own are left alone (OSError is
+    ignored). Returns the paths changed."""
+    changed: list[Path] = []
+
+    def fix(p: Path, mode: int) -> None:
+        with contextlib.suppress(OSError):
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o777) == mode:
+                return
+            os.chmod(p, mode)
+            changed.append(p)
+
+    backup_dir = Path(backup_dir)
+    if backup_dir.is_dir():
+        fix(backup_dir, PRIVATE_DIR_MODE)
+    dirs = [backup_dir] + ([Path(copy_dir) / instance] if copy_dir is not None else [])
+    for d in dirs:
+        with contextlib.suppress(OSError):
+            if not d.is_dir():
+                continue
+            for f in d.glob("*.sqlite3"):
+                fix(f, PRIVATE_MODE)
+    return changed
+
+
+COPY_DIR_PERMS_TIMEOUT = 30.0
+
+
+async def tighten_copy_dir(
+    copy_dir: Path, instance: str, wait: float = COPY_DIR_PERMS_TIMEOUT
+) -> list[Path] | None:
+    """:func:`tighten_permissions` for ``copy_dir/instance`` (often a NAS mount) in a daemon
+    thread, waited for at most ``wait`` s: a stuck mount can neither block startup nor
+    keep the process from exiting. Logs only when a mode actually changed. None on timeout."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[list[Path]] = loop.create_future()
+
+    def work() -> None:
+        try:
+            res: list[Path] | BaseException = _tighten_files(Path(copy_dir) / instance)
+        except BaseException as exc:  # noqa: BLE001 - handed to the loop
+            res = exc
+        with contextlib.suppress(RuntimeError):  # loop already closed
+            loop.call_soon_threadsafe(_settle, fut, res)
+
+    threading.Thread(target=work, name="copy-dir-perms", daemon=True).start()
+    try:
+        changed = await asyncio.wait_for(asyncio.shield(fut), wait)
+    except TimeoutError:
+        log.warning(
+            "BACKUP_COPY_DIR %s: permission check still running after %.0fs (stuck mount?); "
+            "not waiting for it",
+            copy_dir,
+            wait,
+        )
+        return None
+    except Exception as exc:  # noqa: BLE001 - best effort
+        log.warning("BACKUP_COPY_DIR %s: permission check failed: %s", copy_dir, exc)
+        return None
+    if changed:
+        log.info("Made %d backup copy file(s) in %s owner-only", len(changed), copy_dir)
+    return changed
+
+
+def _settle(fut: asyncio.Future[list[Path]], res: object) -> None:
+    if fut.done():
+        return
+    if isinstance(res, BaseException):
+        fut.set_exception(res)
+    else:
+        fut.set_result(res)  # type: ignore[arg-type]
+
+
+def _tighten_files(d: Path) -> list[Path]:
+    changed: list[Path] = []
+    with contextlib.suppress(OSError):
+        if not d.is_dir():
+            return changed
+        for f in d.glob("*.sqlite3"):
+            with contextlib.suppress(OSError):
+                st = f.lstat()
+                if stat.S_ISLNK(st.st_mode) or (st.st_mode & 0o777) == PRIVATE_MODE:
+                    continue
+                os.chmod(f, PRIVATE_MODE)
+                changed.append(f)
+    return changed
 
 
 TEMP_SUFFIXES = ("", "-journal", "-wal", "-shm")

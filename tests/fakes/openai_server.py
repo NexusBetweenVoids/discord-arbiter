@@ -21,6 +21,12 @@ Run standalone:
 Supports ``stream: true`` (SSE) and optional ``delay`` (seconds), ``finish_reason`` (e.g.
 "length") and ``usage`` (a usage object, also sent as a final chunk when the request asks
 for ``stream_options.include_usage``) per rule.
+
+Fault injection (round 12), per rule: ``model`` (regex the request's model must match),
+``status`` + ``headers`` (e.g. ``{"Retry-After": "2"}``), ``garbage: true`` (HTTP 200 with a
+non-JSON body), ``keepalive: true`` (never answers: SSE ``: OPENROUTER PROCESSING`` comments,
+or whitespace for non-streaming requests, every ``keepalive_interval`` s) and ``drop_after: n``
+(stream n chunks, then abort the connection).
 """
 
 from __future__ import annotations
@@ -77,6 +83,9 @@ class FakeOpenAIServer:
         text = "\n".join(str(m.get("content", "")) for m in body.get("messages", []))
         for i, rule in enumerate(self.rules):
             pat = rule.get("match")
+            model_pat = rule.get("model")
+            if model_pat is not None and not re.search(model_pat, str(body.get("model", ""))):
+                continue
             if pat is None or re.search(pat, text, re.DOTALL):
                 if rule.get("once"):
                     self.rules.pop(i)
@@ -89,8 +98,16 @@ class FakeOpenAIServer:
         rule = self.pick(body)
         if rule.get("status"):
             return web.json_response(
-                {"error": {"message": rule.get("response", "error")}}, status=int(rule["status"])
+                {"error": {"message": rule.get("response", "error")}},
+                status=int(rule["status"]),
+                headers=rule.get("headers"),
             )
+        if rule.get("garbage"):
+            return web.Response(
+                text="<html>502 Bad Gateway</html>", content_type="application/json"
+            )
+        if rule.get("keepalive"):
+            return await self._keepalive(request, body, float(rule.get("keepalive_interval", 0.1)))
         if rule.get("delay"):
             await asyncio.sleep(float(rule["delay"]))
         content = str(rule.get("response", DEFAULT_RESPONSE))
@@ -119,7 +136,12 @@ class FakeOpenAIServer:
         await resp.prepare(request)
         chunk_size = int(rule.get("chunk", 8))
         chunk_delay = float(rule.get("chunk_delay", 0))
-        for i in range(0, len(content), chunk_size):
+        drop_after = rule.get("drop_after")
+        for n, i in enumerate(range(0, len(content), chunk_size)):
+            if drop_after is not None and n >= int(drop_after):
+                assert request.transport is not None  # noqa: S101
+                request.transport.abort()  # connection reset mid-stream
+                return resp
             piece = content[i : i + chunk_size]
             event = {
                 "id": "chatcmpl-fake",
@@ -144,6 +166,21 @@ class FakeOpenAIServer:
             await resp.write(f"data: {json.dumps(tail)}\n\n".encode())
         await resp.write(b"data: [DONE]\n\n")
         await resp.write_eof()
+        return resp
+
+    async def _keepalive(
+        self, request: web.Request, body: dict[str, Any], interval: float
+    ) -> web.StreamResponse:
+        stream = bool(body.get("stream"))
+        resp = web.StreamResponse(
+            headers={"Content-Type": "text/event-stream" if stream else "application/json"}
+        )
+        await resp.prepare(request)
+        ping = b": OPENROUTER PROCESSING\n\n" if stream else b" "
+        with contextlib.suppress(ConnectionError, RuntimeError, asyncio.CancelledError):
+            for _ in range(int(120 / interval)):  # bounded: never outlives a test run
+                await resp.write(ping)
+                await asyncio.sleep(interval)
         return resp
 
     async def models(self, request: web.Request) -> web.Response:

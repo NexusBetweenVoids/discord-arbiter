@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import math
+import random
+import sqlite3
+import sys
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,7 +24,7 @@ from arbiter import backup, commands, maintenance
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info
-from arbiter.db import Database, ImportJob
+from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, classify_sqlite_error
 from arbiter.ingest import (
     ChannelGoneError,
     HistoryImporter,
@@ -32,6 +37,7 @@ from arbiter.limits import LimitConfig, Limiter, Ticket
 from arbiter.llm import LLMClient
 from arbiter.output import NO_MENTIONS, STATUS, filter_output
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
+from arbiter.resilience import CircuitBreaker, ResilientChat
 from arbiter.summon import decide_summon
 
 log = logging.getLogger(__name__)
@@ -45,6 +51,17 @@ COUNT_CACHE_TTL = 300.0
 EDIT_MIN_INTERVAL = 1.25
 FOLLOW_UP_MEMORY = 10_000
 HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / no history) per user
+COUNT_CACHE_MAX = 2048
+# Supervised background loops (heartbeat, backup/maintenance, importer) are restarted after a
+# crash with exponential backoff; a loop that ran this long resets the backoff.
+SUPERVISOR_BASE_DELAY = 2.0
+SUPERVISOR_MAX_DELAY = 300.0
+SUPERVISOR_HEALTHY_AFTER = 600.0
+# Event-handler errors of the same kind (e.g. "disk full" on every message) log one line at
+# most this often instead of a traceback per event.
+EVENT_ERROR_LOG_INTERVAL = 300.0
+META_COMMANDS_HASH = "commands_synced"
+COMMAND_SYNC_MAX_AGE = 86400.0
 # Results that are refusals/errors, not answers: on a public slash command only the invoker
 # sees them (a mention summon has no private channel and replies as usual).
 PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
@@ -182,6 +199,36 @@ async def keep_typing(channel: Any) -> None:
         log.debug("typing indicator failed: %s", getattr(exc, "status", exc))
 
 
+async def supervise(
+    factory: Callable[[], Coroutine[Any, Any, Any]],
+    name: str,
+    *,
+    sleep: Callable[[float], Coroutine[Any, Any, Any]] = asyncio.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    base: float = SUPERVISOR_BASE_DELAY,
+    cap: float = SUPERVISOR_MAX_DELAY,
+    healthy_after: float = SUPERVISOR_HEALTHY_AFTER,
+) -> None:
+    """Run ``factory()`` forever: restart it after an exception or return, with jittered
+    exponential backoff (reset once a run lasted ``healthy_after`` s). Cancellation ends it."""
+    failures = 0
+    while True:
+        started = clock()
+        try:
+            await factory()
+            log.error("background loop %s returned unexpectedly; restarting", name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("background loop %s crashed; restarting", name)
+        if clock() - started >= healthy_after:
+            failures = 0
+        failures += 1
+        delay = min(cap, base * 2 ** (failures - 1)) * (0.5 + random.random() / 2)  # noqa: S311
+        log.info("restarting %s in %.0fs (crash #%d)", name, delay, failures)
+        await sleep(delay)
+
+
 class ArbiterBot(discord.Client):
     def __init__(self, settings: Settings, db: Database) -> None:
         # Voice is out of scope (SPEC §14): silence discord.py's missing-voice-deps warnings.
@@ -196,13 +243,16 @@ class ArbiterBot(discord.Client):
         self.db = db
         self.tree = app_commands.CommandTree(self)
         self.aliases = AliasStore(db)
+        reasoning = settings.reasoning
         self.arbiter_llm = LLMClient(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key.get_secret_value(),
             model=settings.llm_model,
             timeout=settings.llm_timeout_seconds,
             provider_prefs=settings.provider_prefs,
-            reasoning=settings.reasoning,
+            reasoning=reasoning,
+            max_retries=0,  # arbiter.resilience retries (bounded, jittered, Retry-After)
+            deadline=settings.llm_deadline_seconds or None,
         )
         same_endpoint = (
             settings.effective_selector_base_url == settings.llm_base_url
@@ -217,10 +267,56 @@ class ArbiterBot(discord.Client):
             api_key=settings.effective_selector_api_key.get_secret_value(),
             model=settings.effective_selector_model,
             timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
-            provider_prefs=settings.provider_prefs,
-            reasoning=settings.reasoning,
+            **settings.endpoint_params(settings.effective_selector_base_url),
             client=self.arbiter_llm.client if same_endpoint else None,
             max_retries=0,
+            deadline=settings.selector_deadline,
+        )
+        self.fallback_llm: LLMClient | None = None
+        if settings.llm_fallback_model:
+            fb_same = (
+                settings.effective_fallback_base_url == settings.llm_base_url
+                and settings.effective_fallback_api_key.get_secret_value()
+                == settings.llm_api_key.get_secret_value()
+            )
+            self.fallback_llm = LLMClient(
+                base_url=settings.effective_fallback_base_url,
+                api_key=settings.effective_fallback_api_key.get_secret_value(),
+                model=settings.llm_fallback_model,
+                timeout=settings.llm_timeout_seconds,
+                **settings.endpoint_params(
+                    settings.effective_fallback_base_url, settings.llm_fallback_reasoning
+                ),
+                client=self.arbiter_llm.client if fb_same else None,
+                max_retries=0,
+                deadline=settings.llm_deadline_seconds or None,
+            )
+
+        def breaker(name: str) -> CircuitBreaker:
+            return CircuitBreaker(
+                settings.llm_breaker_threshold,
+                settings.llm_breaker_window_seconds,
+                settings.llm_breaker_cooldown_seconds,
+                name=name,
+            )
+
+        arbiter_breaker = breaker("arbiter")
+        # Same endpoint and model: one provider, one breaker (selector failures count too).
+        shared = same_endpoint and settings.effective_selector_model == settings.llm_model
+        self.arbiter_chat = ResilientChat(
+            self.arbiter_llm,
+            fallback=self.fallback_llm,
+            breaker=arbiter_breaker,
+            fallback_breaker=breaker("fallback") if self.fallback_llm is not None else None,
+            retries=1,
+            name="arbiter",
+        )
+        # The selector has no fallback model: it falls back to the recent window as before.
+        self.selector_chat = ResilientChat(
+            self.selector_llm,
+            breaker=arbiter_breaker if shared else breaker("selector"),
+            retries=0,
+            name="selector",
         )
         self.pipeline = Pipeline(
             db,
@@ -234,8 +330,8 @@ class ArbiterBot(discord.Client):
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
             ),
-            selector=self.selector_llm,
-            arbiter=self.arbiter_llm,
+            selector=self.selector_chat,
+            arbiter=self.arbiter_chat,
             aliases=self.aliases,
         )
         self.limiter = Limiter(
@@ -266,6 +362,10 @@ class ArbiterBot(discord.Client):
         self._hints: OrderedDict[tuple[str, int, int], float] = OrderedDict()
         # Roots of a /watch whose thread import jobs are still being created.
         self._enumerating: set[int] = set()
+        self._sync_task: asyncio.Task[Any] | None = None
+        self._sync_again = False
+        self._event_errors: dict[str, float] = {}
+        self._heartbeat_failing = False
         commands.register(self)
 
     # ------------------------------------------------------------------ tasks
@@ -284,24 +384,78 @@ class ArbiterBot(discord.Client):
         if exc is not None:
             log.error("background task %s failed", task.get_name(), exc_info=exc)
 
+    def spawn_supervised(
+        self, factory: Callable[[], Coroutine[Any, Any, Any]], name: str
+    ) -> asyncio.Task[Any]:
+        """A long-lived loop that must never silently die: restarted after a crash (or an
+        unexpected return) with exponential backoff + jitter; cancelled cleanly on close."""
+        return self.spawn(supervise(factory, name), name)
+
     # ------------------------------------------------------------------ lifecycle
     async def setup_hook(self) -> None:
         # Runs after login: our user id is known before any history is imported, so past
         # summons in imported history are recognised and kept out of context windows.
         if self.user is not None:
             self.ingestor.bot_user_id = self.user.id
-        if self.settings.dev_guild_id:
-            guild = discord.Object(self.settings.dev_guild_id)
-            self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-            log.info("Synced %d commands to dev guild %s", len(synced), self.settings.dev_guild_id)
-        else:
-            synced = await self.tree.sync()
-            log.info("Synced %d global commands", len(synced))
-        self.spawn(self._heartbeat_loop(), "heartbeat")
-        self.spawn(self._backup_loop(), "backup")
-        self.spawn(self.importer.run_forever(), "importer")
+        await self.sync_commands()
+        self.spawn_supervised(self._heartbeat_loop, "heartbeat")
+        self.spawn_supervised(self._backup_loop, "backup")
+        self.spawn_supervised(self.importer.run_forever, "importer")
         self.spawn(self.warm_up_llm(), "llm-warm-up")
+
+    def commands_hash(self) -> str:
+        version, commit = build_info()
+        state = {
+            "application_id": self.application_id,  # another bot token/app: sync again
+            "guild": self.settings.dev_guild_id,
+            "version": version,  # an older/newer build always syncs once
+            "commit": commit,
+            "commands": [c.to_dict(self.tree) for c in self.tree.get_commands()],
+        }
+        raw = json.dumps(state, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+    async def sync_commands(self) -> bool:
+        """Register the slash commands — only when they changed (or once a day): a crash loop
+        must not hammer Discord's command endpoint on every restart. A failed sync is logged
+        and the bot keeps running with the commands registered last time."""
+        digest = self.commands_hash()
+        try:
+            raw = await self.db.get_meta(META_COMMANDS_HASH)
+            prev = json.loads(raw) if raw else None
+        except Exception:  # noqa: BLE001 - unreadable state: just sync
+            prev = None
+        now = time.time()
+        if (
+            not self.settings.force_command_sync
+            and isinstance(prev, dict)
+            and prev.get("hash") == digest
+            and now - float(prev.get("at", 0)) < COMMAND_SYNC_MAX_AGE
+        ):
+            log.info("Slash commands unchanged since last sync; not re-registering")
+            return False
+        try:
+            if self.settings.dev_guild_id:
+                guild = discord.Object(self.settings.dev_guild_id)
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+                log.info(
+                    "Synced %d commands to dev guild %s", len(synced), self.settings.dev_guild_id
+                )
+            else:
+                synced = await self.tree.sync()
+                log.info("Synced %d global commands", len(synced))
+        except (discord.HTTPException, OSError, TimeoutError) as exc:
+            log.error(
+                "Slash command sync failed (%s); keeping the previously registered commands",
+                getattr(exc, "status", type(exc).__name__),
+            )
+            return False
+        try:
+            await self.db.set_meta(META_COMMANDS_HASH, json.dumps({"hash": digest, "at": now}))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not record the command sync: %s", exc)
+        return True
 
     async def warm_up_llm(self) -> None:
         """Open the LLM endpoint connection(s) in the background (no tokens spent), so the
@@ -318,6 +472,8 @@ class ArbiterBot(discord.Client):
         maintenance.request_stop()  # end a running FTS merge step loop promptly
         await super().close()
         await self.selector_llm.aclose()  # no-op when it shares the arbiter's pool
+        if self.fallback_llm is not None:
+            await self.fallback_llm.aclose()
         await self.arbiter_llm.aclose()
 
     async def on_ready(self) -> None:
@@ -328,7 +484,53 @@ class ArbiterBot(discord.Client):
         self.ingestor.synced.clear()
         self.write_heartbeat()
         self.importer.wake()
-        self.spawn(self.startup_sync(), "startup-sync")
+        self.request_sync("ready")
+
+    async def on_resumed(self) -> None:
+        """Session resumed: Discord replays the missed events, but a gap-fill pass is cheap
+        (channels with nothing new need no REST call) and catches anything lost."""
+        log.info("Gateway session resumed")
+        self.write_heartbeat()
+        self.importer.wake()
+        self.request_sync("resumed")
+
+    def request_sync(self, why: str) -> None:
+        """Single-flight startup sync: a reconnect while a sync runs queues exactly one more
+        pass instead of a second concurrent one (no duplicate gap-fills/imports)."""
+        if self._sync_task is not None and not self._sync_task.done():
+            log.debug("sync already running; another pass queued (%s)", why)
+            self._sync_again = True
+            return
+        self._sync_again = False
+        self._sync_task = self.spawn(self._sync_loop(), "startup-sync")
+
+    async def _sync_loop(self) -> None:
+        while True:
+            await self.startup_sync()
+            if not self._sync_again:
+                return
+            self._sync_again = False
+
+    async def on_error(self, event_method: str, /, *args: Any, **kwargs: Any) -> None:
+        """Event handler failures: a storage problem (disk full, locked, read-only) that would
+        repeat on every message is logged as one line, rate-limited; anything else keeps
+        discord.py's full traceback."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, sqlite3.Error):
+            kind = classify_sqlite_error(exc)
+            now = time.monotonic()
+            last = self._event_errors.get(kind)
+            if last is None or now - last >= EVENT_ERROR_LOG_INTERVAL:
+                self._event_errors[kind] = now
+                log.error(
+                    "%s failed: database %s (%s) — %s",
+                    event_method,
+                    kind,
+                    exc,
+                    STORAGE_GUIDANCE.get(kind, ""),
+                )
+            return
+        log.exception("Ignoring exception in %s", event_method)
 
     def bot_role_ids_for(self, guild_id: int) -> list[int]:
         guild = self.get_guild(guild_id)
@@ -356,7 +558,13 @@ class ArbiterBot(discord.Client):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{time.time():.0f}\n")
         except OSError as exc:
-            log.warning("cannot write heartbeat file %s: %s", path, exc)
+            if not getattr(self, "_heartbeat_failing", False):  # once, not every 30 s
+                log.warning("cannot write heartbeat file %s: %s", path, exc)
+            self._heartbeat_failing = True
+            return
+        if getattr(self, "_heartbeat_failing", False):
+            log.info("heartbeat file %s writable again", path)
+            self._heartbeat_failing = False
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -998,7 +1206,8 @@ class ArbiterBot(discord.Client):
         notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
         if not notice_ids:
             return  # already announced, or a background (startup/thread) import
-        await self.db.clear_import_notice(root_id)  # persist: announce once
+        if not await self.db.clear_import_notice(root_id):  # persist: announce once
+            return  # another announcer (e.g. a resume's sync) claimed it meanwhile
         text = import_notice(total, oldest, self.settings.tz)
         log.info("Import finished for root %s: %d messages", root_id, total)
         ch = self.get_channel(min(notice_ids))
@@ -1019,6 +1228,11 @@ class ArbiterBot(discord.Client):
         if hit is not None and now - hit[0] < ttl:
             return hit[1]
         n = await self.db.count_messages(channel_id)
+        if len(self._count_cache) >= COUNT_CACHE_MAX:
+            for k in [k for k, (t, _) in self._count_cache.items() if now - t >= ttl]:
+                del self._count_cache[k]
+            while len(self._count_cache) >= COUNT_CACHE_MAX:
+                self._count_cache.pop(next(iter(self._count_cache)))
         self._count_cache[channel_id] = (now, n)
         return n
 
@@ -1056,4 +1270,21 @@ class ArbiterBot(discord.Client):
             )
             if self.db.path != ":memory:"
             else "",
+            health_lines=self.health_lines(),
         )
+
+    def health_lines(self) -> list[str]:
+        """Degraded-mode lines for /arbiter status (empty when everything is fine)."""
+        lines = []
+        p = self.db.write_problem
+        if p is not None:
+            since = datetime.fromtimestamp(p.since, self.settings.tz).strftime("%H:%M")
+            lines.append(f"⚠️ Storage: database {p.kind} — {p.count} write(s) failed since {since}")
+        line = self.arbiter_chat.health_line()
+        if line:
+            lines.append(line)
+        if self.selector_chat.breaker is not self.arbiter_chat.breaker:
+            sel = self.selector_chat.health_line()
+            if sel:
+                lines.append(sel.replace("LLM:", "Selector:", 1))
+        return lines

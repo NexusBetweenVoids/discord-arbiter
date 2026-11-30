@@ -42,6 +42,29 @@ class Settings(BaseSettings):
     # off (default: reasoning disabled), minimal|low|medium|high, a token cap, or "default".
     # Reasoning tokens count against each call's max_tokens budget.
     llm_reasoning: str = "off"
+    # --- round 12: resilience ---
+    # Hard total seconds per LLM call (keep-alives don't extend it). 0/empty = automatic:
+    # 60 s with reasoning off, 180 s with reasoning on, more for large token budgets.
+    llm_deadline_seconds: float = 0
+    # Optional fallback model for the arbiter call when the primary fails provider-side
+    # (5xx/429/timeouts/unreachable — not 400/401/403). Empty = off. Base URL / key default to
+    # LLM_BASE_URL / LLM_API_KEY.
+    llm_fallback_model: str | None = None
+    llm_fallback_base_url: str | None = None
+    llm_fallback_api_key: SecretStr | None = None
+    # Reasoning control for the fallback (same values as LLM_REASONING). Empty = inherit
+    # LLM_REASONING when the fallback is on LLM_BASE_URL or another OpenRouter URL, else none.
+    llm_fallback_reasoning: str | None = None
+    # Circuit breaker: this many consecutive provider failures within the window make calls
+    # fail fast for the cool-off (0 disables it).
+    llm_breaker_threshold: int = 5
+    llm_breaker_window_seconds: float = 120
+    llm_breaker_cooldown_seconds: float = 60
+    # Re-register slash commands on every start (normally only when they or the build changed,
+    # or once a day).
+    force_command_sync: bool = False
+    # Startup database check: quick (PRAGMA quick_check, default), full (integrity_check), off.
+    db_startup_check: str = "quick"
 
     context_window_hours: int = 24
     import_full_history: bool = True
@@ -88,12 +111,58 @@ class Settings(BaseSettings):
         "selector_model",
         "heartbeat_path",
         "backup_copy_dir",
+        "llm_fallback_model",
+        "llm_fallback_base_url",
+        "llm_fallback_api_key",
+        "llm_fallback_reasoning",
         mode="before",
     )
     @classmethod
     def _empty_is_none(cls, v: Any) -> Any:
         if isinstance(v, str) and not v.strip():
             return None
+        return v
+
+    @field_validator(
+        "llm_deadline_seconds",
+        "llm_breaker_threshold",
+        "llm_breaker_window_seconds",
+        "llm_breaker_cooldown_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _empty_resilience_is_default(cls, v: Any, info: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
+
+    @field_validator("llm_deadline_seconds", "llm_breaker_threshold")
+    @classmethod
+    def _non_negative(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError("must be >= 0")
+        return v
+
+    @field_validator("llm_breaker_window_seconds", "llm_breaker_cooldown_seconds")
+    @classmethod
+    def _positive_seconds(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("must be > 0")
+        return v
+
+    @field_validator("force_command_sync", mode="before")
+    @classmethod
+    def _empty_force_is_false(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return False
+        return v
+
+    @field_validator("db_startup_check", mode="before")
+    @classmethod
+    def _valid_startup_check(cls, v: Any) -> Any:
+        v = "quick" if v is None or not str(v).strip() else str(v).strip().lower()
+        if v not in ("quick", "full", "off"):
+            raise ValueError("DB_STARTUP_CHECK must be quick, full or off")
         return v
 
     @field_validator("backup_keep", mode="before")
@@ -162,12 +231,48 @@ class Settings(BaseSettings):
     def effective_selector_model(self) -> str:
         return self.selector_model or self.llm_model
 
-    @field_validator("llm_reasoning")
-    @classmethod
-    def _valid_reasoning(cls, v: str) -> str:
+    @property
+    def effective_fallback_base_url(self) -> str:
+        return self.llm_fallback_base_url or self.llm_base_url
+
+    @property
+    def effective_fallback_api_key(self) -> SecretStr:
+        return self.llm_fallback_api_key or self.llm_api_key
+
+    def endpoint_params(
+        self, base_url: str, reasoning_override: str | None = None
+    ) -> dict[str, Any]:
+        """LLMClient kwargs for a client on ``base_url``. OpenRouter's ``provider`` routing
+        object and ``reasoning`` parameter go to LLM_BASE_URL (configured for it) and to
+        OpenRouter URLs; another endpoint gets neither (it may reject unknown parameters)
+        unless a reasoning value is set for it explicitly."""
         from arbiter.llm import reasoning_param
 
-        reasoning_param(v)  # raises ValueError on garbage
+        native = base_url == self.llm_base_url or is_openrouter(base_url)
+        if reasoning_override is not None:
+            reasoning = reasoning_param(reasoning_override)
+        else:
+            reasoning = self.reasoning if native else None
+        return {
+            "provider_prefs": self.provider_prefs if native else {},
+            "reasoning": reasoning,
+            "reasoning_control": native or reasoning_override is not None,
+        }
+
+    @property
+    def selector_deadline(self) -> float:
+        """The selector falls back to the recent window, so it gets a short hard deadline:
+        3x its idle timeout (at least 30 s), never above the arbiter's explicit deadline."""
+        d = max(30.0, 3 * self.selector_timeout_seconds)
+        return min(d, self.llm_deadline_seconds) if self.llm_deadline_seconds else d
+
+    @field_validator("llm_reasoning", "llm_fallback_reasoning")
+    @classmethod
+    def _valid_reasoning(cls, v: str | None) -> str | None:
+        from arbiter.llm import reasoning_param
+
+        if v is not None:
+            reasoning_param(v)  # raises ValueError on garbage
         return v
 
     @property
@@ -199,6 +304,13 @@ class Settings(BaseSettings):
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
         return frozenset(int(x) for x in self.trusted_bot_ids.split(",") if x.strip())
+
+
+def is_openrouter(base_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def validate_instance(v: Any) -> str:

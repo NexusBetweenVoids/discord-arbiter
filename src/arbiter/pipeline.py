@@ -6,13 +6,13 @@ Everything here is Discord-free and testable with fake LLMs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
 import re
 import time
-from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -30,6 +30,7 @@ from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 log = logging.getLogger(__name__)
 
 CLARIFY_TTL_SECONDS = 300
+CLARIFY_MAX_PENDING = 1000  # hard bound on open clarifying questions (oldest dropped first)
 # Model budgets. Our output filter enforces the visible length (≤600 chars), so these only need
 # to be generous enough that reasoning tokens / a JSON header never truncate an answer.
 ARBITER_MAX_TOKENS = 1200
@@ -613,9 +614,14 @@ class ClarifyRegistry:
 
     def register(self, channel_id: int, user_id: int, bot_message_id: int, text: str) -> None:
         self._gc()
+        while len(self._pending) >= CLARIFY_MAX_PENDING:
+            self._pending.pop(next(iter(self._pending)))  # insertion order: oldest first
         self._pending[bot_message_id] = PendingClarify(
             channel_id, user_id, bot_message_id, text, self.clock() + CLARIFY_TTL_SECONDS
         )
+
+    def __len__(self) -> int:
+        return len(self._pending)
 
     def peek(self, channel_id: int, user_id: int, reply_to_id: int | None) -> PendingClarify | None:
         if reply_to_id is None:
@@ -640,6 +646,33 @@ class ClarifyRegistry:
         now = self.clock()
         for k in [k for k, v in self._pending.items() if v.expires_at < now]:
             del self._pending[k]
+
+
+class KeyedLocks:
+    """One asyncio.Lock per key, dropped again when nobody holds or waits for it: a plain
+    ``defaultdict(asyncio.Lock)`` keeps one lock per channel ever summoned in, forever."""
+
+    def __init__(self) -> None:
+        self._locks: dict[int, tuple[asyncio.Lock, int]] = {}
+
+    def __len__(self) -> int:
+        return len(self._locks)
+
+    @contextlib.asynccontextmanager
+    async def hold(self, key: int) -> AsyncIterator[None]:
+        lock, users = self._locks.get(key, (None, 0))
+        if lock is None:
+            lock = asyncio.Lock()
+        self._locks[key] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock_now, users_now = self._locks[key]
+            if users_now <= 1:
+                del self._locks[key]
+            else:
+                self._locks[key] = (lock_now, users_now - 1)
 
 
 def continue_clarified(original: str, reply: str) -> str:
@@ -822,8 +855,8 @@ class Pipeline:
         self.clock = clock
         self.monotonic = monotonic
         self.clarify = ClarifyRegistry(clock)
-        self._appeal_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._verdict_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._appeal_locks = KeyedLocks()
+        self._verdict_locks = KeyedLocks()
 
     # ----------------------------------------------------------------- shared helpers
     async def load_window(self, channel_id: int) -> list[StoredMessage]:
@@ -1400,7 +1433,7 @@ class Pipeline:
             if hdr_ids:
                 based_ids = hdr_ids
         based = [m for m in selected if m.id in set(based_ids)]
-        async with self._verdict_locks[req.channel_id]:
+        async with self._verdict_locks.hold(req.channel_id):
             # A concurrent summon on the same message set may have ruled while this one was
             # generating: return its verdict instead of a re-roll (SPEC §4.4, no re-rolls).
             if not no_cache:
@@ -1447,7 +1480,7 @@ class Pipeline:
     ) -> PipelineResult:
         # One appeal at a time per channel: the first ruling is final, so a concurrent appeal
         # by the other party must see it instead of producing a second, contradicting one.
-        async with self._appeal_locks[channel_id]:
+        async with self._appeal_locks.hold(channel_id):
             return await self._appeal(guild_id, channel_id, user_id, user_name, argument, progress)
 
     async def _appeal(
