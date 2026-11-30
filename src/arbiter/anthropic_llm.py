@@ -13,7 +13,7 @@ Request shape (per call):
 * ``system`` = the stable prompt as the first block with ``cache_control: ephemeral`` (prompt
   caching is a prefix match, so it holds no per-server data), then the server's personality
   fragment as a second, uncached block. The chat window goes in ``messages``.
-* Opus 5.5 and Sonnet 5.5 opt in to the server-side refusal fallback
+* Opus 5.5, Sonnet 5.5 and Fable 5.2 / 5.1 opt in to the server-side refusal fallback
   (``fallbacks="default"`` under the ``server-side-fallback-2026-07-01`` beta); Haiku 5.5 has
   none, so its requests use the plain Messages API.
 
@@ -63,9 +63,12 @@ DEFAULT_EFFORT: Final = "low"  # chat bot: latency matters; "medium" is better b
 LOWEST_EFFORT: Final = "low"
 
 FALLBACK_BETA: Final = "server-side-fallback-2026-07-01"
-# Models that take the server-side refusal fallback. Haiku 5.5 has none (a list is a 400 and
-# "default" does nothing), so it is left out on purpose.
-SERVER_FALLBACK_MODELS: Final = frozenset({"claude-opus-5-5", "claude-sonnet-5-5"})
+# Models that take the server-side refusal fallback (whole ids: "claude-fable-5" is a prefix of
+# the 5.1 / 5.2 ids). Haiku 5.5 has none (a list is a 400 and "default" does nothing), so it is
+# left out on purpose.
+SERVER_FALLBACK_MODELS: Final = frozenset(
+    {"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
+)
 
 # Thinking counts toward max_tokens even when its text isn't returned: each call gets this much
 # on top of the caller's answer budget, so a short reply isn't cut off by its own thinking.
@@ -121,6 +124,9 @@ PRICES: Final[dict[str, Price]] = {
     "claude-sonnet-5-5": Price(2.0, 10.0, 0.10),
     # Haiku 5.5: cache reads 0.1x input; prompts over 100K tokens use the $0.50 / $2.50 card.
     "claude-haiku-5-5": Price(0.10, 0.50, 0.01, 100_000, 0.50, 2.50),
+    # Fable: cache reads 0.025x input.
+    "claude-fable-5-2": Price(8.0, 40.0, 0.20),
+    "claude-fable-5-1": Price(10.0, 50.0, 0.25),
 }
 
 

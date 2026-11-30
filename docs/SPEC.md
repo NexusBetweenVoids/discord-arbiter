@@ -179,12 +179,12 @@ tested against `src/arbiter/config.py`. Groups:
   selector and resilience layer are provider-agnostic. `openrouter` uses the `openai` SDK
   against `LLM_BASE_URL`. `anthropic` uses the official `anthropic` SDK (`AsyncAnthropic`,
   `max_retries=0`) against the Messages API: model `claude-opus-5-5` by default
-  (`claude-sonnet-5-5`, `claude-haiku-5-5` also priced), explicit `output_config.effort`
+  (`claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-fable-5-1` also priced), explicit `output_config.effort`
   (default `low`), no sampling parameters, no `thinking` field (adaptive thinking can't be
   disabled on these models; thinking blocks are ignored, only text deltas stream), system prompt
   as a cached block (`cache_control: ephemeral`) followed by the uncached personality fragment,
   server-side refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`)
-  on Opus/Sonnet 5.5 only, `max_tokens` = answer budget + 2048 thinking headroom.
+  on Opus/Sonnet 5.5 and Fable 5.2/5.1 only, `max_tokens` = answer budget + 2048 thinking headroom.
   `stop_reason: max_tokens` takes the truncation path; `refusal` is a one-line error (not a
   provider failure: no breaker count, no retry, no fallback). Cost comes from `usage` and a
   price table (per-attempt `usage.iterations` when a server-side fallback ran); unknown model →

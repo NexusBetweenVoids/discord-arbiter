@@ -48,7 +48,8 @@ one that has the setting, and no data migration.
 2. In Dockhand (environment "home", stack `discord-arbiter`) add `ANTHROPIC_API_KEY` as a
    **secret** stack variable. Don't paste it anywhere else.
 3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-5`; or `claude-sonnet-5-5` /
-   `claude-haiku-5-5`; empty = `claude-opus-5-5`). Clear `SELECTOR_MODEL` and
+   `claude-haiku-5-5`, or `claude-fable-5-2` at $8 / $40 per M tokens, which needs 30-day data
+   retention on the account; empty = `claude-opus-5-5`). Clear `SELECTOR_MODEL` and
    `LLM_FALLBACK_MODEL` if they hold OpenRouter ids (`vendor/model`), or set them to Claude
    models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-5`):
    an OpenRouter-style id with `anthropic` stops the bot with exit 2. Optional: `LLM_EFFORT`
