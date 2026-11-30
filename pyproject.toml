@@ -23,6 +23,9 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
     "pip-audit>=2.7",
+    "pytest-cov>=7.1.0",
+    "hypothesis>=6.170.24",
+    "pytest-xdist>=3.8.0",
 ]
 
 [build-system]
@@ -56,3 +59,29 @@ markers = [
     "integration: live tests against the real bot on the test server (skipped unless ARBITER_TEST_* is set)",
 ]
 filterwarnings = ["ignore:'audioop' is deprecated:DeprecationWarning"]
+
+[tool.coverage.run]
+source = ["arbiter"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 93  # floor for CI; measured 96% at round 14
+
+# Mutation-testing spot check (not in CI), on the output filter and the usage limits:
+# `uv run --with mutmut mutmut run "arbiter.output*" "arbiter.limits*"`, then `mutmut results`.
+[tool.mutmut]
+source_paths = ["src/"]
+also_copy = [".github", "README.md", "deploy", "Dockerfile"]
+pytest_add_cli_args = ["-p", "no:xdist", "-p", "no:cacheprovider"]
+pytest_add_cli_args_test_selection = [
+    "tests/test_output.py",
+    "tests/test_limits.py",
+    "tests/test_properties.py",
+    "tests/test_round14_misc.py",
+    "tests/test_round14_mutants.py",
+    "tests/test_round10.py",
+    "tests/test_round12.py",
+    "tests/test_injection.py",
+]

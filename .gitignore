@@ -25,6 +25,10 @@ dist/
 .ruff_cache/
 .mypy_cache/
 .coverage
+.coverage.*
+coverage.xml
+.hypothesis/
+mutants/
 htmlcov/
 
 # Editors / OS

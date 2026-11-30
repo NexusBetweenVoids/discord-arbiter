@@ -62,7 +62,12 @@ def strip_invisible(text: str) -> str:
     """Remove invisible format characters (see :data:`INVISIBLE`), keeping subdivision flags."""
     if text.isascii():
         return text
-    return _INVISIBLE_OR_FLAG.sub(lambda m: m.group(1) or "", text)
+    # Until nothing changes: a ZWJ/soft hyphen shielded from ASCII by another invisible
+    # character ("un<ZWSP><ZWJ><ZWSP>trusted") only becomes strippable once that one is gone.
+    prev = None
+    while prev != text:
+        prev, text = text, _INVISIBLE_OR_FLAG.sub(lambda m: m.group(1) or "", text)
+    return text
 
 
 # What a user types can't look like our own rendering of *another* message: a line start

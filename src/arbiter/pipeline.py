@@ -493,6 +493,11 @@ def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
     if last_aliases is not None and not dangling:
         trailer["aliases"] = last_aliases
     text = "".join(out)
+    # Cutting one object out can join the text around it into another ('{{"ids":1}"ids":2}'):
+    # such an assembled object is never a real trailer, but it mustn't reach the channel.
+    while _TRAILER_OPEN.search(text):
+        _, text, cut_off = _split_trailer(text)
+        dangling = dangling or cut_off
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return (trailer or None), text, dangling
 

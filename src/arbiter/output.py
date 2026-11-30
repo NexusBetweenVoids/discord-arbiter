@@ -22,7 +22,7 @@ _CHANNEL_MENTION = re.compile(r"<#(\d{5,25})>")
 _SLASH_MENTION = re.compile(r"</([\w -]{1,64}):\d{5,25}>")
 _MASS = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 _AT_NAME = re.compile(r"(?<![\w<])@(?=[A-Za-z0-9_])")
-_HEADING = re.compile(r"(?m)^\s*(?:#{1,3}|-#)\s+")
+_HEADING = re.compile(r"(?m)^\s*(?:(?:#{1,3}|-#)\s+)+")  # also "# # x"
 # Discord turns these into invite embeds even without a scheme.
 _INVITE = re.compile(
     r"(?i)\b(?:discord(?:app)?\.com/invite|discord\.(?:gg|me|io|li)|dsc\.gg)/[\w-]+"
@@ -44,7 +44,7 @@ _MULTISPACE = re.compile(r"[ \t]{2,}")
 # A "range" whose ends are the same time ("23:51–23:51") reads as a glitch: show one time.
 _SAME_TIME_RANGE = re.compile(r"(?<![\d:])(\d{1,2}:\d{2})\s*[–—-]\s*\1(?![\d:])")
 # Status/clarify emojis are reserved for progress lines; a final answer never starts with them.
-_LEADING_STATUS = re.compile(r"^\s*(?:🔍|🔎)\ufe0f?\s*")
+_LEADING_STATUS = re.compile(r"^\s*(?:(?:🔍|🔎)\ufe0f?\s*)+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +99,7 @@ def filter_output(
     are removed. ``final`` marks a final answer, which never starts with a status emoji."""
     allowed = {_norm_url(u) for u in allowed_urls}
     names = names or {}
-    t = strip_invisible(text).replace("\r", "")
+    t = strip_invisible(text.replace("\r", ""))
     # Mentions become display names FIRST, so a name (attacker-chosen) passes every filter
     # below like model text does: a name can't smuggle a link, invite, ping or heading.
     t = _USER_MENTION.sub(lambda m: strip_invisible(names.get(int(m.group(1)), "someone")), t)
@@ -112,30 +112,7 @@ def filter_output(
         return label
 
     t = _MASKED_LINK.sub(_masked, t)
-    t = _ANGLE_URL.sub(lambda m: m.group(1), t)
-
-    def _url(m: re.Match[str]) -> str:
-        raw = m.group(0)
-        core = raw.rstrip(TRAILING_PUNCT)
-        tail = raw[len(core) :]
-        return (core if _norm_url(core) in allowed else "[link removed]") + tail
-
-    t = _URL.sub(_url, t)
-    bare_allowed = {_SCHEME.sub("", u) for u in allowed}
-    t = _INVITE.sub(
-        lambda m: (
-            m.group(0)
-            if _SCHEME.sub("", _norm_url(m.group(0))) in bare_allowed
-            else "[link removed]"
-        ),
-        t,
-    )
-    t = _USER_MENTION.sub("someone", t)  # a name that itself contained a mention
-    t = _ROLE_MENTION.sub("a role", t)
-    t = _CHANNEL_MENTION.sub("a channel", t)
-    t = _SLASH_MENTION.sub(lambda m: f"/{m.group(1)}", t)
-    t = _MASS.sub(lambda m: m.group(1), t)
-    t = _AT_NAME.sub("", t)
+    t = _strip_links_and_pings(t, allowed)
     t = _HEADING.sub("", t)
     ids = {str(i).lstrip("#") for i in internal_ids}
     if ids:
@@ -143,6 +120,9 @@ def filter_output(
     t = _SAME_TIME_RANGE.sub(r"\1", t)
     if final:
         t = _LEADING_STATUS.sub("", t, count=1)
+    # Removing ids/headings (and the spacing fixes after them) can join fragments into a new
+    # link, ping or heading ("http #1://evil.com" -> "http://evil.com"): filter once more.
+    t = _HEADING.sub("", _strip_links_and_pings(strip_invisible(t), allowed))
 
     lines = [ln.rstrip() for ln in t.split("\n")]
     lines = [ln for ln in lines if ln.strip()]
@@ -151,6 +131,37 @@ def filter_output(
     if len(out) > limits.max_chars:
         out = out[: limits.max_chars - 1].rstrip() + "…"
     return out
+
+
+def _strip_links_and_pings(text: str, allowed: set[str]) -> str:
+    """Foreign links/invites -> "[link removed]"; mentions and @everyone/@here -> plain words.
+    Repeated until nothing changes: removing one "@" may expose the next ("@@@everyone").
+    Terminates: every change removes a "<", "@", "#" or a link."""
+    bare_allowed = {_SCHEME.sub("", u) for u in allowed}
+
+    def _url(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        core = raw.rstrip(TRAILING_PUNCT)
+        tail = raw[len(core) :]
+        return (core if _norm_url(core) in allowed else "[link removed]") + tail
+
+    def _invite(m: re.Match[str]) -> str:
+        bare = _SCHEME.sub("", _norm_url(m.group(0)))
+        return m.group(0) if bare in bare_allowed else "[link removed]"
+
+    t, prev = text, None
+    while prev != t:
+        prev = t
+        t = _ANGLE_URL.sub(lambda m: m.group(1), t)
+        t = _URL.sub(_url, t)
+        t = _INVITE.sub(_invite, t)
+        t = _USER_MENTION.sub("someone", t)  # also a name that itself contained a mention
+        t = _ROLE_MENTION.sub("a role", t)
+        t = _CHANNEL_MENTION.sub("a channel", t)
+        t = _SLASH_MENTION.sub(lambda m: f"/{m.group(1)}", t)
+        t = _MASS.sub(lambda m: m.group(1), t)
+        t = _AT_NAME.sub("", t)
+    return t
 
 
 def strip_internal_ids(text: str, ids: set[str]) -> str:

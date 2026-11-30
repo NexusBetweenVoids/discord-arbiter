@@ -70,6 +70,8 @@ class Limiter:
         self._user_last: dict[tuple[int, int], float] = {}
         self._channel_last: dict[int, float] = {}
         self._inflight: dict[int, int] = defaultdict(int)
+        self._prune_at = PRUNE_AT
+        self._prune_after = -math.inf
 
     async def daily_cap(self, guild_id: int) -> int:
         _, override = await self.db.get_guild_settings(guild_id)
@@ -102,12 +104,17 @@ class Limiter:
         """Expired cooldown stamps can't refuse anything: drop them once the maps grow (an
         unbounded dict per user ever seen otherwise). A stamp is kept for twice the longest
         cooldown so ``finish`` can still restore a previous one."""
-        if len(self._user_last) + len(self._channel_last) < PRUNE_AT:
+        size = len(self._user_last) + len(self._channel_last)
+        if size < PRUNE_AT or (size < self._prune_at and now < self._prune_after):
             return
         keep = 2 * max(self.cfg.user_cooldown, self.cfg.channel_cooldown, 1)
         for d in (self._user_last, self._channel_last):
             for k in [k for k, t in d.items() if now - t > keep]:
                 del d[k]
+        # Mostly live stamps (a burst of many users): scan again once the maps doubled or the
+        # surviving stamps can have expired — not on every claim (each one O(n) during a burst).
+        self._prune_at = 2 * (len(self._user_last) + len(self._channel_last))
+        self._prune_after = now + keep
 
     async def acquire(
         self, guild_id: int, channel_id: int, user_id: int, *, exempt: bool = False
