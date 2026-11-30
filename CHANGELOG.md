@@ -8,13 +8,39 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Anthropic provider and a less cringe personality — 2026-11-30
+
+#### Added
+- `LLM_PROVIDER=openrouter|anthropic` (default `openrouter`: nothing changes until it is
+  flipped). `anthropic` calls the Anthropic Messages API through the official `anthropic` SDK
+  (`AsyncAnthropic`, SDK retries off) with `ANTHROPIC_API_KEY`; `LLM_MODEL` defaults to
+  `claude-opus-5-5` there (`claude-sonnet-5-5`, `claude-haiku-5-5` also supported and priced).
+  New `LLM_EFFORT` (`low`) and `SELECTOR_EFFORT` (empty = `LLM_EFFORT`) set
+  `output_config.effort`; no sampling parameters and no `thinking` field are sent. The stable
+  system prompt is a cached block, the personality fragment follows it uncached; `cached_tokens`
+  in the summon line counts cache reads. Opus/Sonnet 5.5 opt in to the server-side refusal
+  fallback. A refusal is a one-line error (`error:llm_refused`); `max_tokens` takes the existing
+  truncation path. Cost is computed from token usage with a price table, so `/arbiter status`
+  and the daily metrics keep their cost figures. Retries, deadlines, the circuit breaker and
+  `LLM_FALLBACK_MODEL` behave the same for both providers. Runbook: how to switch and roll back.
+
+#### Changed
+- `LLM_API_KEY` is required only with `LLM_PROVIDER=openrouter`; `LLM_MODEL` defaults to empty
+  (= the provider's default model; compose no longer pins the DeepSeek id). A missing provider
+  key or an OpenRouter-style model id with `anthropic` stops the bot at start (exit 2).
+- Personalities `spicy`/`roast`/`based`: no more forced gamer slang list. The voice is a sharp,
+  dry-witted friend in the group chat — humour from what people actually said, deadpan
+  understatement and precise burns, slang only when mirroring the chat, no emoji spam, never
+  explaining the joke. Confidence, swearing, the roast and the based wink are unchanged;
+  `neutral` is byte-identical.
+
 ### Personality — 2026-11-30
 
 #### Added
 - `/arbiter personality [neutral|spicy|roast|based]` (Manage Server; no option shows the
   current one) sets the tone of every reply in the server, stored in `meta` (no schema change).
   `PERSONALITY_DEFAULT` (`neutral`) applies to servers that never chose. `neutral` keeps the
-  prompts byte-identical; `spicy` is blunt gamer banter; `roast` adds a roast of the loser;
+  prompts byte-identical; `spicy` is blunt banter; `roast` adds a roast of the loser;
   both still pick the evidence-backed winner. `based` may rule on vibes over facts and must say
   so in the verdict ("factually wrong, spiritually correct"). All keep the functional rules (no
   pings, header/trailer format, length caps) and the output filter; content safety is left to

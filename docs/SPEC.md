@@ -109,7 +109,7 @@ Each has one switch; no schema change (state lives in `meta`).
 | Reaction summon | `REACTION_SUMMON` (`false`), `REACTION_SUMMON_EMOJI` (`⚖️`) | The first ⚖️ on a message in a watched channel summons a judgement anchored there (same rules as a bare `@Arbiter` reply); adds the non-privileged Guild Message Reactions intent |
 | Welcome | `WELCOME_MESSAGE` (`false`) | One ≤4-line, ping-free message per server, on join or first `/watch` |
 | Evidence links | `EVIDENCE_LINKS` (`false`) | One code-built jump link to the deciding message under a new verdict (never a model-written URL) |
-| Personality | `/arbiter personality [neutral\|spicy\|roast\|based]` per server (Manage Server; no option = view); `PERSONALITY_DEFAULT` (`neutral`) | Tone of every user-facing reply (verdict, answer, tl;dr, summary, clarify, appeal, recall, Why? reason), as a fragment appended **last** to the arbiter system prompt (stable shared prefix; selector and recall planner untouched). `neutral` appends nothing (byte-identical prompts). `spicy`: blunt gamer banter, slang, swearing, no hedging; `roast`: spicy + harsh roast of the loser and a closing roast line; both keep the evidence-based winner. `based`: roast's tone and may pick the more based/funny/contrarian side even when factually wrong, but the verdict must say so in character ("(factually wrong, spiritually correct)"). All keep the functional rules (no @mentions, header/trailer format, length caps; the output filter is unchanged). The fragments are about tone and winner selection only: content safety is left to the model provider and Discord's moderation (owner decision 2026-11-30) |
+| Personality | `/arbiter personality [neutral\|spicy\|roast\|based]` per server (Manage Server; no option = view); `PERSONALITY_DEFAULT` (`neutral`) | Tone of every user-facing reply (verdict, answer, tl;dr, summary, clarify, appeal, recall, Why? reason), as a fragment appended **last** to the arbiter system prompt (stable shared prefix; selector and recall planner untouched). `neutral` appends nothing (byte-identical prompts). `spicy`: a sharp, dry-witted friend in the group chat — confident, no hedging, swearing fine, humour from specifics in the chat, deadpan understatement and precise burns, no memes/catchphrases/forced slang (slang only mirroring the chat's own words), no emoji spam, never explains the joke; `roast`: spicy + harsh roast of the loser and a closing roast line; both keep the evidence-based winner. `based`: roast's tone and may pick the more based/funny/contrarian side even when factually wrong, but the verdict must say so in character ("(factually wrong, spiritually correct)"). All keep the functional rules (no @mentions, header/trailer format, length caps; the output filter is unchanged). The fragments are about tone and winner selection only: content safety is left to the model provider and Discord's moderation (owner decision 2026-11-30) |
 | Verdict buttons | `VERDICT_BUTTONS` (`true`), `VERDICT_BUTTONS_HOURS` (`24`) | **Appeal** (parties only, once each, same gate as `/appeal`) and **Why?** (private stored reason, no AI call) under new verdict replies. **No button may delete, hide or dismiss a verdict**; the retired `arb:v:del:<id>` custom id on older replies only gets a private "no longer available" line and a re-drawn view |
 
 ## 4. AI pipeline
@@ -165,13 +165,30 @@ Two AI calls in total; still channel-isolated.
 ## 5. Configuration (`.env`)
 
 All settings come from the environment or a `.env` file (`.env.example` committed, `.env`
-git-ignored); only `DISCORD_TOKEN` and `LLM_API_KEY` are required. The authoritative list with
+git-ignored); only `DISCORD_TOKEN` and the provider's key (`LLM_API_KEY` for
+`LLM_PROVIDER=openrouter`, `ANTHROPIC_API_KEY` for `anthropic`) are required. The authoritative list with
 defaults is the README's [Configuration](../README.md#configuration) section, generated from and
 tested against `src/arbiter/config.py`. Groups:
 
-- **Discord and provider:** token, dev guild, arbiter and selector endpoint/key/model (the
-  selector falls back to `LLM_*`), OpenRouter provider preferences (default: deny data
-  collection), reasoning control.
+- **Discord and provider:** token, dev guild, `LLM_PROVIDER` (`openrouter` default |
+  `anthropic`), arbiter and selector endpoint/key/model (the selector falls back to `LLM_*`),
+  OpenRouter provider preferences (default: deny data collection), reasoning control
+  (OpenRouter) / effort (`LLM_EFFORT`, `SELECTOR_EFFORT`; Anthropic).
+- **Providers:** both implement one interface (`arbiter.llm.ChatModel`: stream text chunks,
+  fill a `CallInfo` with finish reason, token usage, cache reads and cost), so the pipeline,
+  selector and resilience layer are provider-agnostic. `openrouter` uses the `openai` SDK
+  against `LLM_BASE_URL`. `anthropic` uses the official `anthropic` SDK (`AsyncAnthropic`,
+  `max_retries=0`) against the Messages API: model `claude-opus-5-5` by default
+  (`claude-sonnet-5-5`, `claude-haiku-5-5` also priced), explicit `output_config.effort`
+  (default `low`), no sampling parameters, no `thinking` field (adaptive thinking can't be
+  disabled on these models; thinking blocks are ignored, only text deltas stream), system prompt
+  as a cached block (`cache_control: ephemeral`) followed by the uncached personality fragment,
+  server-side refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`)
+  on Opus/Sonnet 5.5 only, `max_tokens` = answer budget + 2048 thinking headroom.
+  `stop_reason: max_tokens` takes the truncation path; `refusal` is a one-line error (not a
+  provider failure: no breaker count, no retry, no fallback). Cost comes from `usage` and a
+  price table (per-attempt `usage.iterations` when a server-side fallback ran); unknown model →
+  cost unknown.
 - **Resilience (round 12):** idle timeouts, hard deadline, fallback model, circuit breaker,
   command-sync forcing, startup database check.
 - **Context and pipeline:** window hours, token caps, selector skip thresholds (the selector runs
@@ -190,7 +207,7 @@ Invalid values stop the bot at start (exit 2), naming the setting but never its 
 - Local **SQLite** (WAL) on a host bind mount (`/data`): watched channels/threads, messages, members, aliases, verdicts (+ snapshots, appeals), usage counters, guild settings, import checkpoints, `meta` (backup/maintenance state, command-sync hash, crash history) and daily metrics rollups (no content). Schema v7, append-only migrations.
 - **Retention: unlimited.** Messages are kept forever (the group likes looking back years). `/unwatch` stops recording but keeps data; a manual purge is an admin-only maintenance action (CLI script), not a slash command.
 - Deletes and edits seen by the bot are mirrored.
-- What goes to the AI on a summon: the **selector sees the whole candidate window** (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages (or the whole window when the selector is skipped). OpenRouter routing restricted to providers that don't keep data.
+- What goes to the AI on a summon: the **selector sees the whole candidate window** (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages (or the whole window when the selector is skipped). OpenRouter routing restricted to providers that don't keep data; with `LLM_PROVIDER=anthropic` the data goes to Anthropic's API under the account's data-retention settings.
 - No message content, member names or channel names in logs at any level; HTTP/SQL/gateway libraries are kept at INFO even with `LOG_LEVEL=DEBUG`.
 - All files (DB, `-wal`/`-shm`, backups, copies, lock) are owner-only (mode 600; umask 077).
 - Summoning requires View Channel + Read Message History in the channel; `/watch` requires Manage Channels in the target and a successfully posted consent notice; admin commands re-check Manage Server server-side.
@@ -207,7 +224,7 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - Target: first visible feedback < 1 s; final answer typically < 5–8 s (model-dependent).
 
 ## 9. Tech stack
-**Python 3.12** managed with `uv`, `discord.py` 2.x, `openai` SDK, `aiosqlite`, `pydantic-settings`; dev: `pytest` (+ `pytest-asyncio`, `pytest-xdist`, Hypothesis), `ruff`, `pyright` (strict for `src/`). Multi-stage Docker image (digest-pinned bases), non-root uid 10001, read-only root filesystem.
+**Python 3.12** managed with `uv`, `discord.py` 2.x, `openai` SDK (OpenRouter), `anthropic` SDK (Anthropic provider), `aiosqlite`, `pydantic-settings`; dev: `pytest` (+ `pytest-asyncio`, `pytest-xdist`, Hypothesis), `ruff`, `pyright` (strict for `src/`). Multi-stage Docker image (digest-pinned bases), non-root uid 10001, read-only root filesystem.
 
 ## 10. Deployment
 - Docker host: `joey@docker` (SSH).

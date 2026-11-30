@@ -36,7 +36,32 @@ database cleanly, removes its heartbeat, and the crash-loop history is cleared.
 
 **First deploy** on a new host: create the data folder first
 (`sudo mkdir -p /opt/discord-arbiter/data && sudo chown 10001:10001 /opt/discord-arbiter/data`),
-then set at least `ARBITER_TAG`, `DISCORD_TOKEN` and `LLM_API_KEY`.
+then set at least `ARBITER_TAG`, `DISCORD_TOKEN` and `LLM_API_KEY` (or `LLM_PROVIDER=anthropic`
+and `ANTHROPIC_API_KEY`).
+
+## Switch the AI provider to Anthropic (and back)
+
+The bot talks to OpenRouter unless `LLM_PROVIDER=anthropic`. Switching needs no new image beyond
+one that has the setting, and no data migration.
+
+1. Create an API key in the Anthropic Console (Settings → API keys).
+2. In Dockhand (environment "home", stack `discord-arbiter`) add `ANTHROPIC_API_KEY` as a
+   **secret** stack variable. Don't paste it anywhere else.
+3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-5`; or `claude-sonnet-5-5` /
+   `claude-haiku-5-5`; empty = `claude-opus-5-5`). Clear `SELECTOR_MODEL` and
+   `LLM_FALLBACK_MODEL` if they hold OpenRouter ids (`vendor/model`), or set them to Claude
+   models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-5`):
+   an OpenRouter-style id with `anthropic` stops the bot with exit 2. Optional: `LLM_EFFORT`
+   (`low` default; `medium` = better, slower), `SELECTOR_EFFORT`.
+4. Deploy. The start line logs `provider anthropic; model claude-…`; `/version` and
+   `/arbiter status` show the model. Summon once and check the `summon …` log line:
+   `outcome=ok`, a `cost=` value, and `cached_tokens>0` from the second summon within 5 minutes.
+   `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_REASONING`, `SELECTOR_BASE_URL`/`_API_KEY` and
+   `LLM_FALLBACK_BASE_URL`/`_API_KEY` are ignored while the provider is `anthropic`.
+
+**Roll back:** set `LLM_PROVIDER=openrouter` (or remove it), restore `LLM_MODEL` (empty = the
+DeepSeek default) and the old `SELECTOR_MODEL` / `LLM_FALLBACK_MODEL`, make sure `LLM_API_KEY`
+is still set, and Deploy. `ANTHROPIC_API_KEY` can stay (unused) or be deleted.
 
 ## Roll back to a previous image
 
@@ -158,12 +183,17 @@ lines.
 
 - The breaker closes by itself after `LLM_BREAKER_COOLDOWN_SECONDS` once a probe call succeeds.
   Nothing to restart.
-- Check the provider's status page and the OpenRouter activity page for the key.
+- Check the provider's status page and the OpenRouter activity page (or the Anthropic
+  Console usage page) for the key.
 - `error:llm_auth` (401/403) is not an outage: the API key is wrong or out of credit — rotate
   or top it up. Auth errors never go to the fallback.
 - For longer outages set `LLM_FALLBACK_MODEL` (and, for another provider,
   `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY`) and Deploy; status then shows how often the
-  fallback answered.
+  fallback answered. With `LLM_PROVIDER=anthropic` the fallback is another Claude model on the
+  same API (e.g. `claude-sonnet-5-5`); for a full Anthropic outage switch back to OpenRouter
+  ([above](#switch-the-ai-provider-to-anthropic-and-back)).
+- `error:llm_refused` (Anthropic): the model or its safety classifier declined that request
+  (users see a one-line "declined" message). Not an outage; nothing to do unless it is frequent.
 - Timeouts with reasoning on: lower `LLM_REASONING` or raise `LLM_DEADLINE_SECONDS`.
 
 ### Disk full / read-only storage
@@ -225,6 +255,7 @@ History there. Check `⏸️ paused` and `verdicts off`.
 |---|---|---|
 | `DISCORD_TOKEN` | Developer Portal → Bot → Reset Token (the old one stops working at once) | Update in Dockhand → Deploy |
 | `LLM_API_KEY` (and `SELECTOR_API_KEY`, `LLM_FALLBACK_API_KEY` if set) | OpenRouter → Keys: create the new key first | Update in Dockhand → Deploy → check a summon works → delete the old key |
+| `ANTHROPIC_API_KEY` | Anthropic Console → API keys: create the new key first | Update the Dockhand secret → Deploy → check a summon works → delete the old key |
 | Tester bot token | Developer Portal of the tester app | `sudo` write it to `/opt/discord-arbiter/.tester-token` (mode 600) |
 
 Secrets live only in Dockhand's env (or a `.env` next to the compose file) on the host — never

@@ -21,12 +21,19 @@ services:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?set DISCORD_TOKEN}
       DEV_GUILD_ID: ${DEV_GUILD_ID:-}
       WELCOME_MESSAGE: ${WELCOME_MESSAGE:-false}
+      # openrouter (default) needs LLM_API_KEY; anthropic needs ANTHROPIC_API_KEY (the bot
+      # exits with code 2 at start when the chosen provider's key is missing).
+      LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
-      LLM_API_KEY: ${LLM_API_KEY:?set LLM_API_KEY}
-      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-v4.1-flash-1017}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # empty = provider default (deepseek/deepseek-v4.1-flash-1017 | claude-opus-5-5)
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_EFFORT: ${LLM_EFFORT:-low}
       SELECTOR_BASE_URL: ${SELECTOR_BASE_URL:-}
       SELECTOR_API_KEY: ${SELECTOR_API_KEY:-}
       SELECTOR_MODEL: ${SELECTOR_MODEL:-}
+      SELECTOR_EFFORT: ${SELECTOR_EFFORT:-}
       # empty = default {"data_collection": "deny"}; "{}" = send no provider prefs
       OPENROUTER_PROVIDER_PREFS: ${OPENROUTER_PROVIDER_PREFS:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
