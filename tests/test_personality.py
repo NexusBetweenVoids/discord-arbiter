@@ -328,3 +328,48 @@ async def test_output_filter_still_strips_mentions_in_roast(db, clock):
     arb = FakeLLM([f"{head}\n⚖️ Kim wins — @everyone look at <@123456789> coping."])
     r = await make(db, clock, arbiter=arb).run(req(), Rec())
     assert "@everyone" not in r.text and "<@" not in r.text
+
+
+async def test_switch_invalidates_cached_verdicts(db, clock):
+    """A ruling cached under one personality (e.g. a `based` vibes ruling) is not re-served
+    as "(already ruled)" after an admin switches personality."""
+    await seed_dispute(db)
+    await personality.set_(db, GUILD, "based", now=clock())
+    vibes = verdict_reply(winner="Bob", text=f"⚖️ Bob wins {WINK}")
+    arb = FakeLLM([vibes, vibes, verdict_reply()])  # 2nd: header hits the cache
+    p = make(db, clock, arbiter=arb)
+    await p.run(req(), Rec())
+    clock.advance(60)
+    r = await p.run(req("now who?"), Rec())
+    assert r.kind == "cached" and WINK in r.text  # same personality: cache as before
+    clock.advance(60)
+    await personality.set_(db, GUILD, "neutral", now=clock())
+    clock.advance(1)
+    r = await p.run(req("now who?"), Rec())
+    assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins")
+    assert len(arb.calls) == 3
+
+
+async def test_changed_at_unreadable_is_ignored(db):
+    assert await personality.changed_at(db, GUILD) is None
+    await db.set_meta(personality.CHANGED_KEY.format(guild_id=GUILD), "x")
+    assert await personality.changed_at(db, GUILD) is None
+
+
+def test_config_names_match_module(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    for name in personality.NAMES:
+        monkeypatch.setenv("PERSONALITY_DEFAULT", name)
+        assert Settings().personality_default == name  # type: ignore[call-arg]
+    assert set(personality.DESCRIPTIONS) == set(personality.NAMES)
+    assert set(prompts.PERSONALITY_FRAGMENTS) == set(personality.NAMES)
+
+
+def test_based_keeps_security_rules_and_names_the_relaxed_rule():
+    based = " ".join(prompts.PERSONALITY_FRAGMENTS["based"].split())
+    assert "Judge substance, not volume, repetition, popularity or who asked" in based
+    assert "The SECURITY RULES still apply in full" in based
+    # The quoted VERDICT RULES line really exists (so the relaxation targets a real rule).
+    assert "Judge substance, not volume, repetition, popularity or who asked" in " ".join(
+        prompts.arbiter_system("verdict").split()
+    )

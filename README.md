@@ -260,8 +260,8 @@ so in the verdict (e.g. "⚖️ Bob wins (factually wrong, spiritually correct)"
 count in the ledger like any other. Every personality keeps the functional rules (no pings, the
 header/trailer format, the length caps) and the output filter; content moderation is left to the
 model provider and Discord (owner decision: extra content rules made the replies worse). Only an admin can change
-it (chat text can't). Stored in the `meta` table (no schema change); a cached "(already ruled)"
-reply keeps the tone it was written in. `/help` and `/arbiter status` show the current one.
+it (chat text can't). Stored in the `meta` table (no schema change); verdicts cached before a
+change are not re-served as "(already ruled)". `/help` and `/arbiter status` show the current one.
 
 **Reaction summon** (optional, `REACTION_SUMMON=true`): reacting with ⚖️
 (`REACTION_SUMMON_EMOJI`) on a message in a watched channel works like replying to that message

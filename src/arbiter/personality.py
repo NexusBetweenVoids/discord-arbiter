@@ -9,6 +9,7 @@ switch, so there is no schema change; without a row ``PERSONALITY_DEFAULT`` appl
 
 from __future__ import annotations
 
+import time
 from typing import Final, Literal
 
 from arbiter.db import Database
@@ -17,6 +18,9 @@ Personality = Literal["neutral", "spicy", "roast", "based"]
 NAMES: Final[tuple[Personality, ...]] = ("neutral", "spicy", "roast", "based")
 DEFAULT: Final[Personality] = "neutral"
 META_KEY = "personality:{guild_id}"
+# When it last changed: verdicts cached before that are not re-served ("(already ruled)"),
+# so e.g. a `based` vibes ruling doesn't outlive a switch back to `neutral`.
+CHANGED_KEY = "personality:changed:{guild_id}"
 
 # One-line descriptions for the slash-command choices and docs.
 DESCRIPTIONS: Final[dict[Personality, str]] = {
@@ -46,5 +50,16 @@ async def get(db: Database, guild_id: int, default: Personality = DEFAULT) -> Pe
         return default
 
 
-async def set_(db: Database, guild_id: int, value: Personality) -> None:
+async def set_(db: Database, guild_id: int, value: Personality, now: float | None = None) -> None:
     await db.set_meta(META_KEY.format(guild_id=guild_id), parse(value))
+    stamp = time.time() if now is None else now
+    await db.set_meta(CHANGED_KEY.format(guild_id=guild_id), repr(stamp))
+
+
+async def changed_at(db: Database, guild_id: int) -> float | None:
+    """When the server's personality was last set (None: never / unreadable)."""
+    raw = await db.get_meta(CHANGED_KEY.format(guild_id=guild_id))
+    try:
+        return float(raw) if raw is not None else None
+    except ValueError:
+        return None

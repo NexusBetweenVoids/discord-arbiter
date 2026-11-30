@@ -424,13 +424,18 @@ class Pipeline:
         return header, finish(body, header), None
 
     async def find_cached_verdict(
-        self, channel_id: int, ids: Iterable[int]
+        self, channel_id: int, ids: Iterable[int], guild_id: int | None = None
     ) -> VerdictRecord | None:
-        """Verdict for exactly this message set in this channel within the cache window."""
+        """Verdict for exactly this message set in this channel within the cache window (and,
+        with ``guild_id``, since the server's personality last changed)."""
         ids = list(ids)
         if not ids:
             return None
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
+        if guild_id is not None:
+            changed = await personality.changed_at(self.db, guild_id)
+            if changed is not None:
+                since = max(since, changed)
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
     def latest_conversation(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
@@ -731,7 +736,7 @@ class Pipeline:
                         return PipelineResult(msg.VERDICTS_OFF, "info")
                     if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
-                            req.channel_id, [m.id for m in selected]
+                            req.channel_id, [m.id for m in selected], req.guild_id
                         )
                         if cached is not None:
                             return PipelineResult(
@@ -833,7 +838,7 @@ class Pipeline:
         async def on_header(header: dict[str, Any]) -> str | None:
             if header.get("kind") != "verdict" or not skip or not verdicts_enabled or no_cache:
                 return None
-            cached = await self.find_cached_verdict(req.channel_id, cache_ids)
+            cached = await self.find_cached_verdict(req.channel_id, cache_ids, req.guild_id)
             if cached is None:
                 return None
             cache_hit["v"] = cached
@@ -895,7 +900,7 @@ class Pipeline:
             # A concurrent summon on the same message set may have ruled while this one was
             # generating: return its verdict instead of a re-roll (SPEC §4.4, no re-rolls).
             if not no_cache:
-                ruled = await self.find_cached_verdict(req.channel_id, cache_ids)
+                ruled = await self.find_cached_verdict(req.channel_id, cache_ids, req.guild_id)
                 if ruled is not None:
                     return PipelineResult(
                         mark_already_ruled(ruled.answer),

@@ -196,7 +196,7 @@ class Settings(BaseSettings):
         if v is None or not str(v).strip():
             return "neutral"
         v = str(v).strip().lower()
-        if v not in ("neutral", "spicy", "roast", "based"):
+        if v not in ("neutral", "spicy", "roast", "based"):  # = arbiter.personality.NAMES
             raise ValueError("PERSONALITY_DEFAULT must be neutral, spicy, roast or based")
         return v
 
