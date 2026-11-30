@@ -7,10 +7,13 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import openai
 from openai import AsyncOpenAI
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletion
 
 from arbiter import messages as msg
 from arbiter import telemetry
@@ -124,7 +127,8 @@ class LLMError(Exception):
 
 
 class ChatModel(Protocol):
-    model: str
+    @property
+    def model(self) -> str: ...
 
     async def complete(
         self,
@@ -248,14 +252,18 @@ class LLMClient:
         deadline = self.deadline_for(max_tokens, reasoning_off)
         try:
             async with asyncio.timeout(deadline):
-                resp = await self._client.chat.completions.create(
-                    model=self.model,
-                    messages=list(messages),  # type: ignore[arg-type]
-                    temperature=0,
-                    max_tokens=max_tokens,
-                    extra_body=self._extra_body(reasoning_off),
-                    timeout=self.timeout,
-                    **kwargs,
+                # **kwargs (response_format) defeats overload matching: name the result type.
+                resp = cast(
+                    "ChatCompletion",
+                    await self._client.chat.completions.create(  # pyright: ignore[reportUnknownMemberType]
+                        model=self.model,
+                        messages=list(messages),  # type: ignore[arg-type]
+                        temperature=0,
+                        max_tokens=max_tokens,
+                        extra_body=self._extra_body(reasoning_off),
+                        timeout=self.timeout,
+                        **kwargs,
+                    ),
                 )
         except TimeoutError:  # ours: openai.APITimeoutError is no TimeoutError
             err = _deadline_error(self.model, "complete", deadline)
@@ -348,12 +356,18 @@ class LLMClient:
 def make_http_client() -> Any:
     """openai's default async HTTP client with long-lived keep-alive connections."""
     return openai.DefaultAsyncHttpxClient(
-        limits=_httpx.Limits(
+        limits=_httpx.Limits(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
             max_connections=100,
             max_keepalive_connections=20,
             keepalive_expiry=KEEPALIVE_EXPIRY_SECONDS,
         )
     )
+
+
+def _usage_cost(usage: Any) -> Any:
+    if isinstance(usage, dict):
+        return cast("dict[str, Any]", usage).get("cost")
+    return getattr(usage, "cost", None)
 
 
 def _fill_usage(info: CallInfo, usage: Any) -> None:
@@ -363,15 +377,15 @@ def _fill_usage(info: CallInfo, usage: Any) -> None:
     info.completion_tokens = getattr(usage, "completion_tokens", None)
     details = getattr(usage, "completion_tokens_details", None)
     if isinstance(details, dict):
-        info.reasoning_tokens = details.get("reasoning_tokens")
+        info.reasoning_tokens = cast("dict[str, Any]", details).get("reasoning_tokens")
     elif details is not None:
         info.reasoning_tokens = getattr(details, "reasoning_tokens", None)
-    cost = usage.get("cost") if isinstance(usage, dict) else getattr(usage, "cost", None)
+    cost = _usage_cost(usage)
     if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
         info.cost = float(cost)
     prompt_details = getattr(usage, "prompt_tokens_details", None)
     if isinstance(prompt_details, dict):
-        info.cached_tokens = prompt_details.get("cached_tokens")
+        info.cached_tokens = cast("dict[str, Any]", prompt_details).get("cached_tokens")
     elif prompt_details is not None:
         info.cached_tokens = getattr(prompt_details, "cached_tokens", None)
 

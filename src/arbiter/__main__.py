@@ -129,7 +129,8 @@ async def crash_backoff(db: Any, now: float) -> float:
     try:
         previous_unclean = await db.get_meta(META_RUNNING) == "1"
         raw = await db.get_meta(META_CRASHES)
-        stamps = [float(t) for t in (json.loads(raw) if raw else [])]
+        saved: list[Any] = json.loads(raw) if raw else []
+        stamps = [float(t) for t in saved]
         crashes = [t for t in stamps if now - t < CRASH_WINDOW]
         if previous_unclean:
             crashes.append(now)

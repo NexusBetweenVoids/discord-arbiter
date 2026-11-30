@@ -33,7 +33,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from arbiter.db import Database
@@ -102,7 +102,7 @@ def pre_restore_name(now: float | None = None) -> str:
 # ---------------------------------------------------------------------------
 # Low-level, synchronous (run in a worker thread)
 # ---------------------------------------------------------------------------
-def _query_ro(path: str | Path, *sql: str) -> list[list[tuple]]:
+def _query_ro(path: str | Path, *sql: str) -> list[list[tuple[Any, ...]]]:
     """Run queries on a read-only connection. Falls back to ``immutable=1`` for WAL-mode
     copies (older backups) in a directory we cannot create a ``-shm`` file in."""
     last: sqlite3.Error | None = None
@@ -366,7 +366,7 @@ def existing_pre_migrate(backup_dir: Path, from_v: int, to_v: int) -> Path | Non
 
 def prune_pre_migrate_pair(backup_dir: Path, from_v: int, to_v: int, keep: Path) -> list[Path]:
     """Keep only ``keep`` among the pre-migrate copies for this from/to pair."""
-    removed = []
+    removed: list[Path] = []
     for p in Path(backup_dir).glob(f"{PRE_MIGRATE_PREFIX}v{from_v}-to-v{to_v}-*.sqlite3"):
         if p != keep:
             with contextlib.suppress(OSError):

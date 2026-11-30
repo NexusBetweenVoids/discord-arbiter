@@ -789,7 +789,9 @@ class Database:
             (guild_id, user_id, username, display_name, time.time()),
         )
 
-    async def get_members(self, guild_id: int, user_ids: Iterable[int] | None = None) -> dict:
+    async def get_members(
+        self, guild_id: int, user_ids: Iterable[int] | None = None
+    ) -> dict[int, tuple[str, str]]:
         """Map user_id -> (username, display_name) for one guild."""
         if user_ids is None:
             rows = await self._fetchall(

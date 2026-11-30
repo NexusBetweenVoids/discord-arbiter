@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -26,7 +26,8 @@ class RecallPlan(BaseModel):
             return []
         if not isinstance(v, list):
             raise ValueError("expected a list")
-        return [str(x)[:60] for x in v if isinstance(x, str | int) and str(x).strip()][:16]
+        items = cast("list[Any]", v)
+        return [str(x)[:60] for x in items if isinstance(x, str | int) and str(x).strip()][:16]
 
     @field_validator("date_from", "date_to", mode="before")
     @classmethod

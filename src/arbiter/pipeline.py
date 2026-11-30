@@ -10,7 +10,14 @@ import contextlib
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -131,7 +138,7 @@ class PipelineResult:
     text: str
     kind: str  # verdict | answer | clarify | cached | error | info
     verdict_id: int | None = None
-    selected_ids: list[int] = field(default_factory=list)
+    selected_ids: list[int] = field(default_factory=list[int])
     selector_skipped: bool | None = None
 
 
@@ -218,7 +225,7 @@ class KeyedLocks:
         return len(self._locks)
 
     @contextlib.asynccontextmanager
-    async def hold(self, key: int) -> AsyncIterator[None]:
+    async def hold(self, key: int) -> AsyncGenerator[None]:
         lock, users = self._locks.get(key, (None, 0))
         if lock is None:
             lock = asyncio.Lock()
@@ -447,8 +454,8 @@ class Pipeline:
         need = min(2, len(kws))
         w_start = window[0].created_at if window else self.clock()
 
-        async def hits(**span: float) -> bool:
-            found = await self.db.search_fts(req.channel_id, match, limit=10, **span)
+        async def hits(*, start: float | None = None, end: float | None = None) -> bool:
+            found = await self.db.search_fts(req.channel_id, match, limit=10, start=start, end=end)
             return any(keyword_hits(m.content, kws) >= need for m in found)
 
         if not await hits(end=w_start):
@@ -544,6 +551,7 @@ class Pipeline:
             {"role": "user", "content": prompts.data_block(payload)},
         ]
         out: SelectorOutput | None = None
+        raw = ""
         for attempt in (1, 2):
             info = CallInfo()
             try:

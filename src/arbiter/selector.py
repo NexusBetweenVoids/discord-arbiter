@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -47,7 +47,8 @@ class SelectorOutput(BaseModel):
     def _ids(cls, v: Any) -> list[str]:
         if not isinstance(v, list):
             raise ValueError("message_ids must be a list")
-        return [str(x).strip().lstrip("#") for x in v if isinstance(x, str | int)]
+        items = cast("list[Any]", v)
+        return [str(x).strip().lstrip("#") for x in items if isinstance(x, str | int)]
 
 
 class SelectorError(ValueError):
@@ -81,7 +82,7 @@ def extract_json_object(raw: str) -> dict[str, Any]:
                 break
             continue
         if isinstance(obj, dict):
-            return obj
+            return cast("dict[str, Any]", obj)
         pos = s.find("{", pos + 1)
         if pos < 0:
             break

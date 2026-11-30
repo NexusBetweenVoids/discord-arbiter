@@ -5,14 +5,15 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, cast
 
 
 def trailer_id_list(raw: Any) -> list[str]:
     """The model's trailer ``ids`` as a list of id strings: a list (its str/int items), or a
     single id / range ("3", 3, "3-7"); anything else (float, bool, object) is ignored."""
     if isinstance(raw, list):
-        return [str(i) for i in raw if isinstance(i, str | int) and not isinstance(i, bool)]
+        items = cast("list[Any]", raw)
+        return [str(i) for i in items if isinstance(i, str | int) and not isinstance(i, bool)]
     if isinstance(raw, str | int) and not isinstance(raw, bool):
         return [str(raw)]
     return []
@@ -47,7 +48,7 @@ def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
     rest = re.sub(r"^\s*```[ \t]*", "", s[end:])
     if not isinstance(header, dict):
         return None, rest.strip()
-    return header, rest.strip()
+    return cast("dict[str, Any]", header), rest.strip()
 
 
 TRAILER_KEYS = frozenset({"ids", "aliases"})
@@ -115,9 +116,10 @@ def split_trailer_detail(body: str) -> tuple[dict[str, Any] | None, str, bool]:
             out.append(body[pos:cut])
             dangling = True
             break
-        if "ids" in obj:
-            trailer["ids"] = obj["ids"]
-        last_aliases = obj.get("aliases")
+        found = cast("dict[str, Any]", obj)
+        if "ids" in found:
+            trailer["ids"] = found["ids"]
+        last_aliases = found.get("aliases")
         cut_start, cut_end, own_line = _line_bounds(body, start, end)
         if own_line and _is_opening_fence(body, cut_start):
             fence_start = body.rfind("\n", 0, cut_start - 1) + 1

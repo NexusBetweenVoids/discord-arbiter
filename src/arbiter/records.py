@@ -74,7 +74,7 @@ class VerdictRecord:
     bot_message_id: int | None = None
     final: bool = False
     cache_key: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 FINISHED_STATUSES = ("done", "skipped")

@@ -12,9 +12,9 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import discord
 from discord import app_commands
@@ -23,7 +23,7 @@ from arbiter import backup, commands, logs, maintenance, telemetry
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
-from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, classify_sqlite_error
+from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, WatchedChannel, classify_sqlite_error
 from arbiter.ingest import (
     ChannelGoneError,
     HistoryImporter,
@@ -305,15 +305,15 @@ class ArbiterBot(discord.Client):
         digest = self.commands_hash()
         try:
             raw = await self.db.get_meta(META_COMMANDS_HASH)
-            prev = json.loads(raw) if raw else None
+            prev: Any = json.loads(raw) if raw else None
         except Exception:  # noqa: BLE001 - unreadable state: just sync
             prev = None
         now = time.time()
         if (
             not self.settings.force_command_sync
             and isinstance(prev, dict)
-            and prev.get("hash") == digest
-            and now - float(prev.get("at", 0)) < COMMAND_SYNC_MAX_AGE
+            and cast("dict[str, Any]", prev).get("hash") == digest
+            and now - float(cast("dict[str, Any]", prev).get("at", 0)) < COMMAND_SYNC_MAX_AGE
         ):
             log.info("Slash commands unchanged since last sync; not re-registering")
             return False
@@ -440,7 +440,7 @@ class ArbiterBot(discord.Client):
             await self.flush_metrics()
 
     @contextlib.contextmanager
-    def _tracking_summon(self) -> Any:
+    def _tracking_summon(self) -> Generator[None]:
         task = asyncio.current_task()
         if task is not None:
             self._summons.add(task)
@@ -848,7 +848,9 @@ class ArbiterBot(discord.Client):
             log.info("Thread %s was deleted; stopped watching it", payload.thread_id)
 
     async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent) -> None:
-        archived = (payload.data.get("thread_metadata") or {}).get("archived")
+        # Typed as always present, but a partial payload may lack it.
+        metadata = cast("dict[str, Any]", payload.data.get("thread_metadata") or {})
+        archived = metadata.get("archived")
         if archived is None:
             return
         await self.apply_thread_archive_state(payload.thread_id, bool(archived), payload.thread)
@@ -924,6 +926,7 @@ class ArbiterBot(discord.Client):
                 raise
             finally:
                 self.finish_summon(ev, result, delivered)
+        assert result is not None  # noqa: S101 - neither context manager swallows exceptions
         return result
 
     async def _deliver(
@@ -1209,8 +1212,9 @@ class ArbiterBot(discord.Client):
         log.info("Import finished for root %s: %d messages", root_id, total)
         ch = self.get_channel(min(notice_ids))
         if ch is not None and hasattr(ch, "send"):
+            messageable = cast("discord.abc.Messageable", ch)
             with contextlib.suppress(discord.HTTPException):
-                await ch.send(text, allowed_mentions=NO_MENTIONS)
+                await messageable.send(text, allowed_mentions=NO_MENTIONS)
 
     # ------------------------------------------------------------------ text for commands
     def version_text(self) -> str:
@@ -1240,7 +1244,7 @@ class ArbiterBot(discord.Client):
         view are hidden; ``here``: the channel the command ran in."""
         now = time.time()
         paused, _ = await self.db.get_guild_settings(guild.id)
-        rows = []
+        rows: list[tuple[WatchedChannel, str, int, ImportJob | None]] = []
         for w in await self.db.list_watched(guild.id):
             ch = guild.get_channel_or_thread(w.channel_id)
             if not commands.can_view_channel(ch, viewer):

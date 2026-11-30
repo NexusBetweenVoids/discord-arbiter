@@ -13,7 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from arbiter.aliases import AliasStore, extract_candidates, has_vocative, mentioned_user_ids
 from arbiter.db import Database, ImportJob, StoredMessage
@@ -74,9 +74,13 @@ def render_content(
     return " ".join(parts)
 
 
+def _no_roles(_guild_id: int) -> Iterable[int]:
+    return ()
+
+
 def _get(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
-        return obj.get(key, default)
+        return cast("dict[str, Any]", obj).get(key, default)
     return getattr(obj, key, default)
 
 
@@ -174,7 +178,7 @@ class Ingestor:
         self.db = db
         self.bot_user_id = bot_user_id
         self.trusted_bot_ids = frozenset(trusted_bot_ids)
-        self.role_ids_for = role_ids_for or (lambda _gid: ())
+        self.role_ids_for: Callable[[int], Iterable[int]] = role_ids_for or _no_roles
         self.on_thread_watched = on_thread_watched
         self.aliases = aliases or AliasStore(db)
         self.synced: set[int] = set()
@@ -302,7 +306,7 @@ class Ingestor:
 
     async def store_many(self, msgs: Iterable[Any]) -> StoreResult:
         """Store fetched history (skipping bots/system messages)."""
-        recs = []
+        recs: list[StoredMessage] = []
         oldest_at: float | None = None
         oldest_id: int | None = None
         newest_id: int | None = None

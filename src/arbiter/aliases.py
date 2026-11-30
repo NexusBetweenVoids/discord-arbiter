@@ -15,8 +15,9 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+from aiosqlite import Row
 from pydantic import BaseModel, Field
 
 from arbiter import messages as msg
@@ -168,7 +169,7 @@ def extract_candidates(
         out.append(Candidate(token, target, message_id, author_id))
     # De-duplicate
     seen: set[str] = set()
-    uniq = []
+    uniq: list[Candidate] = []
     for c in out:
         if normalize(c.alias) not in seen:
             seen.add(normalize(c.alias))
@@ -196,7 +197,9 @@ class AliasStore:
                 guild_id, norm, cand.alias, cand.user_id, "candidate", source
             )
 
-    async def candidates_for(self, guild_id: int, user_ids: Iterable[int], limit: int = 20) -> list:
+    async def candidates_for(
+        self, guild_id: int, user_ids: Iterable[int], limit: int = 20
+    ) -> list[Row]:
         rows = await self.db.list_aliases(guild_id, ["candidate"], user_ids)
         return list(rows)[:limit]
 
@@ -365,10 +368,10 @@ class AliasAbuse(AliasRef):
 
 
 class AliasFeedback(BaseModel):
-    confirm: list[AliasRef] = Field(default_factory=list)
-    reject: list[AliasRef] = Field(default_factory=list)
-    new: list[AliasNew] = Field(default_factory=list)
-    abuse: list[AliasAbuse] = Field(default_factory=list)
+    confirm: list[AliasRef] = Field(default_factory=list[AliasRef])
+    reject: list[AliasRef] = Field(default_factory=list[AliasRef])
+    new: list[AliasNew] = Field(default_factory=list[AliasNew])
+    abuse: list[AliasAbuse] = Field(default_factory=list[AliasAbuse])
 
 
 MAX_FEEDBACK_ITEMS = 50
@@ -388,14 +391,16 @@ def parse_alias_feedback(raw: Any) -> AliasFeedback:
     strings, long values truncated, malformed items dropped, null/garbage -> empty."""
     if not isinstance(raw, dict):
         return AliasFeedback()
+    feedback = cast("dict[str, Any]", raw)
     out: dict[str, list[Any]] = {"confirm": [], "reject": [], "new": [], "abuse": []}
     for key, bucket in out.items():
-        items = raw.get(key)
+        items = feedback.get(key)
         if not isinstance(items, list):
             continue
-        for it in items[:MAX_FEEDBACK_ITEMS]:
-            if not isinstance(it, dict):
+        for item in cast("list[Any]", items)[:MAX_FEEDBACK_ITEMS]:
+            if not isinstance(item, dict):
                 continue
+            it = cast("dict[str, Any]", item)
             alias, user = _s(it.get("alias"), 64), _s(it.get("user"), 16)
             if not alias or not user:
                 continue
@@ -413,7 +418,7 @@ def parse_alias_feedback(raw: Any) -> AliasFeedback:
 
 
 def format_alias_list(
-    rows: Iterable,
+    rows: Iterable[Row],
     names: Mapping[int, str],
     *,
     max_lines: int = 15,
@@ -428,7 +433,7 @@ def format_alias_list(
         grouped[r["user_id"]].append(f"{r['alias']}{mark}")
     if not grouped:
         return msg.NO_ALIASES
-    lines = []
+    lines: list[str] = []
     items = sorted(grouped.items(), key=lambda kv: names.get(kv[0], "").casefold())
     footer = "✎ = set manually"
     budget = max_chars - len(footer) - 40  # room for the footer and a "…and N more" line

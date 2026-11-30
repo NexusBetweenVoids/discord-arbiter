@@ -15,9 +15,10 @@ import logging
 import sys
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 TEXT_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 LOG_FORMATS = ("text", "json")
@@ -64,7 +65,7 @@ class JsonFormatter(logging.Formatter):
         out = self._base(record)
         fields = getattr(record, "fields", None)
         if isinstance(fields, dict):
-            for k, v in fields.items():
+            for k, v in cast("dict[Any, Any]", fields).items():
                 out.setdefault(str(k), v)
         for k, v in vars(record).items():
             if k not in _STD_ATTRS and not k.startswith("_"):
@@ -114,7 +115,7 @@ class RepeatFilter(logging.Filter):
         self,
         window: float = REPEAT_WINDOW,
         memory: int = REPEAT_MEMORY,
-        clock: Any = None,
+        clock: Callable[[], float] | None = None,
         handler: logging.Handler | None = None,
     ) -> None:
         super().__init__()

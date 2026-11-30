@@ -428,7 +428,7 @@ def people_block(
     user_keys: Mapping[int, str], names: Mapping[int, str], aliases: Mapping[int, Iterable[str]]
 ) -> list[str]:
     """`u1: Bob (aka: Bobby)` lines for confirmed/manual aliases (untrusted-escaped)."""
-    out = []
+    out: list[str] = []
     for uid, key in user_keys.items():
         name = escape_name(names.get(uid, "unknown"))
         aka = [escape_name(a) for a in aliases.get(uid, [])]

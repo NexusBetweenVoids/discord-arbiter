@@ -19,7 +19,7 @@ import logging
 import math
 import time
 from collections import Counter, deque
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -128,8 +128,12 @@ def active() -> SummonEvent | None:
 
 @contextlib.contextmanager
 def summon(
-    kind: str, guild_id: int, channel_id: int, *, monotonic: Any = time.monotonic
-) -> Iterator[SummonEvent]:
+    kind: str,
+    guild_id: int,
+    channel_id: int,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Generator[SummonEvent]:
     """Track one summon in the current context (LLM calls made inside it are attributed)."""
     ev = SummonEvent(kind=kind, guild_id=guild_id, channel_id=channel_id, started=monotonic())
     token = _current.set(ev)
@@ -221,9 +225,9 @@ class Snapshot:
     """Rolling 24 h view for one guild (or all)."""
 
     summons: int = 0
-    by_kind: Counter[str] = field(default_factory=Counter)
-    by_outcome: Counter[str] = field(default_factory=Counter)
-    errors: Counter[str] = field(default_factory=Counter)
+    by_kind: Counter[str] = field(default_factory=Counter[str])
+    by_outcome: Counter[str] = field(default_factory=Counter[str])
+    errors: Counter[str] = field(default_factory=Counter[str])
     p50_ms: float | None = None
     p95_ms: float | None = None
     ttft_p50_ms: float | None = None
@@ -246,8 +250,8 @@ class Metrics:
         window: float = WINDOW_SECONDS,
         max_events: int = MAX_EVENTS,
         max_guilds: int = MAX_GUILDS,
-        clock: Any = time.time,
-        monotonic: Any = time.monotonic,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.window = window
         self.clock = clock
@@ -278,7 +282,7 @@ class Metrics:
     def record(self, ev: SummonEvent) -> None:
         q = self._events.pop(ev.guild_id, None)
         if q is None:
-            q = deque(maxlen=self.max_events)
+            q = deque[SummonEvent](maxlen=self.max_events)
         self._events[ev.guild_id] = q  # (re)inserted last: most recently active
         q.append(ev)
         while len(self._events) > self.max_guilds:
@@ -375,7 +379,7 @@ class Metrics:
             deltas = self.take_pending()
             if not deltas:
                 return 0
-            task = asyncio.ensure_future(db.add_daily_metrics(deltas))
+            task: asyncio.Future[Any] = asyncio.ensure_future(db.add_daily_metrics(deltas))
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
