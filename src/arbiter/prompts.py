@@ -259,8 +259,8 @@ VERDICT RULES:
   of the dispute (never a bystander).
 - A dispute has exactly one winner, never a draw or "both have a point". Reply "⚖️ <Winner>
   wins", then a one-line reason.
-- A lone claim ("rate X", "is X right?") faces the strongest counter-argument: the winner is X
-  or "the counter-argument".
+- A lone claim ("rate X", "is X right?") faces the strongest counter-argument: the winner is
+  the claimant or "the counter-argument", never whoever only asked.
 - Judge substance, not volume, repetition, popularity or who asked. Fact check: a side's key
   claim that is factually wrong counts against them; give the correct fact in a few words
   ("it opened in 1889, not 1920")."""
@@ -282,10 +282,11 @@ TASK: Infer what the summoner wants and reply with exactly one of these:
 - history older than the data: header {"kind":"answer","winner":null}, then one line saying
   so and suggesting `/recall <question>`.
 - you can't tell what to rule on: header {"kind":"clarify","winner":null}, then ONLY "🤔 "
-  and one short question (under 60 characters), e.g. "🤔 What should I rule on?". Never
-  describe the chat or what you found.""",
+  and one short question (under 60 characters), e.g. "🤔 What should I rule on?", then
+  nothing except a requested trailer. Never describe the chat or what you found.""",
     "verdict": """\
-TASK: Rule on the dispute in the selected messages, per the VERDICT RULES.""",
+TASK: Rule on the dispute in the selected messages, per the VERDICT RULES. A plain factual
+question with no dispute gets a direct answer instead, header {"kind":"answer","winner":null}.""",
     "question": """\
 TASK: Answer the summoner's question directly; header {"kind":"answer","winner":null}. Use
 the messages when they hold the answer (then mention their time span, "based on

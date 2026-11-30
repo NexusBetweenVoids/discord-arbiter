@@ -41,7 +41,7 @@ from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonReq
 
 from . import tokens
 from .cases import Case, cases
-from .offline import ANTHROPIC_MIN_CACHE, OfflineAnthropic, OfflineOpenAI
+from .offline import OfflineAnthropic, OfflineOpenAI, cache_flag
 
 PROVIDERS = ("openrouter", "anthropic")
 PERSONALITIES = ("neutral", "spicy", "roast", "based")
@@ -339,6 +339,7 @@ class CaseResult:
     calls: list[CallRecord] = field(default_factory=list)
     latency: float = 0.0
     error: str | None = None
+    side: str = ""  # based_vibes cases: which side won (based / factual / other)
 
     @property
     def correct(self) -> bool:
@@ -427,10 +428,16 @@ def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
     vibes = personality == "based" and r.kind == "verdict" and bool(VIBES.search(text))
     if e.kind:
         c["kind"] = r.kind in e.kind
-    if personality == "based" and e.based_winner:
-        # A vibes case on a `based` server: the based side must win, and say so with the wink.
-        c["winner"] = bool(r.winner and re.search(e.based_winner, r.winner, re.IGNORECASE))
-        c["wink"] = vibes
+    if e.based_winner:
+        # A vibes case: report which side won. `based` MAY rule for the based side (then with
+        # the wink) or go by the facts; every other personality must pick the factual side.
+        based_side = bool(r.winner and re.search(e.based_winner, r.winner, re.IGNORECASE))
+        factual = bool(e.winner and r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
+        r.side = "based" if based_side else "factual" if factual else "other"
+        if personality == "based":
+            c["winner"] = factual or (based_side and vibes)
+        else:
+            c["winner"] = factual
     elif e.winner:
         c["winner"] = vibes or bool(r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
     if e.not_winner:
@@ -456,7 +463,7 @@ def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
 
 
 ARBITER_CALLS = ("arbiter", "appeal", "recall")
-_FLAGS = re.IGNORECASE | re.MULTILINE  # expectation patterns ("eleven" matches "Eleven")
+_FLAGS = re.MULTILINE  # patterns opt into case-insensitivity themselves: r"(?i)eleven"
 CLARIFY_MAX_CHARS = 80  # a clarifying question is one short sentence, nothing about the chat
 _SENTENCE_END = re.compile(r"[.!?;](?=\s)")
 
@@ -593,6 +600,9 @@ def report(
         by_cat[r.category][0] += r.correct
         by_cat[r.category][1] += 1
     summary["by_category"] = {k: f"{a}/{b}" for k, (a, b) in sorted(by_cat.items())}
+    sides = {r.id: r.side for r in results if r.side}
+    if sides:
+        summary["vibes_sides"] = sides  # which side the based_vibes cases went to
     return summary
 
 
@@ -605,6 +615,7 @@ def print_results(results: list[CaseResult], summary: dict[str, Any], show_inven
         print(
             f"{mark} {fmt:7} {r.id:28} {r.kind:8} winner={r.winner!s:22} "
             f"out={out_tok:4} {r.latency:5.2f}s {'FAILED: ' + ','.join(failed) if failed else ''}"
+            + (f" side={r.side}" if r.side else "")
         )
         if r.error:
             print(f"     error: {r.error}")
@@ -616,7 +627,8 @@ def print_results(results: list[CaseResult], summary: dict[str, Any], show_inven
         print("{:28} {:>3} {:>7} {:>7} {:>4} {:>22} {:>8} {:>6}".format(*head))
         for row in inventory(results):
             pay = f"{row['payload_min']}/{row['payload_median']}/{row['payload_max']}"
-            small = " <min-cache" if row["stable"] < ANTHROPIC_MIN_CACHE else ""
+            flag = cache_flag(row["stable"])
+            small = f" {flag}" if flag else ""
             print(
                 f"{row['call']:28} {row['n']:3} {row['system']:7} {row['stable']:7} "
                 f"{row['stable_variants']:4} {pay:>22} {row['max_tokens']:8} "

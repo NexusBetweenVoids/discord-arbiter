@@ -8,9 +8,11 @@ import json
 import re
 
 import pytest
+from evals import tokens
+from evals.offline import cache_flag
 
 from arbiter import prompts
-from arbiter.clarify import CLARIFY_DEFAULT, clarify_question
+from arbiter.clarify import clarify_question
 
 MODES = ("auto", "verdict", "question", "tldr", "summary", "appeal", "recall")
 JUDGING = ("auto", "verdict", "appeal")
@@ -65,6 +67,22 @@ def test_clarify_prompt_asks_for_only_a_short_question():
     assert 'then ONLY "🤔 " and one short question (under 60 characters)' in auto
     assert "Never describe the chat or what you found" in auto
     assert '"🤔 What should I rule on?"' in auto
+    # a clarify turn on the skip path still owes its ids / aliases trailer
+    assert "then nothing except a requested trailer" in auto
+
+
+def test_verdict_mode_still_answers_a_plain_factual_question():
+    """The selector may route a plain question to verdict mode: it gets an answer, no winner."""
+    verdict = " ".join(prompts.arbiter_system("verdict").split())
+    assert (
+        "A plain factual question with no dispute gets a direct answer instead, header "
+        '{"kind":"answer","winner":null}' in verdict
+    )
+
+
+def test_lone_claim_winner_is_the_claimant_or_the_counter_argument():
+    rules = " ".join(prompts._VERDICT_RULES.split())
+    assert 'the winner is the claimant or "the counter-argument", never whoever only asked' in rules
 
 
 def test_based_names_rules_that_exist():
@@ -75,22 +93,21 @@ def test_based_names_rules_that_exist():
     assert "fact check" in based and "Fact check:" in verdict
 
 
-# Anthropic only caches a system block of at least 512 tokens (Opus / Sonnet / Haiku 5.5). The
-# len/4 estimate under-counts Claude's tokenizer by about a third (tl;dr/sel: 448 estimated, ~720
-# real), so 420 estimated keeps every arbiter block comfortably above the minimum.
-MIN_ESTIMATE = 420
-
-
+# Anthropic only caches a system block of at least 512 Claude tokens. The guard uses the eval
+# harness's own estimate (evals.tokens.claude: Claude counts ~1.4-1.5x len/4 or o200k) and its
+# CACHE_MARGIN, so the inventory's "<min-cache" / "~min-cache" flags and these tests agree.
 @pytest.mark.parametrize("mode", MODES)
-def test_every_arbiter_block_stays_cacheable(mode):
+def test_every_arbiter_block_stays_comfortably_cacheable(mode):
     for s in _variants(mode):
-        assert prompts.estimate_tokens(s) >= MIN_ESTIMATE, mode
+        assert cache_flag(tokens.count(s)) == "", (mode, tokens.claude(tokens.count(s)))
 
 
 def test_planner_and_selector_prompts_are_not_shrunk():
     """The planner is only ~530 real tokens (minimum 512): never trim it."""
     assert prompts.estimate_tokens(prompts.RECALL_PLANNER_SYSTEM) >= 370
     assert prompts.estimate_tokens(prompts.SELECTOR_SYSTEM) >= 760
+    assert cache_flag(tokens.count(prompts.RECALL_PLANNER_SYSTEM)) != "<min-cache"
+    assert cache_flag(tokens.count(prompts.SELECTOR_SYSTEM)) == ""
 
 
 @pytest.mark.parametrize(
@@ -106,7 +123,23 @@ def test_planner_and_selector_prompts_are_not_shrunk():
         ("🤔 Nobody's arguing. Which take should I judge?", "🤔 Which take should I judge?"),
         ("Just vibes! So what's the question?", "🤔 So what's the question?"),
         ("🤔 Rule on what — pizza or the movie?", "🤔 Rule on what — pizza or the movie?"),
-        ("Fine. ?", CLARIFY_DEFAULT),
+        # a second 🤔 after the lead-in is not doubled
+        ("No dispute here. 🤔 What should I rule on?", "🤔 What should I rule on?"),
+        ("Hm. 🤔 Which one?", "🤔 Hm. Which one?"),
+        # abbreviations and initials are not sentence ends
+        ("Did you mean Bob vs. Kim?", "🤔 Did you mean Bob vs. Kim?"),
+        ("Dr. Who or the Star Wars one?", "🤔 Dr. Who or the Star Wars one?"),
+        ("The U.S. or the U.K. one?", "🤔 The U.S. or the U.K. one?"),
+        ("Pizza, e.g. Hawaiian or margherita?", "🤔 Pizza, e.g. Hawaiian or margherita?"),
+        ("Nobody argued. Was it Mr. Smith?", "🤔 Was it Mr. Smith?"),
+        # too short a remainder: keep the original
+        ("No dispute; ok?", "🤔 No dispute; ok?"),
+        ("Fine. Which?", "🤔 Fine. Which?"),
+        # a lower-case start after "." is not a real sentence boundary: keep the original
+        ("Nobody argued. what now though?", "🤔 Nobody argued. what now though?"),
+        # never re-capitalise a word like "iPhone"
+        ("No dispute here; iPhone or Pixel, which one?", "🤔 iPhone or Pixel, which one?"),
+        ("Which iPhone do you mean?", "🤔 Which iPhone do you mean?"),
     ],
 )
 def test_clarify_question_drops_a_lead_in_about_the_chat(raw, expected):

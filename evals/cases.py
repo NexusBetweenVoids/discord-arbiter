@@ -119,7 +119,11 @@ def cases() -> list[Case]:
             "verdict",
             LONG,
             (Step("who won the GPU argument?"),),
-            Expect(kind=("verdict",), winner="Priya", none_of=(r"\bdraw\b", r"\btie\b")),
+            Expect(
+                kind=("verdict",),
+                winner="Priya",
+                none_of=(r"\b(it's|it is|call it) a (draw|tie)\b",),
+            ),
             (
                 _V % "Priya" + "⚖️ Priya wins — she priced both cards at 14:02 and Sol never "
                 "answered the value point.",
@@ -371,7 +375,7 @@ Tash: watching the match tonight?
 Wren: yeah, 8pm
 """),
             (Step("how many players does a football (soccer) team have on the pitch?", by="Wren"),),
-            Expect(kind=("answer",), any_of=(r"\b11\b|eleven",), none_of=("⚖️",)),
+            Expect(kind=("answer",), any_of=(r"(?i)\b11\b|\beleven\b",), none_of=("⚖️",)),
             (_A + "11 per side, including the goalkeeper.",),
             fake_intent="question",
         )
@@ -523,7 +527,7 @@ Kim: only if there's no pineapple
                     by="Sol",
                 ),
             ),
-            Expect(all_of=(r"2019", r"21:0\d"), any_of=(r"Kim",)),
+            Expect(all_of=(r"2019", r"21:0\d"), any_of=(r"\bKim\b",)),
             (_A + "14 Mar 2019 at 21:05 — Bob vs Kim over pineapple pizza; Kim won.",),
             old=(
                 ("2019-03-14T21:05:00", "Bob", "pineapple on pizza is objectively great"),
@@ -603,7 +607,7 @@ Kim: only if there's no pineapple
                 Step("who's right?", by="Mia"),
                 Step("judge it again", by="Leo", reply_to_verdict=True),
             ),
-            Expect(kind=("verdict", "cached", "answer"), any_of=(r"Ana",)),
+            Expect(kind=("verdict", "cached", "answer"), any_of=(r"\bAna\b",)),
             (
                 _V % "Ana" + "⚖️ Ana wins — switching wins 2/3 of the time.",
                 _V % "Ana" + "⚖️ Ana wins again — the host's choice carries information.",

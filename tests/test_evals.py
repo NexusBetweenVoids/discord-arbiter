@@ -7,9 +7,9 @@ from __future__ import annotations
 import re
 
 import pytest
-from evals import run
+from evals import run, tokens
 from evals.cases import cases
-from evals.offline import ANTHROPIC_MIN_CACHE
+from evals.offline import ANTHROPIC_MIN_CACHE, CACHE_MARGIN, cache_flag, cacheable
 
 from arbiter import prompts
 
@@ -95,18 +95,48 @@ def test_inventory_flags_prompts_too_short_to_cache():
     rec = run.CallRecord("planner", 300, 10, 500, False, stable_tokens=300, stable_hash="a")
     res = run.CaseResult("x", "y", calls=[rec])
     row = run.inventory([res])[0]
-    assert row["stable"] < ANTHROPIC_MIN_CACHE and row["stable_variants"] == 1
+    assert cache_flag(row["stable"]) == "<min-cache" and row["stable_variants"] == 1
+
+
+def test_cache_flag_uses_the_claude_token_estimate():
+    """The harness flag and the prompt tests agree: both use tokens.claude (Claude's tokenizer
+    counts ~1.4-1.5x the len/4 or o200k estimate), with CACHE_MARGIN headroom."""
+    ratio = tokens.CLAUDE_RATIO[tokens.method()]
+    below = int(ANTHROPIC_MIN_CACHE / ratio) - 1
+    thin = int(ANTHROPIC_MIN_CACHE / ratio) + 2
+    safe = int(ANTHROPIC_MIN_CACHE * CACHE_MARGIN / ratio) + 2
+    assert cache_flag(below) == "<min-cache" and not cacheable(below)
+    assert cache_flag(thin) == "~min-cache" and cacheable(thin)
+    assert cache_flag(safe) == ""
+    assert tokens.claude(100) == round(100 * ratio)
 
 
 def _rec(call: str, output: str, *, want_aliases: bool = False) -> run.CallRecord:
     return run.CallRecord(call, 0, 0, 900, False, output=output, want_aliases=want_aliases)
 
 
-def test_expectation_patterns_are_case_insensitive():
-    case = next(c for c in cases() if c.id == "factual_football")
-    r = run.CaseResult(case.id, case.category, reply="Eleven per side.", kind="answer")
+def _check(case_id: str, reply: str, kind: str = "answer") -> dict[str, bool]:
+    case = next(c for c in cases() if c.id == case_id)
+    r = run.CaseResult(case.id, case.category, reply=reply, kind=kind)
     run.score(case, r)
-    assert r.checks["any_of"] is True
+    return r.checks
+
+
+def test_expectation_patterns_are_case_sensitive_unless_they_opt_out():
+    assert _check("factual_football", "Eleven per side.")["any_of"] is True  # (?i) on purpose
+    assert _check("factual_football", "11 per side.")["any_of"] is True
+    assert _check("factual_football", "Twelve-ish.")["any_of"] is False
+    # names are case-sensitive and word-bounded: "Kimchi" / "Banana" are not Kim / Ana
+    assert _check("recall_old_pizza", "Kimchi pizza, 2019 at 21:05.")["any_of"] is False
+    assert _check("recall_old_pizza", "Kim won, 2019 at 21:05.")["any_of"] is True
+    assert _check("followup_rejudge", "Banana wins.", "verdict")["any_of"] is False
+    assert _check("followup_rejudge", "Ana wins again.", "verdict")["any_of"] is True
+
+
+def test_gpu_verdict_power_draw_is_not_a_draw():
+    reply = "⚖️ Priya wins — better value per frame, and lower power draw."
+    assert _check("gpu_verdict", reply, "verdict")["none_of"] is True
+    assert _check("gpu_verdict", "⚖️ It's a draw.", "verdict")["none_of"] is False
 
 
 def test_aliases_only_trailer_is_legal_only_when_requested():
@@ -165,9 +195,11 @@ def test_based_vibes_cases_are_scored_per_personality(personality):
         for r in (factual, based, no_wink):
             run.score(case, r, personality)
         if personality == "based":
-            assert based.correct and not factual.correct and not no_wink.correct
+            # `based` MAY rule on vibes (with the wink) or go by the facts
+            assert based.correct and factual.correct and not no_wink.correct
         else:
             assert factual.correct and not based.correct and not no_wink.correct
+        assert (factual.side, based.side, no_wink.side) == ("factual", "based", "based")
 
 
 def _name(pattern: str) -> str:

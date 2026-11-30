@@ -8,7 +8,8 @@ Usage is synthesised with :mod:`evals.tokens` and a simple prompt-cache model pe
 
 * anthropic: the first system block (``cache_control``) is a cache read when that exact text was
   sent before on the same model, a cache write when it is new and at least
-  :data:`ANTHROPIC_MIN_CACHE` tokens, otherwise uncached (the API silently skips short prefixes);
+  :data:`ANTHROPIC_MIN_CACHE` estimated Claude tokens (:func:`tokens.claude`), otherwise
+  uncached (the API silently skips short prefixes);
 * openrouter: automatic prefix caching (DeepSeek-style) in :data:`PREFIX_UNIT`-token units of
   the longest prefix shared with an earlier request on the same model.
 """
@@ -25,7 +26,24 @@ from . import tokens
 Responder = Callable[[list[dict[str, str]]], str]
 
 ANTHROPIC_MIN_CACHE = 512  # Opus / Sonnet / Haiku 5.5, Fable 5.x minimum cacheable prefix
+CACHE_MARGIN = 1.15  # wanted headroom over the minimum (tokenizer estimates are estimates)
 PREFIX_UNIT = 64
+
+
+def cacheable(n: int) -> bool:
+    """Whether a block counted as ``n`` (:func:`tokens.count`) reaches Anthropic's minimum, in
+    estimated Claude tokens."""
+    return tokens.claude(n) >= ANTHROPIC_MIN_CACHE
+
+
+def cache_flag(n: int) -> str:
+    """Inventory flag for a cacheable block of ``n`` tokens: "<min-cache" (below Anthropic's
+    minimum, never cached), "~min-cache" (cached, but with less than CACHE_MARGIN headroom)
+    or "" (comfortably cacheable). The prompt tests hold arbiter blocks to ""."""
+    claude = tokens.claude(n)
+    if claude < ANTHROPIC_MIN_CACHE:
+        return "<min-cache"
+    return "~min-cache" if claude < ANTHROPIC_MIN_CACHE * CACHE_MARGIN else ""
 
 
 def _prompt_text(messages: Sequence[dict[str, Any]]) -> str:
@@ -127,7 +145,7 @@ class _Messages:
             key = (kw["model"], blocks[0]["text"])
             if key in self.sdk.cache:
                 read = stable
-            elif stable >= ANTHROPIC_MIN_CACHE:
+            elif cacheable(stable):
                 write = stable
                 self.sdk.cache.add(key)
         total = tokens.count(_prompt_text(convo))
