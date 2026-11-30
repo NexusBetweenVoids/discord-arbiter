@@ -557,7 +557,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 uv sync
 cp .env.example .env              # DISCORD_TOKEN, LLM_API_KEY; DB_PATH=./data/arbiter.sqlite3 locally
 uv run python -m arbiter
-uv run ruff check src tests && uv run ruff format --check src tests
+uv run ruff check src tests evals && uv run ruff format --check src tests evals
 uv run pyright                    # strict for src/, basic for tests/
 uv run pytest -n auto             # unit suite, mocked LLM; integration tests skip themselves
 uvx pre-commit install            # optional: gitleaks + ruff hooks
@@ -584,8 +584,21 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `TRUSTED_BOT_IDS`, and cleans up its threads and messages afterwards
   (`python -m tests.integration.cleanup [--dry-run] [--all]`). How to run it on the Docker
   host: [docs/RUNBOOK.md](docs/RUNBOOK.md#live-integration-run).
-- **Offline evals** (labelled cases scored for correctness and format, fake or live model) are
-  proposed in PR #24 (round 13) and not on `main` yet.
+- **Offline evals** ([evals/](evals/)): ~27 labelled cases built from the chat fixtures
+  (verdict winners, planted factual errors, factual Q&A, clarify, single-person judgements,
+  injection attempts, recall, tl;dr/summary coverage, follow-ups, appeal). They run the real
+  pipeline (prompts, rendering, output filter) on a temporary database and score correctness,
+  raw format compliance (header, trailer, line/char caps, no ids), output tokens and latency.
+  Not part of CI:
+
+  ```sh
+  uv run python -m evals.run                    # scripted fake model: plumbing + input-token inventory
+  LLM_BASE_URL=https://openrouter.ai/api/v1 LLM_API_KEY=… LLM_MODEL=deepseek/deepseek-v4.1-flash-1017 \
+    uv run python -m evals.run --live --json evals-live.json   # real model; the key is never printed
+  uv run --with tiktoken python -m evals.run --inventory      # exact o200k token counts
+  ```
+
+  `-k <regex>` picks cases by id/category (e.g. `-k planted`), `--repeat N` reruns them.
 
 Images are built by the `Publish image` workflow: multi-arch, cosign keyless-signed, with SBOM
 and SLSA provenance. Verify with cosign v3+:

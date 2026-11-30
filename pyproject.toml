@@ -95,6 +95,7 @@ max-complexity = 15
     "BLE001", "PLW0108", "PERF401",  # test helpers favour clarity
     "PLE2502",  # injection tests embed bidi control characters on purpose
 ]
+"evals/cases.py" = ["E501"]  # chat fixtures read better unwrapped
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
