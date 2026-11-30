@@ -63,12 +63,12 @@ class GatedCommandTree(app_commands.CommandTree[Any]):
     """The command tree, with the allowlist checked once for every slash command, context
     menu and autocomplete before anything runs."""
 
-    def __init__(self, client: discord.Client, settings: Settings) -> None:
+    def __init__(self, client: ArbiterBot) -> None:
         super().__init__(client)
-        self.settings = settings
+        self.bot = client
 
     async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
-        return await interaction_allowed(self.settings, interaction)
+        return await interaction_allowed(self.bot.settings, interaction)
 
 
 async def on_guild_join(bot: ArbiterBot, guild: Any) -> bool:

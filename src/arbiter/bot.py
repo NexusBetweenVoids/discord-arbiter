@@ -137,7 +137,7 @@ class ArbiterBot(discord.Client):
         self.settings = settings
         self.db = db
         # ALLOWED_GUILD_IDS is checked once for every command (arbiter.allowlist).
-        self.tree = allowlist.GatedCommandTree(self, settings)
+        self.tree = allowlist.GatedCommandTree(self)
         self.aliases = AliasStore(db)
         self.arbiter_llm: LLMClient | AnthropicClient
         self.selector_llm: LLMClient | AnthropicClient
@@ -268,7 +268,7 @@ class ArbiterBot(discord.Client):
             self.ingestor,
             self._fetch_page,
             on_finished=self._import_finished,
-            guild_allowed=settings.guild_allowed,
+            guild_allowed=self.guild_allowed,
         )
         self._tasks: set[asyncio.Task[Any]] = set()
         # (verdict id, user id) pairs that already used their cooldown-free follow-up.
@@ -459,6 +459,10 @@ class ArbiterBot(discord.Client):
             return
         # discord.py calls on_error from inside its except block, so exc_info is set.
         log.exception("Ignoring exception in %s", event_method)  # noqa: LOG004
+
+    def guild_allowed(self, guild_id: int | None) -> bool:
+        """ALLOWED_GUILD_IDS check against the current settings (arbiter.allowlist)."""
+        return self.settings.guild_allowed(guild_id)
 
     def bot_role_ids_for(self, guild_id: int) -> list[int]:
         guild = self.get_guild(guild_id)
@@ -926,7 +930,7 @@ class ArbiterBot(discord.Client):
         if w.archived == archived:
             return
         await self.db.set_archived(thread_id, archived)
-        if not archived and w.active:
+        if not archived and w.active and self.settings.guild_allowed(w.guild_id):
             self.spawn(self.sync_channel(thread_id), f"unarchive-{thread_id}")
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
@@ -1297,6 +1301,8 @@ class ArbiterBot(discord.Client):
         if not done:
             return
         jobs = await self.db.list_import_jobs(root_id=root_id)
+        if jobs and not self.settings.guild_allowed(jobs[0].guild_id):
+            return  # ALLOWED_GUILD_IDS: kept pending (announced if the guild is allowed again)
         notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
         if not notice_ids:
             return  # already announced, or a background (startup/thread) import

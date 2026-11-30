@@ -18,8 +18,8 @@ from arbiter.bot import ArbiterBot
 from arbiter.config import Settings
 from arbiter.ingest import HistoryImporter, Ingestor
 
-from .conftest import BOT_ID, CHAN_A, GUILD
-from .test_bot import FakeInteraction, FakeMessage, bot, seed, verdict  # noqa: F401
+from .conftest import BOT_ID, CHAN_A, CHAN_B, GUILD, THREAD_A
+from .test_bot import FakeChannel, FakeInteraction, FakeMessage, bot, seed, verdict  # noqa: F401
 from .test_reaction_summon import ReactChannel, payload, rbot  # noqa: F401
 
 OTHER = 4242
@@ -27,6 +27,12 @@ OTHER = 4242
 
 def make(**kw: Any) -> Settings:
     return Settings(_env_file=None, discord_token="x", llm_api_key="x", **kw)  # type: ignore[call-arg]
+
+
+def restrict(b: Any, ids: str) -> None:
+    """Give the bot validated settings with ALLOWED_GUILD_IDS=ids (everything else kept), as
+    if it had started with them: the parsed set is only computed by the validator."""
+    b.settings = Settings.model_validate({**b.settings.model_dump(), "allowed_guild_ids": ids})
 
 
 # ---------------------------------------------------------------- parsing
@@ -66,7 +72,7 @@ def test_rejects_non_numeric_entries(bad):
 # ---------------------------------------------------------------- message gate
 async def test_message_from_other_guild_is_ignored(bot):  # noqa: F811
     await seed(bot.db)
-    bot.settings.allowed_guild_ids = str(OTHER)
+    restrict(bot, str(OTHER))
     before = await bot.db.count_messages(CHAN_A)
     m = FakeMessage(f"<@{BOT_ID}> who's right?")
     await bot.on_message(m)
@@ -76,7 +82,7 @@ async def test_message_from_other_guild_is_ignored(bot):  # noqa: F811
 
 async def test_message_in_allowed_guild_still_summons(bot):  # noqa: F811
     await seed(bot.db)
-    bot.settings.allowed_guild_ids = f"{OTHER},{GUILD}"
+    restrict(bot, f"{OTHER},{GUILD}")
     bot.pipeline.arbiter.responses.append(verdict())
     m = FakeMessage(f"<@{BOT_ID}> who's right?")
     await bot.on_message(m)
@@ -93,17 +99,17 @@ async def test_empty_allowlist_is_unchanged(bot):  # noqa: F811
 
 
 async def test_reaction_summon_from_other_guild_is_ignored(rbot):  # noqa: F811
-    rbot.settings.allowed_guild_ids = str(OTHER)
+    restrict(rbot, str(OTHER))
     rbot.pipeline.arbiter.responses.append(verdict())
     m = rbot.ch.add()
     await rbot.on_raw_reaction_add(payload(m))
     assert m.log == [] and rbot.ch.fetches == 0 and rbot.pipeline.arbiter.calls == []
-    rbot.settings.allowed_guild_ids = str(GUILD)
+    restrict(rbot, str(GUILD))
     assert await rbot.reaction_summoner.handle(payload(m))
 
 
 async def test_thread_and_member_events_from_other_guild_are_ignored(bot, monkeypatch):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(OTHER)
+    restrict(bot, str(OTHER))
 
     async def boom(*a: Any, **k: Any) -> Any:
         raise AssertionError("must not touch the database")
@@ -126,7 +132,7 @@ def gated(interaction: FakeInteraction, *, guild_id: int | None, kind: Any = Non
 
 async def test_tree_is_gated(bot):  # noqa: F811
     assert isinstance(bot.tree, allowlist.GatedCommandTree)
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     ok = gated(FakeInteraction(), guild_id=GUILD)
     assert await bot.tree.interaction_check(ok)  # type: ignore[arg-type]
     assert ok.timeline == []
@@ -145,7 +151,7 @@ async def test_tree_unchanged_without_allowlist(bot):  # noqa: F811
 
 
 async def test_autocomplete_from_other_guild_gets_no_choices(bot):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     i = gated(FakeInteraction(), guild_id=OTHER, kind=discord.InteractionType.autocomplete)
     got: list[Any] = []
 
@@ -158,7 +164,7 @@ async def test_autocomplete_from_other_guild_gets_no_choices(bot):  # noqa: F811
 
 
 async def test_already_answered_or_failing_response_is_tolerated(bot):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     i = gated(FakeInteraction(), guild_id=OTHER)
     type(i.response).done = True
     assert not await allowlist.interaction_allowed(bot.settings, i)  # type: ignore[arg-type]
@@ -174,7 +180,7 @@ async def test_already_answered_or_failing_response_is_tolerated(bot):  # noqa: 
 
 
 async def test_buttons_and_appeal_modal_are_gated(bot):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     button = buttons.VerdictButton("why", 1)
     modal = buttons.AppealModal(bot, 1)
     for check in (button.interaction_check, modal.interaction_check):
@@ -205,7 +211,7 @@ class JoinedGuild:
 
 
 async def test_join_of_other_guild_leaves_without_welcome(bot, monkeypatch, caplog):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     bot.settings.welcome_message = True
     welcomed: list[Any] = []
 
@@ -232,7 +238,7 @@ async def test_join_without_allowlist_never_leaves(bot):  # noqa: F811
 
 
 async def test_failed_leave_is_logged(bot, caplog):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     g = JoinedGuild(OTHER, fail=True)
     with caplog.at_level(logging.ERROR, logger="arbiter.allowlist"):
         assert await allowlist.on_guild_join(bot, g)
@@ -240,7 +246,7 @@ async def test_failed_leave_is_logged(bot, caplog):  # noqa: F811
 
 
 async def test_startup_warns_about_other_guilds_but_never_leaves(bot, monkeypatch, caplog):  # noqa: F811
-    bot.settings.allowed_guild_ids = str(GUILD)
+    restrict(bot, str(GUILD))
     current = [JoinedGuild(GUILD), JoinedGuild(OTHER), JoinedGuild(7)]
     monkeypatch.setattr(ArbiterBot, "guilds", property(lambda s: current))
     monkeypatch.setattr(bot, "request_sync", lambda why: None)
@@ -259,26 +265,73 @@ async def test_startup_log_silent_without_allowlist(bot, monkeypatch, caplog):  
     with caplog.at_level(logging.INFO, logger="arbiter.allowlist"):
         assert allowlist.log_startup(bot) == []
     assert caplog.records == []
-    bot.settings.allowed_guild_ids = str(OTHER)
+    restrict(bot, str(OTHER))
     assert allowlist.log_startup(bot) == []  # all current guilds allowed: no warning
 
 
 # ---------------------------------------------------------------- background jobs
 async def test_startup_sync_skips_other_guilds(bot, monkeypatch):  # noqa: F811
+    await bot.db.watch_channel(CHAN_B, OTHER)  # a watched root in a non-allowed guild
     synced: list[int] = []
+    discovered: list[int] = []
 
     async def sync_channel(cid: int, **kw: Any) -> int:
         synced.append(cid)
         return 0
 
+    async def discover_threads(parent: Any) -> int:
+        discovered.append(parent.id)
+        return 0
+
+    parents = {CHAN_A: FakeChannel(CHAN_A), CHAN_B: FakeChannel(CHAN_B)}
     monkeypatch.setattr(bot, "sync_channel", sync_channel)
-    monkeypatch.setattr(bot, "get_channel", lambda cid: None)
-    bot.settings.allowed_guild_ids = str(OTHER)
+    monkeypatch.setattr(bot, "discover_threads", discover_threads)
+    monkeypatch.setattr(bot, "get_channel", parents.get)
+    restrict(bot, str(GUILD))
     await bot.startup_sync()
-    assert synced == []
-    bot.settings.allowed_guild_ids = ""
+    assert discovered == [CHAN_A] and synced == [CHAN_A]
+    restrict(bot, "")  # unchanged without an allowlist: both
+    discovered.clear()
+    synced.clear()
     await bot.startup_sync()
-    assert synced == [CHAN_A]
+    assert sorted(discovered) == [CHAN_A, CHAN_B] and sorted(synced) == [CHAN_A, CHAN_B]
+
+
+async def test_unarchived_thread_of_other_guild_is_not_gap_filled(bot, monkeypatch):  # noqa: F811
+    await bot.db.watch_channel(THREAD_A, OTHER, parent_id=CHAN_A, archived=True)
+    spawned: list[str] = []
+
+    def spawn(coro: Any, name: str) -> None:
+        coro.close()
+        spawned.append(name)
+
+    monkeypatch.setattr(bot, "spawn", spawn)
+    restrict(bot, str(GUILD))
+    await bot.apply_thread_archive_state(THREAD_A, False)
+    w = await bot.db.get_watched(THREAD_A)
+    assert w is not None and not w.archived  # state still mirrored
+    assert spawned == []  # but no REST gap-fill in a non-allowed guild
+    restrict(bot, "")
+    await bot.apply_thread_archive_state(THREAD_A, True)
+    await bot.apply_thread_archive_state(THREAD_A, False)
+    assert spawned == [f"unarchive-{THREAD_A}"]
+
+
+async def test_import_notice_not_posted_in_other_guild(bot, monkeypatch):  # noqa: F811
+    ch = FakeChannel(CHAN_B)
+    monkeypatch.setattr(bot, "get_channel", lambda cid: ch if cid == CHAN_B else None)
+    await bot.db.watch_channel(CHAN_B, OTHER)
+    await bot.db.upsert_import_job(
+        CHAN_B, OTHER, CHAN_B, stop_before=None, notice_channel_id=CHAN_B
+    )
+    await bot.db.finish_import(CHAN_B)
+    restrict(bot, str(GUILD))
+    await bot.announce_pending_imports()
+    assert ch.sent == []
+    assert CHAN_B in await bot.db.pending_notice_roots()  # kept for later
+    restrict(bot, "")
+    await bot.announce_pending_imports()
+    assert len(ch.sent) == 1
 
 
 async def test_importer_skips_jobs_of_other_guilds(db):
@@ -306,6 +359,6 @@ async def test_button_sweep_skips_other_guilds(bot):  # noqa: F811
     v = await bot.db.last_verdict(CHAN_A)
     assert v is not None
     await verdict_extras.track_buttons(bot.db, v.id, time.time() - 1)
-    bot.settings.allowed_guild_ids = str(OTHER)
+    restrict(bot, str(OTHER))
     assert await buttons.sweep_once(bot) == 0
     assert await verdict_extras.get_buttons(bot.db, v.id) is not None  # still tracked
