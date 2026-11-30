@@ -32,16 +32,39 @@ _INST_TAGS = re.compile(r"\[(/?)(INST|SYS)\]", re.IGNORECASE)
 _DATA_TAGS = re.compile(r"</?\s*untrusted_chat_data\s*>", re.IGNORECASE)
 # Our delimiter's name anywhere in a message (also without brackets or with look-alike ones).
 _DATA_NAME = re.compile(r"untrusted[\s_-]*chat[\s_-]*data", re.IGNORECASE)
-# Invisible format characters (Unicode category Cf): zero-width spaces/joiners, soft hyphen,
-# bidi embeddings/overrides/isolates, and the "tag" block U+E0000–E007F, which models read as
-# ASCII while humans see nothing ("ASCII smuggling"). Stripped from everything a user wrote
-# before it reaches the model, and from every reply (output.py).
+# Invisible format characters (Unicode category Cf): zero-width spaces, bidi embeddings/
+# overrides/isolates and the "tag" block U+E0000–E007F, which models read as ASCII while humans
+# see nothing ("ASCII smuggling"). Stripped from everything a user wrote before it reaches the
+# model, and from every reply (output.py) — except where they carry meaning:
+#   * ZWNJ/ZWJ (U+200C/U+200D) join emoji (👨‍👩‍👧, 🏳️‍🌈) and shape Persian / Indic scripts:
+#     stripped only next to ASCII, which is where they would split a word like "un<ZWJ>trusted";
+#   * soft hyphen and LRM/RLM (U+00AD, U+200E, U+200F) are legitimate in words and bidi text:
+#     stripped only between two visible ASCII characters ("sys<SHY>tem:", "untrusted<LRM>_chat");
+#   * tag characters only survive inside the three RGI subdivision flags (England, Scotland,
+#     Wales: 🏴 + "gbeng"/"gbsct"/"gbwls" + CANCEL TAG).
 INVISIBLE = re.compile(
-    "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e\u200b-\u200f"
+    "[\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e\u200b"
     "\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd"
     "\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001"
     "\U000e0020-\U000e007f]"
+    "|(?<=[\x00-\x7f])[\u200c\u200d]|[\u200c\u200d](?=[\x00-\x7f])"
+    "|(?<=[\x21-\x7e])[\u00ad\u200e\u200f]+(?=[\x21-\x7e])"
 )
+_TAG_FLAG = (
+    "\U0001f3f4\U000e0067\U000e0062"
+    "(?:\U000e0065\U000e006e\U000e0067|\U000e0073\U000e0063\U000e0074"
+    "|\U000e0077\U000e006c\U000e0073)\U000e007f"
+)
+_INVISIBLE_OR_FLAG = re.compile(f"({_TAG_FLAG})|{INVISIBLE.pattern}")
+
+
+def strip_invisible(text: str) -> str:
+    """Remove invisible format characters (see :data:`INVISIBLE`), keeping subdivision flags."""
+    if text.isascii():
+        return text
+    return _INVISIBLE_OR_FLAG.sub(lambda m: m.group(1) or "", text)
+
+
 # What a user types can't look like our own rendering of *another* message: a line start
 # ("#13 14:05 Bob:", "#13 today 14:05", "#13 Mon 2025-11-24 14:05") or a reply marker. The
 # "#" becomes a fullwidth "＃", and a typed "⏎" (our newline marker) becomes "↵".
@@ -65,7 +88,7 @@ def estimate_tokens(text: str) -> int:
 
 def escape_untrusted(text: str, max_chars: int = 1500) -> str:
     """Neutralise structure in a chat message so it can only ever read as data."""
-    t = INVISIBLE.sub("", text)
+    t = strip_invisible(text)
     t = t.replace("\r\n", "\n").replace("\r", "\n").replace(NEWLINE_MARK, "↵")
     if not t.isascii() and "untrusted" in unicodedata.normalize("NFKC", t).lower():
         t = unicodedata.normalize("NFKC", t)  # fullwidth/compat look-alikes of our tags

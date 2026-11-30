@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import discord
 
-from arbiter.prompts import INVISIBLE
+from arbiter.prompts import strip_invisible
 
 # Nothing the bot sends may ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -99,10 +99,10 @@ def filter_output(
     are removed. ``final`` marks a final answer, which never starts with a status emoji."""
     allowed = {_norm_url(u) for u in allowed_urls}
     names = names or {}
-    t = INVISIBLE.sub("", text).replace("\r", "")
+    t = strip_invisible(text).replace("\r", "")
     # Mentions become display names FIRST, so a name (attacker-chosen) passes every filter
     # below like model text does: a name can't smuggle a link, invite, ping or heading.
-    t = _USER_MENTION.sub(lambda m: INVISIBLE.sub("", names.get(int(m.group(1)), "someone")), t)
+    t = _USER_MENTION.sub(lambda m: strip_invisible(names.get(int(m.group(1)), "someone")), t)
 
     # Masked links: keep only the label unless the target is an allowed source URL.
     def _masked(m: re.Match[str]) -> str:

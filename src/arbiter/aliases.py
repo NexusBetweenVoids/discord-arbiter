@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -298,7 +298,16 @@ class AliasStore:
         return stats
 
     # ------------------------------------------------------------ manual commands
-    async def set_manual(self, guild_id: int, user_id: int, alias: str) -> str | None:
+    async def set_manual(
+        self,
+        guild_id: int,
+        user_id: int,
+        alias: str,
+        *,
+        is_member: Callable[[int], bool] | None = None,
+    ) -> str | None:
+        """``is_member``: whether a user id is still in the guild (the bot's member cache);
+        names of people who left don't block an alias. Without it, every known member counts."""
         ignored = await self.db.ignored_words(guild_id)
         err = validate_alias(alias, ignored)
         if err:
@@ -307,8 +316,13 @@ class AliasStore:
         # Another member's real name is never an alias (no claiming "Bob" for yourself: the
         # model and /recall would mix the two people up). Same rule as for AI observations.
         for uid, names in (await self.db.get_members(guild_id)).items():
-            if uid != user_id and norm in {normalize(n) for n in names if n}:
-                return "That's another member's name, so it can't be an alias."
+            if uid == user_id or (is_member is not None and not is_member(uid)):
+                continue
+            if norm in {normalize(n) for n in names if n}:
+                return (
+                    f"“{clean_alias(alias)}” is the name of another member of this server, so "
+                    "it can't be an alias: verdicts and /recall would mix the two people up."
+                )
         manual = await self.db.list_aliases(guild_id, ["manual"], [user_id])
         if len(manual) >= MAX_MANUAL_ALIASES and norm not in {r["alias_norm"] for r in manual}:
             return f"A member can have at most {MAX_MANUAL_ALIASES} manual aliases."

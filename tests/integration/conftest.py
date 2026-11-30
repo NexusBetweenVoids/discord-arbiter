@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from tests.integration.cleanup import run_cleanup
-from tests.integration.driver import BotDB, Driver
+from tests.integration.driver import BotDB, BotDBUnreadable, Driver
 
 REQUIRED = (
     "ARBITER_TEST_TOKEN",
@@ -83,7 +83,12 @@ def db() -> BotDB:
     path = os.environ.get("ARBITER_TEST_DB_DIR")
     if not path or not (Path(path) / "arbiter.sqlite3").exists():
         pytest.skip("ARBITER_TEST_DB_DIR (read-only mount of the bot's /data) not set")
-    return BotDB(path)
+    db = BotDB(path)
+    try:
+        db.check_readable()
+    except BotDBUnreadable as exc:
+        pytest.skip(f"DB assertions skipped: {exc}")
+    return db
 
 
 @pytest.fixture(scope="session")

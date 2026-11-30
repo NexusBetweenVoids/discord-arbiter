@@ -51,7 +51,8 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
   schema-validated and ids are checked against the candidate set; every reply goes through an
   output filter (line/char caps, mentions stripped, links only if they appeared in the source
   messages) and is sent with `allowed_mentions=none`. Invisible Unicode (zero-width, bidi,
-  tag characters) is stripped both ways. Only members who can read the channel's history
+  tag characters) is stripped both ways; emoji/script joiners, soft hyphens and the subdivision
+  flags are kept where they carry meaning. Only members who can read the channel's history
   (View Channel + Read Message History) can summon Arbiter there.
 - **Usage limits**: per-user (20 s) and per-channel (5 s) cooldowns, per-guild daily cap (200,
   overridable per guild via the admin CLI), all switchable with `LIMITS_ENABLED`. A follow-up
@@ -306,18 +307,26 @@ Manage Threads for cleanup) in both channels, and its id must be in Arbiter's `T
 bots). Bots can't invoke slash commands, so only @mention/reply flows are covered; check
 `/appeal`, `/tldr-private`, `/summarize-private`, `/recall` etc. by hand.
 
-Run it on the Docker host in a throwaway container (the token never leaves the host):
+Run it on the Docker host in a throwaway container. The token never leaves the host: your
+shell reads `.tester-token` (mode 600, owned by root or by you, hence `sudo cat`) into a
+private env file (umask 077). The Docker CLI reads that file as you and passes the values via
+`--env-file`, so the token file itself is never mounted and uid 10001 never needs to read it. The
+container runs as **uid 10001**, the bot's user, because Arbiter's database is mode 600 and
+owned by it. Under any other uid the DB assertions are skipped with a "cannot read … mode 600"
+message. So the throwaway work dir is handed to 10001 first:
 
 ```sh
 D=$(mktemp -d); git archive HEAD | tar -x -C "$D"          # or copy a working tree
-E=$(umask 077; mktemp); { printf 'ARBITER_TEST_TOKEN=%s\n' "$(cat /opt/discord-arbiter/.tester-token)"
+sudo chown -R 10001:10001 "$D"                             # writable by the container user
+E=$(umask 077; mktemp); { printf 'ARBITER_TEST_TOKEN=%s\n' "$(sudo cat /opt/discord-arbiter/.tester-token)"
   echo ARBITER_TEST_BOT_ID=<arbiter id>; echo ARBITER_TEST_CHANNEL_A=<id>; echo ARBITER_TEST_CHANNEL_B=<id>
   echo ARBITER_TEST_DB_DIR=/arbdata; echo ARBITER_TEST_REPORT=/w/report.jsonl
   echo UV_CACHE_DIR=/tmp/uvcache; echo UV_PROJECT_ENVIRONMENT=/tmp/venv; echo HOME=/tmp; } > "$E"
-docker run --rm --user "$(id -u):$(id -g)" -v "$D:/w" -v /opt/discord-arbiter/data:/arbdata:ro \
+docker run --rm --user 10001:10001 -v "$D:/w" -v /opt/discord-arbiter/data:/arbdata:ro \
   -w /w --env-file "$E" ghcr.io/astral-sh/uv:python3.12-bookworm-slim \
   sh -c 'uv sync --locked -q && uv run pytest -m integration tests/integration -v -s'
-rm -rf "$D" "$E"
+sudo cat "$D/report.jsonl" > report.jsonl 2>/dev/null       # optional: keep the reply log
+sudo rm -rf "$D"; rm -f "$E"
 ```
 
 A run takes ~10 minutes and makes ~14 summons (real model calls): the driver respects the 20 s

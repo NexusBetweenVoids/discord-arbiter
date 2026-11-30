@@ -220,6 +220,17 @@ class Driver:
             time.sleep(2.0)
 
 
+class BotDBUnreadable(RuntimeError):
+    """The bot's database files can't be read by this process (they are mode 600, uid 10001)."""
+
+
+UNREADABLE_HINT = (
+    "cannot read {path}: {err}. Arbiter's database and its -wal/-shm are mode 600 owned by "
+    "uid 10001; run the integration harness as that user (docker run --user 10001:10001, "
+    "see README 'Integration tests')."
+)
+
+
 class BotDB:
     """Read-only view of Arbiter's SQLite DB: copies db + -wal + -shm from a read-only mount and
     opens the copy, so the live file is never opened (or locked) by the tests."""
@@ -227,12 +238,26 @@ class BotDB:
     def __init__(self, data_dir: str | Path) -> None:
         self.data_dir = Path(data_dir)
 
+    def check_readable(self) -> None:
+        """Raise :class:`BotDBUnreadable` (with what to do) unless every file can be read."""
+        for suffix in ("", "-wal", "-shm"):
+            src = self.data_dir / f"arbiter.sqlite3{suffix}"
+            try:
+                if src.exists():
+                    with src.open("rb") as f:
+                        f.read(1)
+            except OSError as exc:
+                raise BotDBUnreadable(UNREADABLE_HINT.format(path=src, err=exc)) from exc
+
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with tempfile.TemporaryDirectory() as tmp:
             for suffix in ("", "-wal", "-shm"):
                 src = self.data_dir / f"arbiter.sqlite3{suffix}"
                 if src.exists():
-                    shutil.copyfile(src, Path(tmp) / src.name)
+                    try:
+                        shutil.copyfile(src, Path(tmp) / src.name)
+                    except OSError as exc:
+                        raise BotDBUnreadable(UNREADABLE_HINT.format(path=src, err=exc)) from exc
             conn = sqlite3.connect(Path(tmp) / "arbiter.sqlite3")
             try:
                 conn.row_factory = sqlite3.Row

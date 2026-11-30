@@ -284,7 +284,10 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         await bot.db.upsert_member(
             interaction.guild.id, member.id, member.name, member.display_name
         )
-        err = await bot.aliases.set_manual(interaction.guild.id, member.id, alias)
+        guild = interaction.guild
+        err = await bot.aliases.set_manual(
+            guild.id, member.id, alias, is_member=lambda uid: guild.get_member(uid) is not None
+        )
         msg = err or f"✅ “{one_line(alias, 40)}” now refers to {member.display_name}."
         await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
 

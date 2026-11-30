@@ -362,7 +362,10 @@ def copy_to_dir(
         result = integrity_check(tmp)
         if result != "ok":
             raise BackupError(f"integrity_check failed on the copy: {result}")
-        os.chmod(tmp, PRIVATE_MODE)
+        # Best effort: NFS all_squash / sshfs / SMB mounts may refuse chmod (EPERM); the copy
+        # itself matters more than its mode there.
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, PRIVATE_MODE)
         _fsync_path(tmp)
         os.replace(tmp, dest)
         _fsync_path(copy_dir, directory=True)
