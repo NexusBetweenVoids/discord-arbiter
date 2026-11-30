@@ -10,6 +10,8 @@ from typing import Any, Protocol
 import openai
 from openai import AsyncOpenAI
 
+from arbiter import messages as msg
+
 try:  # openai >= 3 ships on httpx2; older releases on httpx
     import httpx2 as _httpx  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - depends on the installed openai
@@ -191,7 +193,7 @@ class LLMClient:
         except Exception as exc:
             raise _translate(exc) from exc
         if not resp.choices:
-            raise LLMError("⚠️ AI provider returned nothing, try again")
+            raise LLMError(msg.LLM_EMPTY)
         got = info if info is not None else CallInfo()
         got.finish_reason = resp.choices[0].finish_reason
         _fill_usage(got, getattr(resp, "usage", None))
@@ -299,16 +301,16 @@ def http_status(exc: BaseException | None) -> int | None:
 
 def _translate(exc: BaseException) -> LLMError:
     if isinstance(exc, openai.APITimeoutError | TimeoutError):
-        return LLMError("⚠️ AI provider timed out, try again", cause=exc)
+        return LLMError(msg.LLM_TIMEOUT, cause=exc)
     if isinstance(exc, openai.RateLimitError):
-        return LLMError("⚠️ AI provider is rate limiting, try again in a minute", cause=exc)
+        return LLMError(msg.LLM_RATE_LIMITED, cause=exc)
     if isinstance(exc, openai.AuthenticationError | openai.PermissionDeniedError):
         log.error("LLM authentication failed (check LLM_API_KEY)")
-        return LLMError("⚠️ AI provider rejected the bot's credentials", cause=exc)
+        return LLMError(msg.LLM_AUTH, cause=exc)
     if isinstance(exc, openai.APIConnectionError):
-        return LLMError("⚠️ Couldn't reach the AI provider, try again", cause=exc)
+        return LLMError(msg.LLM_UNREACHABLE, cause=exc)
     if isinstance(exc, openai.APIStatusError):
         log.warning("LLM API error: status %s", exc.status_code)
-        return LLMError("⚠️ AI provider error, try again", cause=exc)
+        return LLMError(msg.LLM_ERROR, cause=exc)
     log.exception("Unexpected LLM failure", exc_info=exc)
-    return LLMError("⚠️ Something went wrong talking to the AI, try again", cause=exc)
+    return LLMError(msg.LLM_UNEXPECTED, cause=exc)

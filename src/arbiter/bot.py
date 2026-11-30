@@ -16,6 +16,7 @@ import discord
 from discord import app_commands
 
 from arbiter import backup, commands, maintenance
+from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info
 from arbiter.db import Database, ImportJob
@@ -43,7 +44,10 @@ COUNT_CACHE_TTL = 300.0
 # within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
 EDIT_MIN_INTERVAL = 1.25
 FOLLOW_UP_MEMORY = 10_000
-HINT_INTERVAL = 600.0  # seconds between two NO_HISTORY_HINT replies to the same user/channel
+HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / no history) per user
+# Results that are refusals/errors, not answers: on a public slash command only the invoker
+# sees them (a mention summon has no private channel and replies as usual).
+PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
 
 
 def make_intents() -> discord.Intents:
@@ -134,7 +138,8 @@ class MessageProgress(ProgressEditor):
         else:
             await self.message.edit(content=text, allowed_mentions=NO_MENTIONS)
 
-    async def final(self, text: str) -> int | None:
+    async def final(self, text: str, *, private: bool = False) -> int | None:
+        # A message can't be private: refusals/errors are replies like any answer.
         await self._close()
         await self._send(text)
         return self.message.id if self.message else None
@@ -143,19 +148,26 @@ class MessageProgress(ProgressEditor):
 class InteractionProgress(ProgressEditor):
     """Deferred slash-command response, edited in place."""
 
-    def __init__(self, interaction: discord.Interaction) -> None:
+    def __init__(self, interaction: discord.Interaction, *, ephemeral: bool = False) -> None:
         super().__init__()
         self.interaction = interaction
+        self.ephemeral = ephemeral
 
     async def _send(self, text: str) -> Any:
         return await self.interaction.edit_original_response(
             content=text, allowed_mentions=NO_MENTIONS
         )
 
-    async def final(self, text: str) -> int | None:
+    async def final(self, text: str, *, private: bool = False) -> int | None:
+        """``private``: a refusal/error line — only the invoker sees it, even when the
+        command's answer would have been public (commands.reply_private)."""
         await self._close()
-        msg = await self._send(text)
-        return msg.id
+        if private and not self.ephemeral:
+            await commands.reply_private(self.interaction, text, ephemeral=False)
+            return None
+        sent = await self._send(text)
+        commands.mark_answered(self.interaction)
+        return sent.id
 
 
 async def keep_typing(channel: Any) -> None:
@@ -251,7 +263,7 @@ class ArbiterBot(discord.Client):
         # (verdict id, user id) pairs that already used their cooldown-free follow-up.
         self._follow_ups: OrderedDict[tuple[int, int], None] = OrderedDict()
         # (channel id, user id) -> when the "need Read Message History" hint was last sent.
-        self._hints: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._hints: OrderedDict[tuple[str, int, int], float] = OrderedDict()
         # Roots of a /watch whose thread import jobs are still being created.
         self._enumerating: set[int] = set()
         commands.register(self)
@@ -525,18 +537,19 @@ class ArbiterBot(discord.Client):
             await self.db.mark_summon(stored.id)
         if not recorded:
             with contextlib.suppress(discord.HTTPException):
-                await message.reply(
-                    commands.NOT_WATCHED_HINT, mention_author=False, allowed_mentions=NO_MENTIONS
-                )
+                if self._hint_due("not_watched", message.channel.id, message.author.id):
+                    await message.reply(
+                        msg.NOT_WATCHED, mention_author=False, allowed_mentions=NO_MENTIONS
+                    )
             return
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
             return  # paused: record, but stay silent
         if not await self.member_can_read_history(message):
-            if self._hint_due(message.channel.id, message.author.id):
+            if self._hint_due("no_history", message.channel.id, message.author.id):
                 with contextlib.suppress(discord.HTTPException):
                     await message.reply(
-                        commands.NO_HISTORY_HINT,
+                        msg.NO_HISTORY,
                         mention_author=False,
                         allowed_mentions=NO_MENTIONS,
                     )
@@ -612,10 +625,11 @@ class ArbiterBot(discord.Client):
                 return True
         return commands.can_read_history(perms)
 
-    def _hint_due(self, channel_id: int, user_id: int) -> bool:
-        """At most one NO_HISTORY_HINT per user and channel every HINT_INTERVAL seconds."""
+    def _hint_due(self, kind: str, channel_id: int, user_id: int) -> bool:
+        """At most one hint of ``kind`` ("not_watched" / "no_history") per user and channel
+        every HINT_INTERVAL seconds; each kind is throttled separately."""
         now = time.monotonic()
-        key = (channel_id, user_id)
+        key = (kind, channel_id, user_id)
         last = self._hints.get(key)
         if last is not None and now - last < HINT_INTERVAL:
             return False
@@ -692,7 +706,7 @@ class ArbiterBot(discord.Client):
     ) -> str | Ticket:
         paused, _ = await self.db.get_guild_settings(guild_id)
         if paused:
-            return "⏸️ Arbiter is paused in this server."
+            return msg.PAUSED
         return await self.limiter.acquire(guild_id, channel_id, user_id, exempt=exempt)
 
     async def run_summon(
@@ -712,10 +726,10 @@ class ArbiterBot(discord.Client):
             result = await self.pipeline.run(req, progress)
         except discord.HTTPException as exc:
             log.warning("Discord error during summon: %s", exc.status)
-            result = PipelineResult("⚠️ Discord error, try again", "error")
+            result = PipelineResult(msg.DISCORD_ERROR, "error")
         except Exception:
             log.exception("summon failed")
-            result = PipelineResult("⚠️ Something went wrong, try again", "error")
+            result = PipelineResult(msg.INTERNAL_ERROR, "error")
         finally:
             if typing is not None:
                 typing.cancel()
@@ -736,7 +750,7 @@ class ArbiterBot(discord.Client):
         delivered = False
         msg_id = None
         try:
-            msg_id = await progress.final(result.text)
+            msg_id = await progress.final(result.text, private=result.kind in PRIVATE_RESULT_KINDS)
             delivered = True
         except discord.HTTPException as exc:
             log.warning("could not deliver answer: %s", exc.status)
@@ -756,9 +770,14 @@ class ArbiterBot(discord.Client):
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
 
     async def run_interaction_summon(
-        self, interaction: discord.Interaction, req: SummonRequest, ticket: Ticket | None
+        self,
+        interaction: discord.Interaction,
+        req: SummonRequest,
+        ticket: Ticket | None,
+        *,
+        ephemeral: bool = False,
     ) -> None:
-        await self.run_summon(req, InteractionProgress(interaction), ticket)
+        await self.run_summon(req, InteractionProgress(interaction, ephemeral=ephemeral), ticket)
 
     async def run_interaction_appeal(
         self, interaction: discord.Interaction, argument: str, ticket: Ticket | None
@@ -776,7 +795,7 @@ class ArbiterBot(discord.Client):
             )
         except Exception:
             log.exception("appeal failed")
-            result = PipelineResult("⚠️ Something went wrong, try again", "error")
+            result = PipelineResult(msg.INTERNAL_ERROR, "error")
         await self._deliver(
             interaction.channel_id, interaction.user.id, argument, result, progress, ticket
         )
@@ -788,13 +807,13 @@ class ArbiterBot(discord.Client):
         try:
             if isinstance(target, discord.ForumChannel):
                 created = await target.create_thread(
-                    name="Arbiter is logging this forum",
-                    content=commands.WATCH_NOTICE,
+                    name=msg.WATCH_FORUM_POST_TITLE,
+                    content=msg.WATCH_NOTICE,
                     allowed_mentions=NO_MENTIONS,
                 )
                 return created.thread.id
             if hasattr(target, "send"):
-                await target.send(commands.WATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+                await target.send(msg.WATCH_NOTICE, allowed_mentions=NO_MENTIONS)
                 return target.id
         except discord.HTTPException as exc:
             log.warning("cannot post watch notice in %s: %s", target.id, exc.status)

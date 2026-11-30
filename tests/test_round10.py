@@ -143,7 +143,7 @@ async def test_follow_up_cooldown_exemption_is_once_per_user_and_verdict(bot):  
     calls = len(bot.pipeline.arbiter.calls)
     again = FakeMessage(f"<@{BOT_ID}> why really?", author=2, reply_to=vid)
     await bot.on_message(again)
-    assert "Slow down" in again.log[-1][1]
+    assert "⏳ Cooldown:" in again.log[-1][1]
     assert len(bot.pipeline.arbiter.calls) == calls  # no model call
     other = FakeMessage(f"<@{BOT_ID}> why?", author=3, reply_to=vid)
     await bot.on_message(other)  # another user's first follow-up is still exempt
@@ -450,7 +450,7 @@ async def test_rejudge_reply_gets_one_free_follow_up_too(bot):  # noqa: F811
     assert again.log[-1][1].startswith("⚖️ Bob wins")
     twice = FakeMessage(f"<@{BOT_ID}> judge it again!", author=2, reply_to=vid)
     await bot.on_message(twice)
-    assert "Slow down" in twice.log[-1][1]
+    assert "⏳ Cooldown:" in twice.log[-1][1]
 
 
 def test_backup_copy_survives_a_filesystem_that_refuses_chmod(tmp_path, monkeypatch):
@@ -570,7 +570,7 @@ async def test_alias_name_check_only_counts_current_members(db):
     await db.upsert_member(GUILD, 1, "bobby_b", "Bob")
     store = AliasStore(db)
     err = await store.set_manual(GUILD, 3, "Bob", is_member=lambda uid: True)
-    assert err is not None and "another member of this server" in err and "mix" in err
+    assert err is not None and "another member's name" in err and "mix" in err
     assert await store.set_manual(GUILD, 3, "Bob", is_member=lambda uid: uid != 1) is None
 
 

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from arbiter import admin, backup, maintenance
+from arbiter import admin, backup, maintenance, messages
 from arbiter.backup import BackupError, BackupResult, CopyResult
 from arbiter.commands import cap_set_text, cap_text, status_text
 from arbiter.db import MIGRATIONS, Database
@@ -548,31 +548,32 @@ async def test_cap_command(bot):  # noqa: F811
     c = cmd(bot, "arbiter", "cap")
     it = FakeInteraction(perms=Perms())
     await c.callback(it, value=5)
-    assert "Manage Server is required" in it.timeline[-1]
+    assert "You need Manage Server" in it.timeline[-1] and "ephemeral=True" in it.timeline[-1]
     assert (await bot.db.get_guild_settings(GUILD))[1] is None
 
     admin_perms = Perms(manage_guild=True)
     it = FakeInteraction(perms=admin_perms)
     await c.callback(it)
-    assert "**200** (bot default)" in it.timeline[-1] and "ephemeral=True" in it.timeline[-1]
+    assert it.timeline == ["defer(ephemeral=True)", "edit"]
+    assert "**200** (bot default)" in it.edits[-1]
 
     it = FakeInteraction(perms=admin_perms)
     await c.callback(it, value=7)
-    assert "set to 7 (was 200)" in it.timeline[-1] and "ephemeral=True" in it.timeline[-1]
+    assert "set to 7 (was 200)" in it.edits[-1] and it.timeline[0] == "defer(ephemeral=True)"
     assert await bot.limiter.daily_cap(GUILD) == 7
     assert (await bot.db.get_guild_settings(GUILD))[1] == 7  # same column as admin set-cap
 
     it = FakeInteraction(perms=admin_perms)
     await c.callback(it, value=bot.settings.guild_daily_cap_max + 1)
-    assert "between 1 and 1000" in it.timeline[-1]
+    assert "use 1–1000" in it.edits[-1]
     it = FakeInteraction(perms=admin_perms)
     await c.callback(it, value=3, reset=True)
-    assert "not both" in it.timeline[-1]
+    assert it.edits[-1] == messages.CAP_VALUE_AND_RESET
     assert await bot.limiter.daily_cap(GUILD) == 7
 
     it = FakeInteraction(perms=Perms(administrator=True))
     await c.callback(it, reset=True)
-    assert "reset to the bot default (200; was 7)" in it.timeline[-1]
+    assert "reset to the bot default (200; was 7)" in it.edits[-1]
     assert (await bot.db.get_guild_settings(GUILD))[1] is None
 
 

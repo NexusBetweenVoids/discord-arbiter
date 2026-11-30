@@ -45,7 +45,7 @@ Not intended for public distribution.
 - `@Arbiter <question>` in a watched channel, or `/ask question:<text>`.
 - A Discord **reply** to a bot message only counts as a summon if the message text contains an explicit @mention of the bot (Discord's automatic reply-mention does not count) — **except** a reply by the asked user to the bot's own clarifying question (§4.5) within 5 minutes.
 - Bare `@Arbiter` (no text) → infer intent from recent messages / the replied-to message; if unclear, ask (§4.5).
-- Summons in non-watched channels → one-line hint to use `/watch` (ephemeral where possible).
+- Summons in non-watched channels → one-line hint to use `/watch` (ephemeral where possible; for @mentions at most once per member and channel every 10 min).
 
 ### 3.3 Commands (v1)
 | Command | Who | Behaviour |
@@ -63,14 +63,17 @@ Not intended for public distribution.
 | `/watch`, `/unwatch` | Manage Channels | Channel enrolment |
 | `/arbiter status` | Manage Server (ephemeral) | Watched channels, message counts, today's usage, model, paused state, last backup (+ copy), DB/WAL size, free disk (warns < 1 GB or < 10 %) |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View/set this guild's daily summon cap, 1–`GUILD_DAILY_CAP_MAX` (1000); `reset` clears the override (same setting as the CLI `set-cap`) |
-| `/arbiter pause` / `resume` | Manage Server | Stop/resume answering in this guild (still records) |
-| `/arbiter verdicts off\|on` | Manage Server | Per-channel no-verdicts mode (answers/tldr still work) |
+| `/arbiter pause` / `resume` | Manage Server (public confirmation) | Stop/resume answering in this guild (still records) |
+| `/arbiter verdicts off\|on` | Manage Server (public confirmation) | Per-channel no-verdicts mode (answers/tldr still work) |
+| `/help` | anyone (ephemeral) | ≤8 lines: what Arbiter does + example invocations (incl. @mention); no links |
 | `/version` | anyone (ephemeral) | Bot version, git commit, model ids |
+
+Interaction rules: every command defers at once (`thinking`, ephemeral unless its answer is public) except `/help` and `/version`, which answer instantly; no command is left "thinking". Refusals/errors are one line — what happened, then what to do / when — from `arbiter.messages`; on slash commands they are ephemeral (a public deferral is deleted and replaced by a private follow-up). `/arbiter …` (Manage Server) and `/watch`/`/unwatch` (Manage Channels) set `default_member_permissions`; the server-side checks stay. `/alias remove` autocompletes known aliases (own only without Manage Server).
 
 ### 3.4 Progress feedback
 - Immediately on summon: typing indicator (background, never delays or fails the summon) + 1-line status reply, e.g. `🔍 Reading 143 messages…` → `⚖️ Deliberating…` (the second status only when the selector runs). Status/partial edits never block the pipeline: one editor task per summon sends the newest text, spaced ≥1.25 s apart; the final answer always wins and nothing is edited after it.
 - The status message is edited into the final answer. Streaming starts ~1 s after the first visible reply token, with edits at most every 1.5 s (usually ≤2 edits).
-- Errors: one line (e.g. `⚠️ AI provider timed out, try again`).
+- Errors: one line (e.g. `⚠️ The AI provider timed out — try again.`).
 
 ### 3.5 Answer format
 - Verdict: 2–3 lines. Winner first, then a one-line reason, optionally citing a timestamp/short quote.

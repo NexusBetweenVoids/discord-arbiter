@@ -19,6 +19,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from arbiter import messages as msg
 from arbiter.db import Database
 
 MAX_ALIAS_LEN = 32
@@ -62,14 +63,14 @@ def validate_alias(alias: str, ignored: Iterable[str] = ()) -> str | None:
     """Return an error string if the alias is not acceptable, else None."""
     a = _SPACES.sub(" ", unicodedata.normalize("NFKC", alias)).strip()
     if not a:
-        return "Alias is empty."
+        return msg.ALIAS_EMPTY
     if len(a) > MAX_ALIAS_LEN:
-        return f"Alias is longer than {MAX_ALIAS_LEN} characters."
+        return msg.alias_too_long(MAX_ALIAS_LEN)
     if not _ALLOWED.match(a) or "@" in a or "://" in a or a.startswith("<"):
-        return "Alias may only contain letters, digits, spaces and . ' - _"
+        return msg.ALIAS_BAD_CHARS
     n = normalize(a)
     if n in set(ignored):
-        return "That word is on this server's alias ignore list."
+        return msg.ALIAS_IGNORED_WORD
     return None
 
 
@@ -319,13 +320,10 @@ class AliasStore:
             if uid == user_id or (is_member is not None and not is_member(uid)):
                 continue
             if norm in {normalize(n) for n in names if n}:
-                return (
-                    f"“{clean_alias(alias)}” is the name of another member of this server, so "
-                    "it can't be an alias: verdicts and /recall would mix the two people up."
-                )
+                return msg.alias_is_member_name(clean_alias(alias))
         manual = await self.db.list_aliases(guild_id, ["manual"], [user_id])
         if len(manual) >= MAX_MANUAL_ALIASES and norm not in {r["alias_norm"] for r in manual}:
-            return f"A member can have at most {MAX_MANUAL_ALIASES} manual aliases."
+            return msg.alias_limit(MAX_MANUAL_ALIASES)
         await self.db.upsert_alias(
             guild_id, normalize(alias), clean_alias(alias), user_id, "manual", "manual"
         )
@@ -344,7 +342,7 @@ class AliasStore:
     async def ignore(self, guild_id: int, word: str) -> str | None:
         w = clean_alias(word)
         if not w or len(w) > MAX_ALIAS_LEN:
-            return f"Word must be 1–{MAX_ALIAS_LEN} characters."
+            return msg.ignore_word_length(MAX_ALIAS_LEN)
         await self.db.add_ignore(guild_id, normalize(w))
         return None
 
@@ -430,7 +428,7 @@ def format_alias_list(
         mark = "" if r["status"] == "confirmed" else " ✎"
         grouped[r["user_id"]].append(f"{r['alias']}{mark}")
     if not grouped:
-        return "No known aliases yet."
+        return msg.NO_ALIASES
     lines = []
     items = sorted(grouped.items(), key=lambda kv: names.get(kv[0], "").casefold())
     footer = "✎ = set manually"

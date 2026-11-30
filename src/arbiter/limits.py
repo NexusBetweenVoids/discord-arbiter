@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from arbiter import messages as msg
 from arbiter.db import Database
 
 
@@ -66,10 +67,10 @@ class Limiter:
         if self.cfg.enabled and not exempt:
             if prev_user is not None and now - prev_user < self.cfg.user_cooldown:
                 wait = math.ceil(self.cfg.user_cooldown - (now - prev_user))
-                return f"⏳ Slow down — you can summon me again in {wait}s."
+                return msg.cooldown_user(wait)
             if prev_chan is not None and now - prev_chan < self.cfg.channel_cooldown:
                 wait = math.ceil(self.cfg.channel_cooldown - (now - prev_chan))
-                return f"⏳ Still on cooldown in this channel, try again in {wait}s."
+                return msg.cooldown_channel(wait)
         if not exempt:
             # Exempt summons (clarify replies, verdict follow-ups, appeals) continue an earlier
             # summon: they neither check nor reset the cooldown timers.
@@ -96,9 +97,10 @@ class Limiter:
                 raise
             if used + self._inflight[guild_id] > cap:
                 await self.finish(claimed, ok=False)
-                return (
-                    f"🛑 Daily limit reached for this server ({cap} requests). Resets at 00:00 UTC."
-                )
+                # In-flight requests count as used (this refused one is not); never shown
+                # above the cap (a cap lowered below today's usage reads "cap/cap").
+                shown = min(used + self._inflight[guild_id], cap)
+                return msg.daily_cap(shown, cap, 86400 - claimed.at % 86400)
         return claimed
 
     async def finish(self, ticket: Ticket, ok: bool) -> None:

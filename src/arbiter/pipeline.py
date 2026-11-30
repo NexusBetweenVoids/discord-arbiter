@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from arbiter import messages as msg
 from arbiter import prompts
 from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
@@ -38,8 +39,8 @@ SELECTOR_MAX_TOKENS = 4000
 RECALL_PLANNER_MAX_TOKENS = 800
 RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
-CLARIFY_DEFAULT = "🤔 What should I rule on?"
-ALREADY_RULED = " (already ruled)"
+CLARIFY_DEFAULT = msg.CLARIFY_DEFAULT
+ALREADY_RULED = msg.ALREADY_RULED
 
 
 # ---------------------------------------------------------------------------
@@ -1162,9 +1163,9 @@ class Pipeline:
 
         if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
             hours = int(self.cfg.window_hours)
-            return PipelineResult(f"📭 Nothing to summarise from the last {hours} h here.", "info")
+            return PipelineResult(msg.nothing_to_summarise(hours), "info")
 
-        await progress.status(f"🔍 Reading {len(window)} messages…")
+        await progress.status(msg.reading(len(window)))
         names = await self.display_names(req.guild_id, window)
         names.setdefault(req.user_id, req.user_name)
         rendered = prompts.render_messages(window, names, self.cfg.tz)
@@ -1198,7 +1199,7 @@ class Pipeline:
             selected = continue_dispute(prev_msgs, window, after=prev_verdict.created_at)
             mode = "question" if follow_up_question else "verdict"
             if mode == "verdict" and not verdicts_enabled:
-                return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+                return PipelineResult(msg.VERDICTS_OFF, "info")
             # Messages older than the window: names, and short ids that don't clash with it.
             extra = [m for m in selected if m.id not in short_ids]
             for uid, n in (await self.display_names(req.guild_id, extra)).items():
@@ -1247,7 +1248,7 @@ class Pipeline:
                         # every topic of the latest conversation, not just one
                         selected, topic = self.latest_conversation(window), None
                     if mode == "verdict" and not verdicts_enabled:
-                        return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+                        return PipelineResult(msg.VERDICTS_OFF, "info")
                     if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
                             req.channel_id, [m.id for m in selected]
@@ -1331,7 +1332,7 @@ class Pipeline:
         if not skip:
             # Skip path: "Reading N messages" was just posted and the reply streams within
             # moments, so a second status edit would only use up the edit rate limit.
-            await progress.status("⚖️ Deliberating…")
+            await progress.status(msg.DELIBERATING)
 
         cache_hit: dict[str, VerdictRecord] = {}
 
@@ -1380,7 +1381,7 @@ class Pipeline:
             else:
                 return PipelineResult(clarify_question(body), "clarify", selector_skipped=skip)
         if not body:
-            return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
+            return PipelineResult(msg.NO_ANSWER, "error")
 
         if (
             mode in ("tldr", "summary")
@@ -1460,18 +1461,18 @@ class Pipeline:
     ) -> PipelineResult:
         watched = await self.db.get_watched(channel_id)
         if watched is not None and not watched.verdicts_enabled:
-            return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+            return PipelineResult(msg.VERDICTS_OFF, "info")
         # The newest original verdict (an appeal ruling written later must not hide a verdict
         # made while that appeal was being judged).
         last = await self.db.last_verdict(channel_id, kind="verdict")
         if last is None:
-            return PipelineResult("There's no verdict to appeal in this channel.", "info")
+            return PipelineResult(msg.APPEAL_NO_VERDICT, "info")
         if last.final or await self.db.has_appeal_ruling(last.id):
-            return PipelineResult("That ruling came from an appeal and is final.", "info")
+            return PipelineResult(msg.APPEAL_FINAL, "info")
         if user_id not in last.parties:
-            return PipelineResult("Only a party in the last verdict can appeal it.", "info")
+            return PipelineResult(msg.APPEAL_NOT_PARTY, "info")
         if not await self.db.record_appeal(last.id, user_id):
-            return PipelineResult("You already appealed this verdict.", "info")
+            return PipelineResult(msg.APPEAL_ALREADY, "info")
         try:
             return await self._judge_appeal(
                 guild_id, channel_id, user_id, user_name, argument, progress, last
@@ -1496,7 +1497,7 @@ class Pipeline:
                 m.id for m in await self.db.get_messages_by_ids(channel_id, last.message_ids)
             }
             snap = [s for s in last.snapshot if s["id"] in existing]  # deleted msgs never reach AI
-            await progress.status(f"🔍 Re-reading {len(snap)} messages…")
+            await progress.status(msg.re_reading(len(snap)))
             payload = {
                 "appellant": prompts.escape_name(user_name),
                 "appeal_argument": prompts.escape_untrusted(argument or "(no argument given)", 800),
@@ -1504,7 +1505,7 @@ class Pipeline:
                 "original_question": prompts.escape_untrusted(last.question, 300),
                 "messages": [_snapshot_line(s, self.cfg.tz) for s in snap],
             }
-            await progress.status("⚖️ Reconsidering…")
+            await progress.status(msg.RECONSIDERING)
             names = {s["author_id"]: s["author"] for s in snap}
             header, body, _ = await self._generate(
                 prompts.arbiter_system("appeal", want_ids=False),
@@ -1519,7 +1520,7 @@ class Pipeline:
             return PipelineResult(exc.user_message, "error")
         if not body:
             await self.db.release_appeal(last.id, user_id)
-            return PipelineResult("⚠️ I couldn't reach a ruling, try again.", "error")
+            return PipelineResult(msg.NO_RULING, "error")
         if "final" not in body.split("\n")[0].lower():
             body = "⚖️ Final ruling: " + body.removeprefix("⚖️").lstrip()
         # Re-apply the filter so the prefix can't push the reply past the caps.
@@ -1650,17 +1651,15 @@ class Pipeline:
         return sorted(collected.values(), key=lambda m: (m.created_at, m.id))
 
     async def recall(self, req: SummonRequest, progress: Progress, *, query: str) -> PipelineResult:
-        await progress.status("🔎 Searching this channel's history…")
+        await progress.status(msg.SEARCHING_HISTORY)
         members, aliases = await self.channel_people(req.guild_id, req.channel_id)
         plan = await self.plan_recall(query, members, aliases)
         found = await self.recall_search(
             req.channel_id, req.guild_id, plan, people=(members, aliases)
         )
         if not found:
-            return PipelineResult(
-                "🔎 I couldn't find anything about that in this channel's history.", "answer"
-            )
-        await progress.status(f"📜 Reading {len(found)} old messages…")
+            return PipelineResult(msg.RECALL_NOTHING, "answer")
+        await progress.status(msg.reading_old(len(found)))
         names = await self.display_names(req.guild_id, found)
         now = datetime.fromtimestamp(self.clock(), self.cfg.tz)
         rendered = prompts.render_messages(
@@ -1683,7 +1682,7 @@ class Pipeline:
             internal_ids=rendered.short_to_id.keys(),
         )
         if not body:
-            return PipelineResult("⚠️ I couldn't come up with an answer, try rephrasing.", "error")
+            return PipelineResult(msg.NO_ANSWER, "error")
         return PipelineResult(body, "answer", selected_ids=[m.id for m in found])
 
 
@@ -1729,10 +1728,9 @@ def _snapshot_line(s: Mapping[str, Any], tz: ZoneInfo) -> str:
 
 def import_notice(count: int, oldest_at: float | None, tz: ZoneInfo) -> str:
     if count == 0 or oldest_at is None:
-        return "📥 History import finished — nothing older to import."
+        return msg.IMPORT_NOTHING
     year = datetime.fromtimestamp(oldest_at, tz).year
-    noun = "message" if count == 1 else "messages"
-    return f"📥 Imported {format_import_count(count)} {noun} back to {year}."
+    return msg.imported(format_import_count(count), count, year)
 
 
 __all__ = [

@@ -21,7 +21,7 @@ async def test_user_cooldown(db, clock):
 async def test_channel_cooldown(db, clock):
     lim = Limiter(db, LimitConfig(user_cooldown=0, channel_cooldown=5), clock)
     assert await lim.check_and_record(GUILD, CHAN_A, 1) is None
-    assert "channel" in await lim.check_and_record(GUILD, CHAN_A, 2)
+    assert "Channel cooldown" in await lim.check_and_record(GUILD, CHAN_A, 2)
     assert await lim.check_and_record(GUILD, CHAN_B, 2) is None
     clock.advance(5)
     assert await lim.check_and_record(GUILD, CHAN_A, 2) is None
@@ -74,7 +74,7 @@ async def test_failed_exempt_leaves_cooldown_alone(db, clock):
     clock.advance(1)
     t = await lim.acquire(GUILD, CHAN_A, 1, exempt=True)
     await lim.finish(t, ok=False)
-    assert "Slow down" in await lim.check_and_record(GUILD, CHAN_A, 1)
+    assert "⏳ Cooldown:" in await lim.check_and_record(GUILD, CHAN_A, 1)
 
 
 async def test_cooldown_claimed_before_any_await(db, clock):

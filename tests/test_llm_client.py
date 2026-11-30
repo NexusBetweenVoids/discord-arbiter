@@ -71,7 +71,7 @@ async def test_timeout_maps_to_one_line_error(server):
     c = client(server.url, timeout=0.3)
     with pytest.raises(LLMError) as exc:
         await c.complete([{"role": "user", "content": "slow"}])
-    assert exc.value.user_message == "⚠️ AI provider timed out, try again"
+    assert exc.value.user_message == "⚠️ The AI provider timed out — try again."
     await c.aclose()
 
 

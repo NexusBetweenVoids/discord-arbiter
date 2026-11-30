@@ -8,6 +8,7 @@ import re
 
 import pytest
 
+from arbiter import messages
 from arbiter.llm import LLMError
 from arbiter.pipeline import (
     ALREADY_RULED,
@@ -310,7 +311,7 @@ async def test_verdicts_off_with_selector(db, clock):
     sel = FakeLLM([selector_reply()])
     arb = FakeLLM()
     r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
-    assert r.text == "⚖️ Verdicts are off in this channel." and arb.calls == []
+    assert r.text == messages.VERDICTS_OFF and arb.calls == []
 
 
 async def test_verdicts_off_skip_path_never_records_verdict(db, clock):
