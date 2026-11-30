@@ -1051,6 +1051,8 @@ class Pipeline:
         rendered: prompts.RenderedWindow,
         names: Mapping[int, str],
         replied: StoredMessage | None,
+        *,
+        prev: VerdictRecord | None = None,
     ) -> tuple[SelectorOutput, list[int]]:
         user_keys, cand_aliases = await self.alias_context(req, window)
         confirmed = await self.aliases.injectable(req.guild_id, user_keys.keys())
@@ -1071,6 +1073,14 @@ class Pipeline:
                 "topic": prompts.escape_untrusted(req.topic or "", 200) or None,
             },
         }
+        if prev is not None:
+            # Follow-up on a verdict whose messages are gone/unknown: describe the ruling so
+            # the selector picks that same dispute, not just the most recent discussion.
+            payload["previous_verdict"] = {
+                "question": prompts.escape_untrusted(prev.question, 300),
+                "winner": prompts.escape_name(prev.winner) if prev.winner else None,
+                "verdict": prompts.escape_untrusted(prev.answer, 300),
+            }
         messages = [
             {"role": "system", "content": prompts.SELECTOR_SYSTEM},
             {"role": "user", "content": prompts.data_block(payload)},
@@ -1126,6 +1136,11 @@ class Pipeline:
         replied: StoredMessage | None = None
         if req.reply_to_id is not None:
             replied = await self.db.get_message(req.channel_id, req.reply_to_id)
+        # The previous verdict's messages that still exist in this channel (deleted messages
+        # are gone from the table; ids from other channels are dropped).
+        prev_msgs: list[StoredMessage] = []
+        if prev_verdict is not None:
+            prev_msgs = await self.db.get_messages_by_ids(req.channel_id, prev_verdict.message_ids)
 
         # Follow-ups on a verdict and clarify continuations are new questions about a ruling:
         # they never get the "(already ruled)" cache (SPEC §4.4 cache is for re-asks only).
@@ -1164,9 +1179,28 @@ class Pipeline:
             selected = self.latest_conversation(window)
         if skip and mode == "auto" and await self.should_recall(req, window):
             return await self.recall(req, progress, query=req.text)
-        if not skip:
+        # A re-judge of / follow-up on a verdict is about THAT dispute. The selector can't see
+        # which verdict is being replied to (the bot's replies aren't stored) and would pick the
+        # most recent discussion, so reuse the verdict's own messages (+ later replies to them).
+        short_ids: dict[int, str] = dict(rendered.id_to_short)
+        pinned = not skip and req.mode == "ask" and bool(prev_msgs)
+        if pinned:
+            assert prev_verdict is not None  # noqa: S101 - prev_msgs implies prev_verdict
+            selected = continue_dispute(prev_msgs, window, after=prev_verdict.created_at)
+            mode = "question" if follow_up_question else "verdict"
+            if mode == "verdict" and not verdicts_enabled:
+                return PipelineResult("⚖️ Verdicts are off in this channel.", "info")
+            # Messages older than the window: names, and short ids that don't clash with it.
+            extra = [m for m in selected if m.id not in short_ids]
+            for uid, n in (await self.display_names(req.guild_id, extra)).items():
+                names.setdefault(uid, n)
+            for i, m in enumerate(extra, start=len(window) + 1):
+                short_ids[m.id] = str(i)
+        if not skip and not pinned:
             try:
-                sel, ids = await self.run_selector(req, window, rendered, names, replied)
+                sel, ids = await self.run_selector(
+                    req, window, rendered, names, replied, prev=prev_verdict
+                )
             except (LLMError, SelectorError) as exc:
                 log.warning(
                     "selector failed after retry (%s); falling back to recent window",
@@ -1224,10 +1258,7 @@ class Pipeline:
         # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
         prev_payload = None
         if prev_verdict is not None:
-            still_there = {
-                m.id
-                for m in await self.db.get_messages_by_ids(req.channel_id, prev_verdict.message_ids)
-            }
+            still_there = {m.id for m in prev_msgs}
             prev_payload = {
                 "verdict": prompts.escape_untrusted(prev_verdict.answer, 600),
                 "based_on": [
@@ -1237,9 +1268,7 @@ class Pipeline:
                 ],
             }
 
-        sel_rendered = prompts.render_messages(
-            selected, names, self.cfg.tz, short_ids=rendered.id_to_short
-        )
+        sel_rendered = prompts.render_messages(selected, names, self.cfg.tz, short_ids=short_ids)
         user_keys_names = {m.author_id: names.get(m.author_id, m.author_name) for m in selected}
         confirmed = await self.aliases.injectable(req.guild_id, user_keys_names.keys())
         # Stable content first (messages, people), per-summon fields last (prompt caching).
@@ -1321,7 +1350,7 @@ class Pipeline:
             max_tokens=(SUMMARY_MAX_TOKENS if mode == "summary" else ARBITER_MAX_TOKENS)
             + (ALIAS_HEADER_TOKENS if skip else 0),
             honour_header_kind=mode == "auto",
-            internal_ids=rendered.short_to_id.keys(),
+            internal_ids=short_ids.values(),
         )
         if skip and header is not None and "aliases" in header:
             await self.apply_alias_feedback(
@@ -1650,6 +1679,20 @@ class Pipeline:
 
 
 # ---------------------------------------------------------------------------
+def continue_dispute(
+    base: Sequence[StoredMessage], window: Sequence[StoredMessage], *, after: float
+) -> list[StoredMessage]:
+    """A previous verdict's messages plus window messages posted after the verdict that reply
+    (directly or through a chain) to them, in chronological order."""
+    ids = {m.id for m in base}
+    out = {m.id: m for m in base}
+    for m in sorted(window, key=lambda m: (m.created_at, m.id)):
+        if m.created_at > after and m.reply_to_id in ids:
+            ids.add(m.id)
+            out[m.id] = m
+    return sorted(out.values(), key=lambda m: (m.created_at, m.id))
+
+
 def _replied_line(replied: StoredMessage | None, rendered: prompts.RenderedWindow) -> str | None:
     if replied is None:
         return None
