@@ -41,7 +41,7 @@ REFUSAL_PREFIXES = ("⚠️", "⏳", "🛑", "🔒")
 @pytest.mark.parametrize("key", sorted(messages.catalogue()))
 def test_every_message_follows_the_voice(key):
     text = messages.catalogue()[key]
-    if key in ("HELP", "WELCOME"):  # multi-line by design; checked in their own tests
+    if key in ("HELP", "WELCOME", "help_text()"):  # multi-line by design; own tests
         return
     if key.startswith("appeal_statement"):
         # Two lines by design: who appealed, then their argument as a quote.

@@ -123,6 +123,7 @@ async def test_help_and_status_show_personality(bot):  # noqa: F811
     await cmd(bot, "help").callback(it)
     assert len(it.timeline) == 1 and "Personality here: **roast**" in it.timeline[0]
     assert msg.help_text(None) == msg.HELP
+    assert len(msg.help_text("based").splitlines()) <= 8 and len(msg.help_text("based")) < 1000
     guild = SimpleNamespace(id=GUILD, get_channel_or_thread=lambda i: None)
     text = await bot.status_text(guild)  # type: ignore[arg-type]
     assert text.splitlines()[1].endswith(" · personality roast")
