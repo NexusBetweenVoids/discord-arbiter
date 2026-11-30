@@ -15,7 +15,7 @@ from arbiter.bot import make_intents
 from arbiter.config import Settings
 from arbiter.reaction_summon import DEDUPE_TTL, ReactionSummoner, emoji_matches
 
-from .conftest import CHAN_A, CHAN_B, GUILD
+from .conftest import CHAN_A, CHAN_B, GUILD, msg
 from .test_bot import BOT_ID, FakeChannel, FakeMessage, bot, seed, verdict  # noqa: F401
 
 _seq = itertools.count(1)
@@ -215,12 +215,22 @@ async def test_bot_dispatches_raw_reaction_add(rbot):
     assert m.log[-1][1].startswith("⚖️ Kim wins")
 
 
-async def test_reactor_without_read_history_is_ignored(rbot):
-    """Same rule as a mention: no Read Message History → no summon (silent for a reaction)."""
+async def test_reactor_without_read_history_sees_only_the_reacted_message(rbot):
+    """Same rule as a mention (open question 10): no Read Message History → the summon runs
+    on the reactor's own messages plus the reacted-on message only."""
+    other = rbot.ch.add("an unrelated thing the reactor can't scroll back to", author=3)
     m = rbot.ch.add("pineapple on pizza is objectively wrong", author=2)
+    now = time.time()
+    await rbot.db.insert_messages(
+        [
+            msg(other.content, author=3, id=other.id, t=now - 5),
+            msg(m.content, author=2, id=m.id, t=now - 4),
+        ]
+    )
+    rbot.pipeline.arbiter.default = verdict()
     rbot.ch._perms = SimpleNamespace(
         administrator=False, view_channel=True, read_message_history=False
     )
-    assert not await rbot.reaction_summoner.handle(payload(m, user=5))
-    assert rbot.pipeline.arbiter.calls == []
-    assert not await reaction_summon.already_claimed(rbot.db, m.channel.id, m.id)
+    assert await rbot.reaction_summoner.handle(payload(m, user=5))
+    seen = "\n".join(c["messages"][1]["content"] for c in rbot.pipeline.arbiter.calls)
+    assert m.content in seen and other.content not in seen

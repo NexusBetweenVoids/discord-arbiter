@@ -8,6 +8,56 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Owner decisions on open questions 4–20 — 2026-11-30
+
+Schema **v8** (additive; the usual verified `pre-migrate-v7-to-v8-…` snapshot is written first).
+
+#### Changed
+- **Only the losing side may appeal** (Q6). The arbiter's verdict header now names who the
+  ruling goes against (`"losers": [...]`, never bystanders); the names are matched to the
+  verdict's parties and stored (`verdicts.losers`). Winners, bystanders and the summoner (unless
+  they lost) get "⚖️ Only someone the last verdict went against can appeal it." With no clear
+  loser every party may appeal; the first appeal ruling stays final for everyone. Verdicts from
+  before v8 derive their losers from the stored winner (every party but the winner).
+- **Final rulings can't be re-judged** (Q5). Replying "@Arbiter rule again" to an appeal
+  ruling — or to a verdict that was appealed — is refused like a second `/appeal`
+  ("⚖️ That ruling came from an appeal and is final — reply with a question about it
+  instead."), without an AI call. Follow-up questions ("why?") are still answered.
+- **Summons in a channel run one at a time** (Q8), from the AI call to the posted reply
+  (appeals included). A waiting summon shows "⚖️ Waiting for the summon before this one…"; if a
+  verdict was posted meanwhile, a plain "who's right?" gets a link to it instead of a second AI
+  call (no more "(already ruled)" flicker); after 60 s: "⏳ I'm still busy with another summon in
+  this channel — try again in a minute."
+- **Free follow-up scope** (Q9): the one cooldown-free follow-up per verdict is limited to the
+  verdict's parties and its summoner (`verdicts.summoner_id`), within 30 minutes of the verdict.
+- **Read Message History is no longer required** (Q10) to summon or appeal. Without it, the
+  model only sees the member's own messages plus the message they replied to or reacted on, so
+  the bot never reveals history they can't read. The "🔒 You need Read Message History…" line is
+  gone.
+- **Verdict snapshots are refreshed** (Q12) when an appeal or a follow-up uses them: edited
+  messages show their current text (marked "(edited)" for the model); deleted messages are kept
+  (marked "(deleted)") unless the author re-posted a near-duplicate (similarity ≥ 0.8) within
+  2 minutes — a typo fix, dropped. The message store itself still mirrors deletes as before.
+- **Threads inherit "verdicts off"** (Q4) from their parent channel unless `/arbiter verdicts`
+  was run in the thread itself (`watched_channels.verdicts_explicit`; existing "off" settings
+  are marked explicit by the migration).
+- **AI provider failures on public slash commands are public** (Q17), shown where the answer
+  would have been (`/ask`, `/tldr`, `/summarize`, `/recall`, `/appeal` under the appellant's
+  argument). Refusals and permission errors stay private.
+
+#### Added
+- **Paused hint for @mentions** (Q18): "⏸️ Arbiter is paused in this server — an admin can run
+  /arbiter resume." at most once per member and channel every 10 minutes.
+- **Deleted data on disk** (Q13): `PRAGMA secure_delete=ON` on the bot's and the maintenance
+  connection; the FTS5 merge now runs daily (was weekly) and finishes with `'optimize'`. The
+  retention of deleted data in backups (`BACKUP_KEEP` days) is documented in the README and the
+  runbook.
+
+#### Unchanged (decided as-is)
+- Q7 `#N` removal in replies, Q11 owner-only file modes (600), Q14 private threads auto-watched,
+  Q15 alias confirmation rule, Q16 same display name as manual alias, Q19 throttled
+  not-watched hint, Q20 reply wording.
+
 ### Guild allowlist — 2026-11-30
 
 #### Added

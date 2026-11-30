@@ -34,6 +34,7 @@ from arbiter import messages as msg
 from arbiter.commands import can_manage_server, reply_private
 from arbiter.db import Database
 from arbiter.output import NO_MENTIONS
+from arbiter.parties import resolve_name
 
 if TYPE_CHECKING:
     from arbiter.bot import ArbiterBot
@@ -85,43 +86,8 @@ class Record:
         return self.wins + self.losses
 
 
-def _norm(name: str) -> str:
-    return re.sub(r"\s+", " ", name.strip().lstrip("@").strip()).casefold()
-
-
-def resolve_winner(
-    winner: str | None,
-    parties: Sequence[int],
-    snapshot: Iterable[Mapping[str, Any]],
-    members: Mapping[int, tuple[str, str]],
-) -> int | None:
-    """Map the model's ``winner`` display name to one of ``parties`` (None if ambiguous)."""
-    if not winner or not parties:
-        return None
-    target = _norm(winner)
-    if not target or target in ("null", "none"):
-        return None
-    names: dict[int, set[str]] = {p: set() for p in parties}
-    for s in snapshot:
-        uid = s.get("author_id")
-        if uid in names and s.get("author"):
-            names[uid].add(_norm(str(s["author"])))
-    for uid in parties:
-        for n in members.get(uid, ("", "")):
-            if n:
-                names[uid].add(_norm(n))
-    exact = [uid for uid, ns in names.items() if target in ns]
-    if len(exact) == 1:
-        return exact[0]
-    if exact:
-        return None
-    # "Kim (the pineapple side)" → a party whose name appears as a whole word.
-    loose = [
-        uid
-        for uid, ns in names.items()
-        if any(n and re.search(rf"(?<!\w){re.escape(n)}(?!\w)", target) for n in ns)
-    ]
-    return loose[0] if len(loose) == 1 else None
+# Moved to arbiter.parties (appeal eligibility uses the same matching); kept importable here.
+resolve_winner = resolve_name
 
 
 @dataclass(slots=True)

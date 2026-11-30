@@ -22,8 +22,9 @@ from .test_bot import FakeMessage, Perms, bot, seed  # noqa: F401 - fixture
 KIM, BOB, CARL = 1, 2, 3
 
 
-def verdict(text="⚖️ Kim wins — better argument.", why="Kim cited the rule; Bob repeated."):
-    head = {"kind": "verdict", "winner": "Kim", "ids": [1, 2]}
+def verdict(text="⚖️ Bob wins — better argument.", why="Bob cited the rule; Kim repeated."):
+    # Bob wins, so Kim (the losing party) is the one who may appeal (open question 6).
+    head = {"kind": "verdict", "winner": "Bob", "losers": ["Kim"], "ids": [1, 2]}
     if why is not None:
         head["why"] = why
     return json.dumps(head) + "\n" + text
@@ -126,7 +127,7 @@ def on(bot):  # noqa: F811
     return bot
 
 
-async def summon(b, *, author=BOB, why="Kim cited the rule; Bob repeated."):
+async def summon(b, *, author=BOB, why="Bob cited the rule; Kim repeated."):
     await seed(b.db)
     b.pipeline.arbiter.responses.append(verdict(why=why))
     m = ViewMessage(f"<@{BOT_ID}> who's right?", author=author)
@@ -195,8 +196,8 @@ async def test_verdict_gets_persistent_buttons_and_reason(on):
     assert view.timeout is None  # persistent
     ids = [i.item.custom_id for i in view.children]
     assert ids == [f"arb:v:appeal:{v.id}", f"arb:v:why:{v.id}"]
-    assert m.log[-1][1].startswith("⚖️ Kim wins")
-    assert await verdict_extras.get_reason(on.db, v.id) == "Kim cited the rule; Bob repeated."
+    assert m.log[-1][1].startswith("⚖️ Bob wins")
+    assert await verdict_extras.get_reason(on.db, v.id) == "Bob cited the rule; Kim repeated."
     st = await verdict_extras.get_buttons(on.db, v.id)
     assert st.until == pytest.approx(time.time() + 24 * 3600, abs=60)
     system = on.pipeline.arbiter.calls[-1]["messages"][0]["content"]
@@ -233,7 +234,7 @@ async def test_why_is_private_and_makes_no_ai_call(on):
     n = len(on.pipeline.arbiter.calls)
     c = Click(v.bot_message_id, user_id=CARL)  # anyone may ask
     await buttons.handle_click(on, c, "why", v.id)
-    assert c.private == ["💭 Kim cited the rule; Bob repeated."]
+    assert c.private == ["💭 Bob cited the rule; Kim repeated."]
     assert len(on.pipeline.arbiter.calls) == n
 
 
@@ -330,7 +331,7 @@ async def test_appeal_submit_when_paused_is_private(on):
 
 async def test_appeal_targets_this_verdict_not_the_latest(on):
     _, v1 = await summon(on)
-    on.pipeline.arbiter.responses.append(verdict("⚖️ Kim wins again — new set."))
+    on.pipeline.arbiter.responses.append(verdict("⚖️ Bob wins again — new set."))
     on.pipeline.cfg = dataclasses.replace(on.pipeline.cfg, verdict_cache_minutes=0)
     m2 = ViewMessage(f"<@{BOT_ID}> and now?", author=BOB)
     on.limiter.cfg = dataclasses.replace(on.limiter.cfg, enabled=False)
@@ -340,7 +341,7 @@ async def test_appeal_targets_this_verdict_not_the_latest(on):
     on.pipeline.arbiter.responses.append(
         json.dumps({"kind": "verdict", "winner": "Bob"}) + "\n⚖️ Bob wins."
     )
-    c = Click(v1.bot_message_id, user_id=BOB)
+    c = Click(v1.bot_message_id, user_id=KIM)
     await buttons.submit_appeal(on, c, v1.id, "")
     final = await on.db.last_verdict(CHAN_A)
     assert final.appeal_of == v1.id
@@ -474,12 +475,21 @@ async def test_meta_prefix_scan_ignores_other_keys(db):
     assert [s.verdict_id for s in got] == [5]
 
 
-async def test_appeal_submit_without_read_history_is_private(on):
+async def test_appeal_submit_without_read_history_sees_only_own_messages(on):
+    """Open question 10: no Read Message History is no refusal; the model only gets the
+    appellant's own messages of the dispute."""
     _, v = await summon(on)
+    on.pipeline.arbiter.responses.append(
+        json.dumps({"kind": "verdict", "winner": "Kim"}) + "\n⚖️ Kim wins."
+    )
     c = Click(v.bot_message_id, user_id=KIM, perms=Perms(read_message_history=False))
     await buttons.submit_appeal(on, c, v.id, "")
-    assert c.deleted_original and c.followups == [(msg.NO_HISTORY, True)]
-    assert (await on.db.last_verdict(CHAN_A)).id == v.id
+    assert not c.deleted_original and c.followups == []
+    final = await on.db.last_verdict(CHAN_A)
+    assert final.appeal_of == v.id
+    seen = on.pipeline.arbiter.calls[-1]["messages"][1]["content"]
+    assert "pineapple is great" in seen  # Kim's own message
+    assert "pineapple is a crime" not in seen  # Bob's: hidden from a no-history appellant
 
 
 # ---------------------------------------------------------------- review fixes
@@ -508,7 +518,7 @@ async def test_buttons_failure_still_posts_the_verdict(on, monkeypatch):
 
     monkeypatch.setattr(buttons, "view_for", boom)
     m, v = await summon(on)
-    assert m.views == [] and m.log[-1][1].startswith("⚖️ Kim wins")
+    assert m.views == [] and m.log[-1][1].startswith("⚖️ Bob wins")
     assert v.bot_message_id is not None
     assert await verdict_extras.get_buttons(on.db, v.id) is None  # nothing to sweep
 
@@ -535,7 +545,7 @@ async def test_rejected_components_retry_without_view(on, monkeypatch):
     monkeypatch.setattr(progress.MessageProgress, "final", final)
     m, v = await summon(on)
     assert calls and calls[0] is not None
-    assert m.log[-1][1].startswith("⚖️ Kim wins") and v.bot_message_id is not None
+    assert m.log[-1][1].startswith("⚖️ Bob wins") and v.bot_message_id is not None
     assert await verdict_extras.get_buttons(on.db, v.id) is None
 
 

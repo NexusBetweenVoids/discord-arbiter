@@ -129,11 +129,11 @@ class ReactionSummoner:
             return False
         if message.author.id == me.id:
             return False
-        # Same rule as a mention: the summoner must be able to read this channel's history
-        # (silent here — a reaction is casual).
-        if not await bot.member_can_read_history(SimpleNamespace(channel=channel, author=member)):
-            bot.note_refusal("question", payload.guild_id, payload.channel_id, "no_history")
-            return False
+        # Same rule as a mention: without Read Message History the model only sees the
+        # reactor's own messages and the reacted-on one (open question 10).
+        restricted = not await bot.member_can_read_history(
+            SimpleNamespace(channel=channel, author=member)
+        )
         ticket = await bot.limiter.acquire(payload.guild_id, payload.channel_id, member.id)
         if isinstance(ticket, str):
             reason = refusal_reason(ticket)
@@ -155,6 +155,7 @@ class ReactionSummoner:
             # the anchor (both lookups are channel-scoped).
             reply_to_id=message.id,
             reply_to_bot_message_id=message.id,
+            history_restricted=restricted,
         )
         await bot.run_summon(req, MessageProgress(message), ticket, typing_channel=channel)
         return True

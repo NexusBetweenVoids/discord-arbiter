@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import logging
 import re
 import time
@@ -25,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from arbiter import evidence, personality, prompts, telemetry, verdict_extras
+from arbiter import evidence, parties, personality, prompts, telemetry, verdict_extras
 from arbiter import messages as msg
 from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
 from arbiter.clarify import (
@@ -100,6 +101,15 @@ REASONING_ALLOWANCE = 1000
 RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
 ALREADY_RULED = msg.ALREADY_RULED
+# Verdict snapshots (appeals, follow-ups): a deleted message is kept (marked deleted) unless
+# its author re-posted a near-duplicate this close in time — a typo fix (owner decision
+# 2026-11-30, open question 12).
+TYPO_FIX_SECONDS = 120.0
+TYPO_FIX_SIMILARITY = 0.8
+SNAPSHOT_MARKERS_NOTE = (
+    'Lines marked "(edited)" show the current text of a message edited after the verdict; '
+    '"(deleted)" marks a message its author has deleted since.'
+)
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +161,9 @@ class SummonRequest:
     reply_to_id: int | None = None
     reply_to_bot_message_id: int | None = None
     clarified: bool = False
+    # The summoner lacks Read Message History here: the model only sees their own messages
+    # plus the one they replied to / reacted on (open question 10).
+    history_restricted: bool = False
 
 
 @dataclass(slots=True)
@@ -244,6 +257,10 @@ def mark_already_ruled(text: str) -> str:
     return "\n".join(lines)
 
 
+class QueueTimeout(Exception):
+    """``KeyedLocks.hold(max_wait=…)`` could not get the lock in time."""
+
+
 class KeyedLocks:
     """One asyncio.Lock per key, dropped again when nobody holds or waits for it: a plain
     ``defaultdict(asyncio.Lock)`` keeps one lock per channel ever summoned in, forever."""
@@ -254,15 +271,31 @@ class KeyedLocks:
     def __len__(self) -> int:
         return len(self._locks)
 
+    def busy(self, key: int) -> bool:
+        """Someone holds the lock for ``key`` right now (a new ``hold`` would wait)."""
+        entry = self._locks.get(key)
+        return entry is not None and entry[0].locked()
+
     @contextlib.asynccontextmanager
-    async def hold(self, key: int) -> AsyncGenerator[None]:
+    async def hold(self, key: int, *, max_wait: float | None = None) -> AsyncGenerator[None]:
+        """Hold the lock for ``key``; with ``max_wait``, raise :class:`QueueTimeout` when it
+        isn't free within that many seconds."""
         lock, users = self._locks.get(key, (None, 0))
         if lock is None:
             lock = asyncio.Lock()
         self._locks[key] = (lock, users + 1)
         try:
-            async with lock:
+            if max_wait is None:
+                await lock.acquire()
+            else:
+                try:
+                    await asyncio.wait_for(lock.acquire(), max_wait)
+                except TimeoutError as exc:
+                    raise QueueTimeout(key) from exc
+            try:
                 yield
+            finally:
+                lock.release()
         finally:
             lock_now, users_now = self._locks[key]
             if users_now <= 1:
@@ -652,9 +685,11 @@ class Pipeline:
 
     async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:  # noqa: C901
         ev = telemetry.current()
-        watched = await self.db.get_watched(req.channel_id)
-        verdicts_enabled = watched.verdicts_enabled if watched else True
+        # A thread without its own /arbiter verdicts setting follows its parent channel.
+        verdicts_enabled = await self.db.verdicts_enabled(req.channel_id)
         window = await self.load_window(req.channel_id)
+        if req.history_restricted:
+            window = visible_to(req, window)
 
         prev_verdict: VerdictRecord | None = None
         if req.reply_to_bot_message_id is not None:
@@ -669,6 +704,8 @@ class Pipeline:
         prev_msgs: list[StoredMessage] = []
         if prev_verdict is not None:
             prev_msgs = await self.db.get_messages_by_ids(req.channel_id, prev_verdict.message_ids)
+            if req.history_restricted:
+                prev_msgs = visible_to(req, prev_msgs)
 
         # Follow-ups on a verdict and clarify continuations are new questions about a ruling:
         # they never get the "(already ruled)" cache (SPEC §4.4 cache is for re-asks only).
@@ -678,6 +715,15 @@ class Pipeline:
         follow_up_question = (
             prev_verdict is not None and req.mode == "ask" and not rejudge_hint(req.text)
         )
+        # An appeal ruling is final, and so is a verdict that was appealed: a reply asking to
+        # rule again is refused like a second /appeal (follow-up questions still work).
+        if (
+            prev_verdict is not None
+            and not follow_up_question
+            and await self.is_final(prev_verdict)
+        ):
+            ev.refuse("appeal_final")
+            return PipelineResult(msg.REJUDGE_FINAL, "info")
 
         if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
             hours = int(self.cfg.window_hours)
@@ -858,17 +904,19 @@ class Pipeline:
         )
 
         # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
-        prev_payload = None
+        prev_payload: dict[str, Any] | None = None
         if prev_verdict is not None:
-            still_there = {m.id for m in prev_msgs}
+            # Edited messages show their current text, deleted ones stay (marked) unless they
+            # were a typo fix (open question 12).
+            snap = await self.refresh_snapshot(req.channel_id, prev_verdict.snapshot)
+            if req.history_restricted:
+                snap = [s for s in snap if s.get("author_id") == req.user_id]
             prev_payload = {
                 "verdict": prompts.escape_untrusted(prev_verdict.answer, 600),
-                "based_on": [
-                    _snapshot_line(s, self.cfg.tz)
-                    for s in prev_verdict.snapshot
-                    if s["id"] in still_there
-                ],
+                "based_on": [_snapshot_line(s, self.cfg.tz) for s in snap],
             }
+            if _has_markers(snap):
+                prev_payload["markers"] = SNAPSHOT_MARKERS_NOTE
 
         sel_rendered = prompts.render_messages(selected, names, self.cfg.tz, short_ids=short_ids)
         user_keys_names = {m.author_id: names.get(m.author_id, m.author_name) for m in selected}
@@ -1002,6 +1050,12 @@ class Pipeline:
             if hdr_ids:
                 based_ids = hdr_ids
         based = [m for m in selected if m.id in set(based_ids)]
+        winner = str(header.get("winner"))[:100] if header and header.get("winner") else None
+        based_parties = sorted({m.author_id for m in based})
+        snapshot = [_snapshot(m, names) for m in based]
+        losers = parties.verdict_losers(
+            winner, (header or {}).get("losers"), based_parties, snapshot
+        )
         async with self._verdict_locks.hold(req.channel_id):
             # A concurrent summon on the same message set may have ruled while this one was
             # generating: return its verdict instead of a re-roll (SPEC §4.4, no re-rolls).
@@ -1024,13 +1078,13 @@ class Pipeline:
                     message_ids=based_ids,
                     question=req.text[:500],
                     answer=body,
-                    winner=str(header.get("winner"))[:100]
-                    if header and header.get("winner")
-                    else None,
-                    parties=sorted({m.author_id for m in based}),
-                    snapshot=[_snapshot(m, names) for m in based],
+                    winner=winner,
+                    parties=based_parties,
+                    snapshot=snapshot,
                     created_at=self.clock(),
                     cache_key=message_set_key(cache_ids),
+                    losers=losers,
+                    summoner_id=req.user_id,
                 )
             )
         if self.cfg.evidence_links:
@@ -1057,6 +1111,84 @@ class Pipeline:
             body, "verdict", verdict_id=verdict_id, selected_ids=based_ids, selector_skipped=skip
         )
 
+    # ----------------------------------------------------------------- finality, snapshots
+    async def is_final(self, v: VerdictRecord) -> bool:
+        """An appeal ruling, or a verdict whose appeal has been ruled on."""
+        return v.final or v.kind == "appeal" or await self.db.has_appeal_ruling(v.id)
+
+    async def refresh_snapshot(
+        self, channel_id: int, snapshot: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """A verdict's snapshot for an appeal or follow-up (open question 12): messages edited
+        since show their current text (``"edited": True``); deleted ones are kept with
+        ``"deleted": True`` — except a typo fix (the author re-posted a near-duplicate within
+        TYPO_FIX_SECONDS), which is dropped. The main message store is not touched."""
+        current = {
+            m.id: m
+            for m in await self.db.get_messages_by_ids(channel_id, [s["id"] for s in snapshot])
+        }
+        out: list[dict[str, Any]] = []
+        for s in snapshot:
+            entry = dict(s)
+            m = current.get(entry["id"])
+            if m is not None:
+                if m.content != entry.get("text"):
+                    entry["text"] = m.content
+                    entry["edited"] = True
+            elif not entry.get("deleted"):
+                if await self._typo_fixed(channel_id, entry):
+                    continue
+                entry["deleted"] = True
+            out.append(entry)
+        return out
+
+    async def _typo_fixed(self, channel_id: int, s: Mapping[str, Any]) -> bool:
+        """The deleted snapshot message ``s`` was re-posted, nearly identical, by its author
+        within TYPO_FIX_SECONDS (before or after)."""
+        text = str(s.get("text") or "")
+        if not text:
+            return False
+        t = float(s["t"])
+        nearby = await self.db.get_range(
+            channel_id, t - TYPO_FIX_SECONDS, t + TYPO_FIX_SECONDS + 0.001, limit=200
+        )
+        return any(
+            m.author_id == s.get("author_id")
+            and m.id != s["id"]
+            and difflib.SequenceMatcher(None, text, m.content).ratio() >= TYPO_FIX_SIMILARITY
+            for m in nearby
+        )
+
+    async def ruled_while_waiting(self, req: SummonRequest, since: float) -> PipelineResult | None:
+        """Summons in a channel are serialised (open question 8). When one waited and a
+        verdict was produced in the channel meanwhile, a plain "who's right?" (same dispute)
+        is pointed at that verdict instead of calling the AI again. Questions, catch-ups,
+        recalls, follow-ups and clarify answers always run."""
+        if req.mode != "ask" or req.clarified or req.history_restricted:
+            return None
+        if keyword_intent(req.text) is not None or recall_hint(req.text) is not None:
+            return None
+        if question_scope(req.text, replying=req.reply_to_id is not None) is not None:
+            return None
+        if req.reply_to_bot_message_id is not None and (
+            await self.db.verdict_by_bot_message(req.channel_id, req.reply_to_bot_message_id)
+        ):
+            return None  # a follow-up on a specific verdict
+        v = await self.db.last_verdict(req.channel_id)
+        if v is None or v.created_at < since:
+            return None
+        if req.reply_to_id is not None and req.reply_to_id not in v.message_ids:
+            return None  # anchored on a message that verdict didn't cover
+        url = (
+            f"https://discord.com/channels/{v.guild_id}/{v.channel_id}/{v.bot_message_id}"
+            if v.bot_message_id
+            else None
+        )
+        telemetry.current().path = "cached"
+        return PipelineResult(
+            msg.just_ruled(url), "cached", verdict_id=v.id, selected_ids=v.message_ids
+        )
+
     # ----------------------------------------------------------------- appeal
     async def appeal(
         self,
@@ -1068,16 +1200,26 @@ class Pipeline:
         progress: Progress,
         *,
         verdict_id: int | None = None,
+        history_restricted: bool = False,
     ) -> PipelineResult:
         """Appeal the channel's last verdict, or (``verdict_id``, the verdict's Appeal button)
-        that verdict in this channel; same party / once-per-party / final rules either way."""
+        that verdict in this channel; same losing-party / once-per-party / final rules either
+        way. ``history_restricted``: the appellant can't read the channel's history, so the
+        model only sees their own messages of the dispute."""
         # One appeal at a time per channel: the first ruling is final, so a concurrent appeal
         # by the other party must see it instead of producing a second, contradicting one.
         ev = telemetry.current()
         ev.kind, ev.path = "appeal", "direct"
         async with self._appeal_locks.hold(channel_id):
             return await self._appeal(
-                guild_id, channel_id, user_id, user_name, argument, progress, verdict_id
+                guild_id,
+                channel_id,
+                user_id,
+                user_name,
+                argument,
+                progress,
+                verdict_id,
+                history_restricted=history_restricted,
             )
 
     async def _appeal(
@@ -1089,10 +1231,11 @@ class Pipeline:
         argument: str,
         progress: Progress,
         verdict_id: int | None = None,
+        *,
+        history_restricted: bool = False,
     ) -> PipelineResult:
         ev = telemetry.current()
-        watched = await self.db.get_watched(channel_id)
-        if watched is not None and not watched.verdicts_enabled:
+        if not await self.db.verdicts_enabled(channel_id):
             ev.refuse("verdicts_off")
             return PipelineResult(msg.VERDICTS_OFF, "info")
         if verdict_id is None:
@@ -1108,7 +1251,8 @@ class Pipeline:
         if last.final or await self.db.has_appeal_ruling(last.id):
             ev.refuse("appeal_final")
             return PipelineResult(msg.APPEAL_FINAL, "info")
-        if user_id not in last.parties:
+        if not parties.may_appeal(last, user_id):
+            # Winners, bystanders and the summoner (unless they lost) can't appeal.
             ev.refuse("not_party")
             return PipelineResult(msg.APPEAL_NOT_PARTY, "info")
         if not await self.db.record_appeal(last.id, user_id):
@@ -1116,7 +1260,14 @@ class Pipeline:
             return PipelineResult(msg.APPEAL_ALREADY, "info")
         try:
             return await self._judge_appeal(
-                guild_id, channel_id, user_id, user_name, argument, progress, last
+                guild_id,
+                channel_id,
+                user_id,
+                user_name,
+                argument,
+                progress,
+                last,
+                history_restricted=history_restricted,
             )
         except BaseException:
             # Unexpected error or cancellation (shutdown): the party keeps their one appeal.
@@ -1132,21 +1283,25 @@ class Pipeline:
         argument: str,
         progress: Progress,
         last: VerdictRecord,
+        *,
+        history_restricted: bool = False,
     ) -> PipelineResult:
         try:
-            existing = {
-                m.id for m in await self.db.get_messages_by_ids(channel_id, last.message_ids)
-            }
-            snap = [s for s in last.snapshot if s["id"] in existing]  # deleted msgs never reach AI
+            # Edits refreshed, deletes kept and marked (typo fixes dropped): open question 12.
+            snap = await self.refresh_snapshot(channel_id, last.snapshot)
+            if history_restricted:
+                snap = [s for s in snap if s.get("author_id") == user_id]
             telemetry.current().window_msgs = len(snap)
             await progress.status(msg.re_reading(len(snap)))
-            payload = {
+            payload: dict[str, Any] = {
                 "appellant": prompts.escape_name(user_name),
                 "appeal_argument": prompts.escape_untrusted(argument or "(no argument given)", 800),
                 "original_verdict": prompts.escape_untrusted(last.answer, 600),
                 "original_question": prompts.escape_untrusted(last.question, 300),
                 "messages": [_snapshot_line(s, self.cfg.tz) for s in snap],
             }
+            if _has_markers(snap):
+                payload["markers"] = SNAPSHOT_MARKERS_NOTE
             await progress.status(msg.RECONSIDERING)
             names = {s["author_id"]: s["author"] for s in snap}
             system = prompts.arbiter_system("appeal", want_ids=False)
@@ -1179,6 +1334,7 @@ class Pipeline:
             names=names,
             final=True,
         )
+        winner = str(header.get("winner"))[:100] if header and header.get("winner") else None
         rid = await self.db.insert_verdict(
             VerdictRecord(
                 id=0,
@@ -1188,13 +1344,17 @@ class Pipeline:
                 message_ids=last.message_ids,
                 question=last.question,
                 answer=body,
-                winner=str(header.get("winner"))[:100] if header and header.get("winner") else None,
+                winner=winner,
                 parties=last.parties,
                 snapshot=snap,
                 created_at=self.clock(),
                 appeal_of=last.id,
                 final=True,
                 cache_key=last.cache_key,
+                losers=parties.verdict_losers(
+                    winner, (header or {}).get("losers"), last.parties, snap
+                ),
+                summoner_id=user_id,
             )
         )
         await self.db.complete_appeal(last.id, user_id, rid)
@@ -1313,6 +1473,8 @@ class Pipeline:
         found = await self.recall_search(
             req.channel_id, req.guild_id, plan, people=(members, aliases)
         )
+        if req.history_restricted:
+            found = visible_to(req, found)
         ev.window_msgs = len(found)
         ev.window_tokens = sum(message_tokens(m) for m in found)
         if not found:
@@ -1404,7 +1566,18 @@ def _snapshot(m: StoredMessage, names: Mapping[int, str]) -> dict[str, Any]:
 def _snapshot_line(s: Mapping[str, Any], tz: ZoneInfo) -> str:
     stamp = datetime.fromtimestamp(float(s["t"]), tz).strftime("%d %b %H:%M")
     name = prompts.escape_name(str(s["author"]))
-    return f"{stamp} {name}: {prompts.escape_untrusted(str(s['text']))}"
+    mark = " (deleted)" if s.get("deleted") else " (edited)" if s.get("edited") else ""
+    return f"{stamp} {name}{mark}: {prompts.escape_untrusted(str(s['text']))}"
+
+
+def _has_markers(snap: Iterable[Mapping[str, Any]]) -> bool:
+    return any(s.get("deleted") or s.get("edited") for s in snap)
+
+
+def visible_to(req: SummonRequest, msgs: Iterable[StoredMessage]) -> list[StoredMessage]:
+    """Without Read Message History (open question 10): only the summoner's own messages and
+    the one they replied to / reacted on."""
+    return [m for m in msgs if m.author_id == req.user_id or m.id == req.reply_to_id]
 
 
 def import_notice(count: int, oldest_at: float | None, tz: ZoneInfo) -> str:
@@ -1432,6 +1605,7 @@ __all__ = [
     "Pipeline",
     "PipelineConfig",
     "PipelineResult",
+    "QueueTimeout",
     "RecallPlan",
     "SelectorError",
     "SelectorOutput",
@@ -1466,5 +1640,6 @@ __all__ = [
     "trim_to_sentence",
     "validate_ids",
     "visible_partial",
+    "visible_to",
     "window_since",
 ]

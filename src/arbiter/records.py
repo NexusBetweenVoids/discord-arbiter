@@ -36,6 +36,8 @@ class WatchedChannel:
     verdicts_enabled: bool
     archived: bool
     gone: str | None = None  # None | "deleted" | "inaccessible"
+    # /arbiter verdicts was run for this very channel/thread (else a thread inherits).
+    verdicts_explicit: bool = False
 
 
 @dataclass(slots=True)
@@ -75,6 +77,10 @@ class VerdictRecord:
     final: bool = False
     cache_key: str | None = None
     extra: dict[str, Any] = field(default_factory=dict[str, Any])
+    # Who the verdict went against (user ids). None: not recorded (verdicts before schema v8);
+    # [] : no clear loser (every party may appeal).
+    losers: list[int] | None = None
+    summoner_id: int | None = None
 
 
 FINISHED_STATUSES = ("done", "skipped")
@@ -117,6 +123,7 @@ def row_to_watched(r: aiosqlite.Row) -> WatchedChannel:
         verdicts_enabled=bool(r["verdicts_enabled"]),
         archived=bool(r["archived"]),
         gone=r["gone"],
+        verdicts_explicit=bool(r["verdicts_explicit"]),
     )
 
 
@@ -153,4 +160,6 @@ def row_to_verdict(r: aiosqlite.Row) -> VerdictRecord:
         bot_message_id=r["bot_message_id"],
         final=bool(r["final"]),
         cache_key=r["cache_key"],
+        losers=None if r["losers"] is None else json.loads(r["losers"]),
+        summoner_id=r["summoner_id"],
     )

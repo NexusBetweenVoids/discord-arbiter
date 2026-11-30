@@ -15,23 +15,23 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
 | 1 | Hard per-call LLM deadline | #19 Q1 | Resolved (round 12) |
 | 2 | Hide private channel names in `/arbiter status` | #21 Q6 | Resolved (round 15) |
 | 3 | Intents enabled on the production app | SPEC §13 | Resolved (bot runs live) |
-| 4 | Verdicts-off inheritance for threads | #19 Q2 | Open |
-| 5 | Re-judging an appeal ruling via a reply | #19 Q3 | Open |
-| 6 | One appeal per verdict vs one per party | #19 Q4 | Open |
-| 7 | `#N` removal in replies | #19 Q5 | Open |
-| 8 | Serialising concurrent summons in a channel | #19 Q6 | Open |
-| 9 | Scope of the free follow-up | #21 Q1 | Open |
-| 10 | Read Message History requirement | #21 Q2 | Open |
-| 11 | Owner-only file modes | #21 Q3 | Open |
-| 12 | Edited messages in verdict snapshots | #21 Q4 | Open |
-| 13 | Deleted data on disk (`secure_delete`, retention) | #21 Q5 | Open |
-| 14 | Private threads auto-watched | #21 Q7 | Open |
-| 15 | Stricter alias-confirmation rule | #21 Q8 | Open |
-| 16 | Same display name as manual alias | #21 Q9 | Open |
-| 17 | Private errors on public slash commands | #22 Q1 | Open |
-| 18 | Hint for @mentions while paused | #22 Q2 | Open |
-| 19 | Throttled not-watched hint | #22 Q3 | Open |
-| 20 | Reply wording | #22 Q4 | Open |
+| 4 | Verdicts-off inheritance for threads | #19 Q2 | Resolved (owner decision 2026-11-30) |
+| 5 | Re-judging an appeal ruling via a reply | #19 Q3 | Resolved (owner decision 2026-11-30) |
+| 6 | One appeal per verdict vs one per party | #19 Q4 | Resolved (owner decision 2026-11-30) |
+| 7 | `#N` removal in replies | #19 Q5 | Resolved (owner decision 2026-11-30) |
+| 8 | Serialising concurrent summons in a channel | #19 Q6 | Resolved (owner decision 2026-11-30) |
+| 9 | Scope of the free follow-up | #21 Q1 | Resolved (owner decision 2026-11-30) |
+| 10 | Read Message History requirement | #21 Q2 | Resolved (owner decision 2026-11-30) |
+| 11 | Owner-only file modes | #21 Q3 | Resolved (owner decision 2026-11-30) |
+| 12 | Edited messages in verdict snapshots | #21 Q4 | Resolved (owner decision 2026-11-30) |
+| 13 | Deleted data on disk (`secure_delete`, retention) | #21 Q5 | Resolved (owner decision 2026-11-30) |
+| 14 | Private threads auto-watched | #21 Q7 | Resolved (owner decision 2026-11-30) |
+| 15 | Stricter alias-confirmation rule | #21 Q8 | Resolved (owner decision 2026-11-30) |
+| 16 | Same display name as manual alias | #21 Q9 | Resolved (owner decision 2026-11-30) |
+| 17 | Private errors on public slash commands | #22 Q1 | Resolved (owner decision 2026-11-30) |
+| 18 | Hint for @mentions while paused | #22 Q2 | Resolved (owner decision 2026-11-30) |
+| 19 | Throttled not-watched hint | #22 Q3 | Resolved (owner decision 2026-11-30) |
+| 20 | Reply wording | #22 Q4 | Resolved (owner decision 2026-11-30) |
 | 21 | LLM deadline defaults | #23 Q1 | Default kept |
 | 22 | Fallback model in production | #23 Q2 | Default kept (off) |
 | 23 | Breaker thresholds | #23 Q3 | Default kept |
@@ -53,50 +53,58 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
 3. **Privileged intents** (SPEC §13 "owner unsure these are on"). *Resolved:* the bot has run
    live and the integration harness passed; without them it exits with code 4 and says so.
 
-## Open — behaviour
+## Resolved — owner decisions 2026-11-30
 
-4. **Verdicts-off and threads** (#19 Q2). `/arbiter verdicts off` is stored per channel id;
-   threads under that channel still default to verdicts on. Should threads inherit the
-   parent's setting?
-5. **Re-judging a final ruling** (#19 Q3). Replying `@Arbiter rule again` to an *appeal* ruling
-   produces a fresh verdict, which sidesteps "the appeal is final". `/appeal` itself is
-   refused after an appeal ruling. Intended?
-6. **One appeal per verdict** (#19 Q4). The first appeal ruling settles it for everyone: the
-   other party then gets "⚖️ That ruling came from an appeal and is final." The spec says "max
-   one appeal per party per verdict". Keep "first appeal settles it"?
-7. **`#N` removal in replies** (#19 Q5). The output filter removes `#N` when N is a short id in
-   the window, which also hits legitimate text such as "ranked #1". (Input-side defanging was
-   narrowed in round 10; the output side is unchanged.) Accept?
-8. **Concurrent summons in one channel** (#19 Q6). Only the verdict store and appeals are
-   serialised per channel; two simultaneous summons both run, and the loser's reply ends as
-   "(already ruled)" after briefly streaming. Fully serialise (more latency for the second)?
-9. **Free follow-up scope** (#21 Q1). Any member gets one cooldown-free follow-up per verdict,
-   with no age limit. Limit it to the parties / summoner, or to e.g. 10 minutes?
-10. **Read Message History** (#21 Q2) is required for every summon, including `/appeal`.
-    Right for "suggestion box" channels where members can post but not read?
-11. **File mode 600** (#21 Q3). Host-side tools reading `/opt/discord-arbiter/data` or the NAS
-    copy as another non-root user get "permission denied". Is root / uid 10001 enough?
-12. **Edited messages in verdict snapshots** (#21 Q4). A snapshot keeps the text as judged;
-    appeals and follow-ups show the pre-edit text (deletes are honoured). Keep, drop or refresh
-    edited messages?
-13. **Deleted data on disk** (#21 Q5). Deleted rows remain in SQLite free pages and FTS segments
-    until a merge/VACUUM, and in backups for `BACKUP_KEEP` days. Enable
-    `PRAGMA secure_delete=ON` (small write cost) and/or document a retention window?
-14. **Private threads** (#21 Q7) under a watched channel are auto-watched; the consent notice
-    is posted only in the parent ("this channel and its threads"). OK?
-15. **Alias poisoning via the model** (#21 Q8). A prompt-injected reply could still propose
-    and confirm a mocking alias (round 10 narrowed alias feedback to the final trailer). Require
-    confirmation from a different summon than the proposal?
-16. **Same display names** (#21 Q9). Two members with the same display name can't use each
-    other's name as a manual alias, even when an admin sets it. OK?
-17. **Errors on public slash commands are private** (#22 Q1). Members don't see someone else's
-    "⚠️ The AI provider timed out" from `/ask` or `/appeal`. Keep, or make LLM failures public?
-18. **@mentions while paused** stay silent; slash commands say "paused — an admin can run
-    /arbiter resume" (#22 Q2). Add a throttled one-line hint for mentions too?
-19. **Not-watched hint on @mention** is throttled to once per member and channel per 10 min
-    (#22 Q3). OK?
-20. **Wording** (#22 Q4). The daily-cap line includes "(in 3h 12m)", the cooldown line dropped
-    "Slow down". Any tone preferences? All strings live in `src/arbiter/messages.py`.
+Answered by the owner on 2026-11-30 and implemented in the "open questions 4–20" PR
+(schema v8) unless marked *no change*.
+
+4. **Verdicts-off and threads** (#19 Q2). *Decision: inherit.* A thread or forum post follows
+   its parent channel's `/arbiter verdicts` setting unless `/arbiter verdicts` was run in the
+   thread itself (`watched_channels.verdicts_explicit`, `Database.verdicts_enabled`). Existing
+   "off" settings are marked explicit by the v8 migration.
+5. **Re-judging a final ruling** (#19 Q3). *Decision: refuse.* A summon replying to an appeal
+   ruling, or to a verdict whose appeal has been ruled, that asks for a re-judgement gets
+   "⚖️ That ruling came from an appeal and is final — reply with a question about it
+   instead." (no AI call), consistent with `/appeal`. Follow-up questions are still answered.
+6. **Who may appeal** (#19 Q4). *Decision: only the side the verdict went against.* The arbiter
+   names the losers in its verdict header; they are stored (`verdicts.losers`). Winners,
+   bystanders and the summoner (unless they lost) are refused ("⚖️ Only someone the last
+   verdict went against can appeal it."). With no clear loser every party may appeal. The
+   first appeal ruling remains final for everyone. Older verdicts derive their losers from the
+   stored winner.
+7. **`#N` removal in replies** (#19 Q5). *No change:* accepted as is.
+8. **Concurrent summons in one channel** (#19 Q6). *Decision: fully serialise.* Summons and
+   appeals in a channel run one at a time (AI call to posted reply). A summon that waited and
+   finds a fresh verdict on the same dispute links to it instead of calling the AI; after 60 s
+   of waiting it gets a short "busy, try again" line.
+9. **Free follow-up scope** (#21 Q1). *Decision:* only the verdict's parties and its summoner
+   (`verdicts.summoner_id`), within 30 minutes of the verdict; everyone else goes through the
+   normal cooldown.
+10. **Read Message History** (#21 Q2). *Decision: not required.* Without it a member can still
+    summon or appeal, but the model only sees their own messages plus the message they
+    replied to or reacted on (documented in README and SPEC §6).
+11. **File mode 600** (#21 Q3). *No change:* root / uid 10001 access is enough.
+12. **Edited messages in verdict snapshots** (#21 Q4). *Decision: refresh.* Appeals and
+    follow-ups use edited messages' current text (marked "(edited)"); deleted messages stay
+    in the snapshot (marked "(deleted)") unless the same author re-posted a near-duplicate
+    (similarity ≥ 0.8) within 2 minutes — a typo fix, dropped. Deletes still propagate to the
+    message store as before.
+13. **Deleted data on disk** (#21 Q5). *Decision:* `PRAGMA secure_delete=ON` (bot and
+    maintenance connections); the FTS5 merge runs daily and ends with `'optimize'`; the
+    retention of deleted data in backups (up to `BACKUP_KEEP` days; pre-migrate/pre-restore
+    copies until removed by hand) is documented in RUNBOOK "Deleted data and retention" and the
+    README privacy notes.
+14. **Private threads** (#21 Q7) auto-watched with the notice only in the parent. *No change.*
+15. **Alias confirmation from a different summon** (#21 Q8). *No change.*
+16. **Same display names as manual aliases** (#21 Q9). *No change.*
+17. **Errors on public slash commands** (#22 Q1). *Decision: public.* LLM/provider failures (and
+    other failures after admission) on a command whose answer is public are shown publicly
+    where the answer would have been; refusals and permission/validation errors stay private.
+18. **@mentions while paused** (#22 Q2). *Decision: hint.* One line ("⏸️ Arbiter is paused in
+    this server — an admin can run /arbiter resume.") at most once per member and channel
+    every 10 minutes, like the not-watched hint.
+19. **Not-watched hint throttle** (#22 Q3), once per member and channel per 10 min. *No change.*
+20. **Wording** (#22 Q4). *No change.*
 
 ## Default kept — confirm or tune via configuration
 

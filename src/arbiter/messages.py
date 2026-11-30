@@ -19,6 +19,8 @@ from __future__ import annotations
 
 # ---------------------------------------------------------------- progress (in-flight)
 DELIBERATING = "⚖️ Deliberating…"
+# Another summon in this channel is still running (summons are serialised per channel).
+QUEUED = "⚖️ Waiting for the summon before this one…"
 RECONSIDERING = "⚖️ Reconsidering…"
 SEARCHING_HISTORY = "🔎 Searching this channel's history…"
 
@@ -37,7 +39,6 @@ def reading_old(n: int) -> str:
 
 # ---------------------------------------------------------------- gates / refusals
 NOT_WATCHED = "👁️ I'm not watching this channel — someone with Manage Channels can run /watch."
-NO_HISTORY = "🔒 You need Read Message History in this channel to ask me about it."
 # ALLOWED_GUILD_IDS is set and this server (or DM) is not on it (arbiter.allowlist).
 NOT_ENABLED = "🔒 Arbiter isn't enabled on this server."
 PAUSED = "⏸️ Arbiter is paused in this server — an admin can run /arbiter resume."
@@ -66,6 +67,9 @@ def _span(seconds: float) -> str:
 def daily_cap(used: int, cap: int, reset_in: float) -> str:
     return f"🛑 Daily limit reached ({used}/{cap}) — resets 00:00 UTC (in {_span(reset_in)})."
 
+
+# Summons in a channel run one at a time; this one waited too long for its turn.
+SUMMON_BUSY = "⏳ I'm still busy with another summon in this channel — try again in a minute."
 
 # ---------------------------------------------------------------- errors (always "try …")
 LLM_EMPTY = "⚠️ The AI provider returned nothing — try again."
@@ -97,6 +101,13 @@ def nothing_to_summarise(hours: int) -> str:
 CLARIFY_DEFAULT = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
 
+
+def just_ruled(url: str | None) -> str:
+    """A summon that waited for its turn while a verdict on the same dispute was posted."""
+    where = f": <{url}>" if url else " above"
+    return f"⚖️ I just ruled on that — see the verdict{where}."
+
+
 # ---------------------------------------------------------------- evidence link (EVIDENCE_LINKS)
 EVIDENCE_PREFIX = "🔗 Deciding message: "
 
@@ -109,7 +120,11 @@ def evidence_line(url: str) -> str:
 # ---------------------------------------------------------------- appeal
 APPEAL_NO_VERDICT = "⚖️ There's no verdict to appeal in this channel."
 APPEAL_FINAL = "⚖️ That ruling came from an appeal and is final."
-APPEAL_NOT_PARTY = "⚖️ Only a party in the last verdict can appeal it."
+# A reply asking to re-judge an appeal ruling (or a verdict that was appealed).
+REJUDGE_FINAL = (
+    "⚖️ That ruling came from an appeal and is final — reply with a question about it instead."
+)
+APPEAL_NOT_PARTY = "⚖️ Only someone the last verdict went against can appeal it."
 APPEAL_ALREADY = "⚖️ You already appealed this verdict — each party gets one appeal."
 APPEAL_NO_ARGUMENT = "(no argument given)"
 
@@ -125,7 +140,7 @@ def appeal_statement(name: str, argument: str) -> str:
 BUTTONS_EXPIRED = "⌛ These buttons have expired — use /appeal or summon me again."
 BUTTONS_OFF = "⚖️ These buttons are turned off."
 VERDICT_GONE = "📭 That verdict no longer exists."
-APPEAL_NOT_PARTY_HERE = "⚖️ Only a party in this verdict can appeal it."
+APPEAL_NOT_PARTY_HERE = "⚖️ Only someone this verdict went against can appeal it."
 NO_REASON = "📭 No reason was recorded for this verdict."
 BUTTON_RETIRED = "📭 That button is no longer available."
 APPEAL_MODAL_TITLE = "Appeal this verdict"
@@ -272,7 +287,7 @@ HELP = "\n".join(
         "• `/ask` — the same as a mention; reply to a verdict to follow up",
         "• `/tldr` · `/summarize` — catch up (`-private` versions only you see)",
         "• `/recall` — ask about old history, e.g. “when did we first talk about Elden Ring?”",
-        "• `/appeal` — a party can appeal the last verdict once",
+        "• `/appeal` — whoever the last verdict went against can appeal it once",
         "Works in channels someone with Manage Channels has set up with `/watch`.",
     )
 )
@@ -355,6 +370,8 @@ def catalogue() -> dict[str, str]:
         "personality_set_ok": personality_set_ok("based", "neutral"),
         "help_text": help_text("roast"),
         "verdict_reason": verdict_reason("Kim cited the actual rule; Bob only repeated himself."),
+        "just_ruled": just_ruled("https://discord.com/channels/1/2/3"),
+        "just_ruled_no_link": just_ruled(None),
     }
     out.update({f"{k}()": v for k, v in samples.items()})
     return out

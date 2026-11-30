@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ from arbiter.db import Database
 from arbiter.output import ANSWER, filter_output
 from arbiter.pipeline import split_trailer
 
-from .conftest import BOT_ID, GUILD
+from .conftest import BOT_ID, GUILD, msg
 from .test_bot import FakeChannel, FakeInteraction, FakeMessage, Perms, bot, cmd, seed, verdict  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -145,37 +146,71 @@ async def test_follow_up_cooldown_exemption_is_once_per_user_and_verdict(bot):  
     await bot.on_message(again)
     assert "⏳ Cooldown:" in again.log[-1][1]
     assert len(bot.pipeline.arbiter.calls) == calls  # no model call
+    party = FakeMessage(f"<@{BOT_ID}> why?", author=1, reply_to=vid)
+    await bot.on_message(party)  # another party's first follow-up is still exempt
+    assert party.log[-1][1] == "Because Kim cited sources."
+    # Open question 9: a bystander (neither party nor summoner) goes through the cooldown.
     other = FakeMessage(f"<@{BOT_ID}> why?", author=3, reply_to=vid)
-    await bot.on_message(other)  # another user's first follow-up is still exempt
-    assert other.log[-1][1] == "Because Kim cited sources."
+    await bot.on_message(other)
+    assert "⏳" in other.log[-1][1]
+    assert len(bot.pipeline.arbiter.calls) == calls + 1
 
 
 # ---------------------------------------------------------------- F6 read-history permission
+# Open question 10 (owner decision 2026-11-30): Read Message History is not required. Without
+# it the summon runs, but the model only sees the summoner's own messages plus the message
+# they replied to / reacted on — never history Discord hides from them.
+def _arbiter_saw(bot) -> str:  # noqa: F811
+    return "\n".join(c["messages"][1]["content"] for c in bot.pipeline.arbiter.calls)
+
+
 @pytest.mark.parametrize("name", ["tldr-private", "summarize-private", "tldr"])
-async def test_ai_commands_need_read_message_history(bot, name):  # noqa: F811
+async def test_ai_commands_without_read_history_see_only_own_messages(bot, name):  # noqa: F811
     await seed(bot.db)
-    bot.pipeline.arbiter.default = verdict("📝 secret gist", "answer")
-    it = FakeInteraction(perms=Perms(read_message_history=False))
+    bot.pipeline.arbiter.default = verdict("📝 gist", "answer")
+    it = FakeInteraction(perms=Perms(read_message_history=False), user_id=2)
     await cmd(bot, name).callback(it, topic=None)
-    shown = " ".join([*(e or "" for e in it.edits), *(f[0] for f in it.followups)])
-    assert "Read Message History" in shown and "secret gist" not in shown
-    assert bot.pipeline.arbiter.calls == []
+    seen = _arbiter_saw(bot)
+    assert "pineapple is a crime" in seen  # the invoker's own message
+    assert "pineapple is great" not in seen  # someone else's: hidden
+    assert "Read Message History" not in " ".join(e or "" for e in it.edits)
 
 
-async def test_recall_needs_read_message_history(bot):  # noqa: F811
-    it = FakeInteraction(perms=Perms(read_message_history=False))
-    await cmd(bot, "recall").callback(it, query="what happened in 2019?")
-    assert any("Read Message History" in f[0] for f in it.followups)
-    assert bot.pipeline.selector.calls == [] and bot.pipeline.arbiter.calls == []
-
-
-async def test_mention_summon_needs_read_message_history(bot):  # noqa: F811
+async def test_recall_without_read_history_sees_only_own_messages(bot):  # noqa: F811
     await seed(bot.db)
+    bot.pipeline.selector.default = "not json"  # planner fails: local keyword search
+    bot.pipeline.arbiter.default = verdict("📝 found it", "answer")
+    it = FakeInteraction(perms=Perms(read_message_history=False), user_id=2)
+    await cmd(bot, "recall").callback(it, query="when did we argue about pineapple?")
+    seen = _arbiter_saw(bot)
+    assert "pineapple is a crime" in seen and "pineapple is great" not in seen
+
+
+async def test_mention_without_read_history_sees_own_and_replied_message(bot):  # noqa: F811
+    await seed(bot.db)
+    now = time.time()
+    await bot.db.insert_messages(
+        [
+            msg("Kim's reply target", author=1, name="Kim", t=now - 20, id=4242),
+            msg("Lee's unrelated secret", author=3, name="Lee", t=now - 10),
+        ]
+    )
+    bot.pipeline.arbiter.default = verdict()
     ch = FakeChannel(perms=Perms(read_message_history=False))
-    m = FakeMessage(f"<@{BOT_ID}> tldr", channel=ch)
+    m = FakeMessage(f"<@{BOT_ID}> who's right?", channel=ch, reply_to=4242)
     await bot.on_message(m)
-    assert "Read Message History" in m.log[-1][1]
-    assert bot.pipeline.arbiter.calls == [] and await bot.db.usage_today(GUILD) == 0
+    seen = _arbiter_saw(bot)
+    assert "pineapple is a crime" in seen and "Kim's reply target" in seen
+    assert "pineapple is great" not in seen and "unrelated secret" not in seen
+    assert "Read Message History" not in m.log[-1][1]
+
+
+async def test_mention_with_read_history_sees_everything(bot):  # noqa: F811
+    await seed(bot.db)
+    bot.pipeline.arbiter.default = verdict()
+    await bot.on_message(FakeMessage(f"<@{BOT_ID}> who's right?"))
+    seen = _arbiter_saw(bot)
+    assert "pineapple is a crime" in seen and "pineapple is great" in seen
 
 
 # ---------------------------------------------------------------- F7 file permissions
@@ -522,20 +557,6 @@ async def test_follow_up_claim_is_released_when_the_limiter_db_fails(bot):  # no
     why = FakeMessage(f"<@{BOT_ID}> why?", author=2, reply_to=vid)
     await bot.on_message(why)
     assert why.log[-1][1] == "Because sources."
-
-
-async def test_no_history_hint_is_throttled_per_user_and_channel(bot):  # noqa: F811
-    ch = FakeChannel(perms=Perms(read_message_history=False))
-    first = FakeMessage(f"<@{BOT_ID}> tldr", channel=ch)
-    await bot.on_message(first)
-    assert "Read Message History" in first.log[-1][1]
-    for _ in range(3):
-        again = FakeMessage(f"<@{BOT_ID}> tldr", channel=ch)
-        await bot.on_message(again)
-        assert again.log == []  # silent
-    other = FakeMessage(f"<@{BOT_ID}> tldr", channel=ch, author=5)
-    await bot.on_message(other)
-    assert "Read Message History" in other.log[-1][1]
 
 
 class _ThreadNoParent(FakeChannel):

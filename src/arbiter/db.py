@@ -169,6 +169,9 @@ class Database:
                 await conn.execute("PRAGMA journal_mode=WAL")
                 await conn.execute("PRAGMA synchronous=NORMAL")
                 await conn.execute("PRAGMA foreign_keys=ON")
+                # Deleted messages are overwritten with zeros instead of lingering in free
+                # pages (owner decision 2026-11-30; small write cost). Per connection.
+                await conn.execute("PRAGMA secure_delete=ON")
                 if existed and startup_check != "off":
                     await _startup_check(conn, startup_check)
             except sqlite3.DatabaseError as exc:
@@ -498,10 +501,26 @@ class Database:
         )
 
     async def set_verdicts_enabled(self, channel_id: int, enabled: bool) -> None:
+        """/arbiter verdicts on|off for exactly this channel or thread (marked explicit, so a
+        thread keeps its own value even when its parent changes later)."""
         await self._write(
-            "UPDATE watched_channels SET verdicts_enabled=? WHERE channel_id=?",
+            "UPDATE watched_channels SET verdicts_enabled=?, verdicts_explicit=1 "
+            "WHERE channel_id=?",
             (int(enabled), channel_id),
         )
+
+    async def verdicts_enabled(self, channel_id: int) -> bool:
+        """Effective verdicts setting: the channel's own explicit value, else (a thread or
+        forum post) the parent channel's, else on."""
+        w = await self.get_watched(channel_id)
+        if w is None:
+            return True
+        if w.verdicts_explicit or w.parent_id is None:
+            return w.verdicts_enabled
+        parent = await self.get_watched(w.parent_id)
+        if parent is not None and parent.verdicts_explicit:
+            return parent.verdicts_enabled
+        return w.verdicts_enabled
 
     async def get_watched(self, channel_id: int) -> WatchedChannel | None:
         row = await self._fetchone(
@@ -932,7 +951,7 @@ class Database:
             cur = await conn.execute(
                 "INSERT INTO verdicts(guild_id, channel_id, kind, message_ids, question, answer, "
                 "winner, parties, snapshot, created_at, appeal_of, bot_message_id, final, "
-                "cache_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "cache_key, losers, summoner_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     v.guild_id,
                     v.channel_id,
@@ -948,6 +967,8 @@ class Database:
                     v.bot_message_id,
                     int(v.final),
                     v.cache_key or message_set_key(v.message_ids),
+                    None if v.losers is None else json.dumps(sorted(set(v.losers))),
+                    v.summoner_id,
                 ),
             )
             assert cur.lastrowid is not None  # noqa: S101

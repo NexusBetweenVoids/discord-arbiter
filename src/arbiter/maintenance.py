@@ -5,9 +5,12 @@ connection in a worker thread, so the event loop is never blocked and the bot's 
 keeps working (it waits at most ``busy_timeout`` for the short locks taken here):
 
 * ``PRAGMA optimize`` (bounded by ``analysis_limit``) refreshes planner statistics.
-* Weekly, the FTS5 index is merged incrementally (``'merge'`` with a negative page count, the
+* Daily, the FTS5 index is merged incrementally (``'merge'`` with a negative page count, the
   stepwise equivalent of ``'optimize'``): every step is its own short write transaction, so
-  the write lock is never held for long, and the work is bounded by a time budget.
+  the write lock is never held for long, and the work is bounded by a time budget. Once the
+  merge has finished, a final ``'optimize'`` (cheap on a merged index) drops what is left of
+  deleted messages' index entries (owner decision 2026-11-30: deleted data shouldn't linger).
+  The connection uses ``secure_delete`` like the bot's, so freed pages are zeroed.
 * ``PRAGMA wal_checkpoint(TRUNCATE)`` when the ``-wal`` file has grown past a threshold
   (a PASSIVE checkpoint first does the bulk of the copying without blocking anyone).
 
@@ -39,7 +42,7 @@ log = logging.getLogger(__name__)
 META_LAST = "maintenance.last"
 META_FTS_LAST = "maintenance.fts_last"
 FTS_TABLE = "messages_fts"
-FTS_EVERY_SECONDS = 7 * 86400
+FTS_EVERY_SECONDS = 86400
 WAL_TRUNCATE_BYTES = 64 * 1024 * 1024
 ANALYSIS_LIMIT = 400
 FTS_MERGE_PAGES = 500
@@ -105,6 +108,7 @@ def wal_size(db_path: str | Path) -> int:
 def _connect(db_path: str) -> sqlite3.Connection:
     con = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    con.execute("PRAGMA secure_delete=ON")
     return con
 
 
@@ -136,6 +140,8 @@ def fts_merge(
         )
         steps += 1
         if con.total_changes - before < 2:
+            # Fully merged: 'optimize' is now cheap and leaves exactly one clean segment.
+            con.execute(f"INSERT INTO {FTS_TABLE}({FTS_TABLE}) VALUES('optimize')")
             return steps, True
         if time.monotonic() - start >= budget or _stop.is_set():
             return steps, False
@@ -222,7 +228,7 @@ async def run_maintenance(
             "Maintenance done in %.1fs: optimize, %s, %s",
             result.duration,
             f"FTS merge {result.fts_steps} step(s)"
-            + ("" if result.fts_complete else " (budget spent, continues next week)")
+            + ("" if result.fts_complete else " (budget spent, continues tomorrow)")
             if do_fts
             else "FTS merge not due",
             f"WAL checkpoint {format_size(result.wal_before)} -> {format_size(result.wal_after)}"

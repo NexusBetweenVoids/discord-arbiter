@@ -44,13 +44,13 @@ Not intended for public distribution.
   - The bot answers normally while importing.
 - On startup/reconnect: gap-fill each watched channel from its last stored message.
 - **Threads and forum posts** under a watched channel are watched automatically. Each thread/post is its **own isolated context** (never merged with the parent or siblings). Archived threads are not gap-filled.
-- Mirrors **edits** and **deletes**: deleted messages are removed from storage and never reach the AI.
+- Mirrors **edits** and **deletes**: deleted messages are removed from storage and never reach the AI in new summons (verdict snapshots: §4.4).
 
 ### 3.2 Summoning
 - `@Arbiter <question>` in a watched channel, or `/ask question:<text>`.
 - A Discord **reply** to a bot message only counts as a summon if the message text contains an explicit @mention of the bot (Discord's automatic reply-mention does not count) — **except** a reply by the asked user to the bot's own clarifying question (§4.5) within 5 minutes.
 - Bare `@Arbiter` (no text) → infer intent from recent messages / the replied-to message; if unclear, ask (§4.5).
-- Summons in non-watched channels → one-line hint to use `/watch` (ephemeral where possible; for @mentions at most once per member and channel every 10 min).
+- Summons in non-watched channels → one-line hint to use `/watch` (ephemeral where possible; for @mentions at most once per member and channel every 10 min). An @mention while the server is paused gets "⏸️ … an admin can run /arbiter resume" with the same throttle.
 
 ### 3.3 Commands (v1)
 The README's command table (with options) is checked against the registered command tree by
@@ -59,7 +59,7 @@ The README's command table (with options) is checked against the registered comm
 | Command | Who | Behaviour |
 |---|---|---|
 | `@Arbiter …` / `/ask` | anyone | Answer or verdict, 2–3 lines max |
-| `/appeal [argument]` | a party in the last verdict | Re-judges the last verdict in this channel; **max 1 appeal per party per verdict**; result labelled final |
+| `/appeal [argument]` | a party the last verdict went against | Re-judges the last verdict in this channel; **max 1 appeal per party per verdict**, only by the losing side (any party when nobody clearly lost); the first ruling is final for everyone |
 | `/tldr` | anyone | Public 1-line gist (≤200 chars) of the current/most recent discussion (naming the 2–3 main topics when several are active); optional `topic` |
 | `/tldr-private` | anyone | Same, ephemeral (only the requester sees it) |
 | `/summarize` | anyone | Public summary, ≤5 lines / ≤600 chars, covering all topics of the current/most recent conversation (back to a quiet gap > `SUMMARY_GAP_MINUTES`, min. last 30 messages; not the selector's single-topic pick); optional `topic` narrows the whole window via the selector |
@@ -72,11 +72,11 @@ The README's command table (with options) is checked against the registered comm
 | `/arbiter status` | Manage Server (ephemeral) | Costs only (owner request 2026-11-30): provider + arbiter model, its price (input / output / cache read per M tokens from the price table, else "price unknown"; the selector's too when it differs), and this server's spend today / 7 d / 30 d / all time from the daily rollups (schema v7) — cost, summons, average cost per summon; `≥ $x` when a period has calls without a known price |
 | `/arbiter cap [value] [reset]` | Manage Server (ephemeral) | View/set this guild's daily summon cap, 1–`GUILD_DAILY_CAP_MAX` (1000); `reset` clears the override (same setting as the CLI `set-cap`) |
 | `/arbiter pause` / `resume` | Manage Server (public confirmation) | Stop/resume answering in this guild (still records) |
-| `/arbiter verdicts off\|on` | Manage Server (public confirmation) | Per-channel no-verdicts mode (answers/tldr still work) |
+| `/arbiter verdicts off\|on` | Manage Server (public confirmation) | Per-channel no-verdicts mode (answers/tldr still work); threads and forum posts inherit their parent's setting unless set in the thread itself |
 | `/help` | anyone (ephemeral) | ≤8 lines: what Arbiter does + example invocations (incl. @mention); no links |
 | `/version` | anyone (ephemeral) | Bot version, git commit, model ids |
 
-Interaction rules: every command defers at once (`thinking`, ephemeral unless its answer is public) except `/help` and `/version`, which answer instantly; no command is left "thinking". Refusals/errors are one line — what happened, then what to do / when — from `arbiter.messages`; on slash commands they are ephemeral (a public deferral is deleted and replaced by a private follow-up). `/arbiter …` (Manage Server) and `/watch`/`/unwatch` (Manage Channels) set `default_member_permissions`; the server-side checks stay. `/alias remove` autocompletes known aliases (own only without Manage Server).
+Interaction rules: every command defers at once (`thinking`, ephemeral unless its answer is public) except `/help` and `/version`, which answer instantly; no command is left "thinking". Refusals/errors are one line — what happened, then what to do / when — from `arbiter.messages`; on slash commands refusals and permission/validation errors are ephemeral (a public deferral is deleted and replaced by a private follow-up), while a failure after admission (AI provider error, no answer, internal error) of a command whose answer is public is shown publicly in place of the answer. `/arbiter …` (Manage Server) and `/watch`/`/unwatch` (Manage Channels) set `default_member_permissions`; the server-side checks stay. `/alias remove` autocompletes known aliases (own only without Manage Server).
 
 ### 3.4 Progress feedback
 - Immediately on summon: typing indicator (background, never delays or fails the summon) + 1-line status reply, e.g. `🔍 Reading 143 messages…` → `⚖️ Deliberating…` (the second status only when the selector runs). Status/partial edits never block the pipeline: one editor task per summon sends the newest text, spaced ≥1.25 s apart; the final answer always wins and nothing is edited after it.
@@ -111,7 +111,7 @@ Each has one switch; no schema change (state lives in `meta`).
 | Guild allowlist | `ALLOWED_GUILD_IDS` (empty = every server) | Only the listed guilds: elsewhere (and in DMs) message/reaction/thread/member events are ignored, slash commands, autocomplete, buttons and modals get one private "🔒 Arbiter isn't enabled on this server." line, a new join is logged and left (no welcome), and startup gap-fill / history import / button sweep skip them. Guilds the bot is already in are only logged (WARNING) at startup, never left automatically |
 | Evidence links | `EVIDENCE_LINKS` (`false`) | One code-built jump link to the deciding message under a new verdict (never a model-written URL) |
 | Personality | `/arbiter personality [neutral\|spicy\|roast\|based]` per server (Manage Server; no option = view); `PERSONALITY_DEFAULT` (`neutral`) | Tone of every user-facing reply (verdict, answer, tl;dr, summary, clarify, appeal, recall, Why? reason), as a fragment appended **last** to the arbiter system prompt (stable shared prefix; selector and recall planner untouched). `neutral` appends nothing (byte-identical prompts). `spicy`: a sharp, dry-witted friend in the group chat — confident, no hedging, swearing fine, humour from specifics in the chat, deadpan understatement and precise burns, no memes/catchphrases/forced slang (slang only mirroring the chat's own words), no emoji spam, never explains the joke; `roast`: spicy + harsh roast of the loser and a closing roast line; both keep the evidence-based winner. `based`: roast's tone and may pick the more based/funny/contrarian side even when factually wrong (the verdict rules' fact check is relaxed with it), but the verdict must say so in character ("(factually wrong, spiritually correct)"). All keep the functional rules (no @mentions, header/trailer format, length caps; the output filter is unchanged). The fragments are about tone and winner selection only: content safety is left to the model provider and Discord's moderation (owner decision 2026-11-30) |
-| Verdict buttons | `VERDICT_BUTTONS` (`true`), `VERDICT_BUTTONS_HOURS` (`24`) | **Appeal** (parties only, once each, same gate as `/appeal`) and **Why?** (private stored reason, no AI call) under new verdict replies. **No button may delete, hide or dismiss a verdict**; the retired `arb:v:del:<id>` custom id on older replies only gets a private "no longer available" line and a re-drawn view |
+| Verdict buttons | `VERDICT_BUTTONS` (`true`), `VERDICT_BUTTONS_HOURS` (`24`) | **Appeal** (losing parties only, once each, same gate as `/appeal`) and **Why?** (private stored reason, no AI call) under new verdict replies. **No button may delete, hide or dismiss a verdict**; the retired `arb:v:del:<id>` custom id on older replies only gets a private "no longer available" line and a re-drawn view |
 
 ## 4. AI pipeline
 
@@ -147,8 +147,12 @@ Input: selected messages (chronological, resolved names, confirmed aliases), the
 - Asked to judge a single person/claim with no counterparty ("rate X", "is X right?") → the arbiter **constructs the strongest counter-arguments itself** and judges the person against those (still picks a winner: the person or "the counter-argument").
 - Factual question → direct answer, no winner.
 - **Verdict cache:** same channel + same selected message set within 10 min → returns the cached verdict marked "(already ruled)". No re-rolls.
-- **Appeal:** `/appeal` (or the verdict's Appeal button) by a party re-judges with the appellant's argument added; max one per party per verdict; outcome is final and may flip the result. **Public:** the appeal's message shows `⚖️ **<name>** appeals:` with the argument quoted (output-filtered, one line, ≤ 500 chars, no mentions), then the final ruling; refusals and errors stay private and never show the argument.
-- Verdict + quoted text are snapshotted at verdict time; later edits don't re-trigger judgement.
+- **Losers (schema v8):** the arbiter's verdict header names who the ruling goes against (`"losers": [...]`, never bystanders); the names are matched to the verdict's parties and stored. Missing or unmatchable → every party but the matched winner; no matchable winner either → `[]` (no clear loser). Verdicts from before v8 are derived the same way.
+- **Appeal:** `/appeal` (or the verdict's Appeal button) re-judges with the appellant's argument added. Only a party the verdict went against may appeal (any party when there is no clear loser); winners, bystanders and the summoner (unless they lost) get a one-line refusal. Max one per party per verdict; the first appeal ruling is final for everyone and may flip the result. **Public:** the appeal's message shows `⚖️ **<name>** appeals:` with the argument quoted (output-filtered, one line, ≤ 500 chars, no mentions), then the final ruling; refusals stay private and never show the argument; an error after admission is shown publicly under it (the appellant keeps the appeal).
+- **Final means final:** a summon replying to an appeal ruling, or to a verdict that was appealed, that asks for a re-judgement is refused ("⚖️ That ruling came from an appeal and is final — …"); follow-up questions about it are still answered.
+- Verdict + quoted text are snapshotted at verdict time; later edits don't re-trigger judgement. When an appeal or a follow-up uses the snapshot, edited messages show their current text (marked `(edited)` for the model) and deleted ones stay, marked `(deleted)` — except a typo fix (same author re-posted a near-duplicate, similarity ≥ 0.8, within 2 min), which is dropped. The main message store is unaffected.
+- **Serialised summons:** summons and appeals in one channel run one at a time (from the AI call to the posted reply); a waiting one shows a status line. If a verdict was posted in the channel while it waited, a plain judgement request (not a question, catch-up, recall, follow-up or clarify answer; anchored on a message that verdict covered, if any) gets a link to that verdict, without an AI call. After 60 s of waiting: "⏳ I'm still busy … — try again in a minute."
+- **Free follow-up:** one cooldown-free follow-up per verdict and user, only for the verdict's parties and summoner and only within 30 min of the verdict; anyone else (or later) goes through the normal cooldown.
 
 ### 4.5 Unclear summons
 If intent is `unclear` or confidence is low, the bot asks a one-line clarifying question (e.g. "What should I rule on?"); the line is only the question (text after the first `?` is dropped). The summoner's reply to it (within 5 min, no @mention needed) continues the summon.
@@ -212,14 +216,15 @@ tested against `src/arbiter/config.py`. Groups:
 Invalid values stop the bot at start (exit 2), naming the setting but never its value.
 
 ## 6. Data & privacy
-- Local **SQLite** (WAL) on a host bind mount (`/data`): watched channels/threads, messages, members, aliases, verdicts (+ snapshots, appeals), usage counters, guild settings, import checkpoints, `meta` (backup/maintenance state, command-sync hash, crash history) and daily metrics rollups (no content). Schema v7, append-only migrations.
+- Local **SQLite** (WAL) on a host bind mount (`/data`): watched channels/threads, messages, members, aliases, verdicts (+ snapshots, appeals), usage counters, guild settings, import checkpoints, `meta` (backup/maintenance state, command-sync hash, crash history) and daily metrics rollups (no content). Schema v8, append-only migrations.
 - **Retention: unlimited.** Messages are kept forever (the group likes looking back years). `/unwatch` stops recording but keeps data; a manual purge is an admin-only maintenance action (CLI script), not a slash command.
 - Deletes and edits seen by the bot are mirrored.
 - What goes to the AI on a summon: the **selector sees the whole candidate window** (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages (or the whole window when the selector is skipped). OpenRouter routing restricted to providers that don't keep data; with `LLM_PROVIDER=anthropic` the data goes to Anthropic's API under the account's data-retention settings.
 - No message content, member names or channel names in logs at any level; HTTP/SQL/gateway libraries are kept at INFO even with `LOG_LEVEL=DEBUG`.
 - All files (DB, `-wal`/`-shm`, backups, copies, lock) are owner-only (mode 600; umask 077).
-- Summoning requires View Channel + Read Message History in the channel; `/watch` requires Manage Channels in the target and a successfully posted consent notice; admin commands re-check Manage Server server-side.
+- Summoning does not require Read Message History: without it, the model only sees the summoner's own messages plus the message they replied to or reacted on (also for `/appeal`, `/recall` and the `-private` commands), so the bot never reveals history Discord hides from them. `/watch` requires Manage Channels in the target and a successfully posted consent notice; admin commands re-check Manage Server server-side.
 - Nightly SQLite backup (online `.backup` to `/data/backups`, keep last `BACKUP_KEEP`=7) since data is now long-lived. Every backup is verified (`integrity_check` on the copy) and written atomically (temp file + fsync + rename).
+- **Deleted data on disk:** `PRAGMA secure_delete=ON` (bot and maintenance connections) zeroes freed pages; the daily maintenance merges the FTS5 index and runs `'optimize'`, which drops deleted messages' index entries. Backups are not rewritten: a deleted message survives in them until they rotate out (`BACKUP_KEEP` days; `pre-migrate-…`/`pre-restore-…` copies are kept until removed by hand).
 
 ## 7. Indexing for long-lived data
 SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 table on message content (kept in sync on insert/edit/delete) for `/recall`. Expected size: well under a few GB even for 10 years of a small server.
@@ -242,7 +247,7 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - **Ops — second copy:** optional `BACKUP_COPY_DIR` (a second bind mount): every successful regular backup is copied to `<dir>/<ARBITER_INSTANCE>/` atomically and verified, same retention (only that subfolder is pruned); failures are WARNING + shown in status, never fail the backup. No shell-command hooks from env.
 - **Ops — resilience (round 12):** every LLM call has an idle timeout and a hard deadline; transient failures are retried once before any output; optional fallback model; circuit breaker; SQLite writes roll back on failure and retry on `database is locked`; storage errors are surfaced in status without crashing; supervised background loops; a crash-loop guard delays Discord login after 3 unclean exits in 15 min. Exit codes: 0 clean, 1 crash, 2 config, 3 token, 4 intents, 5 storage, 6 damaged DB.
 - **Ops — observability (round 15):** one `summon` log line per summon (no content), optional JSON logs, persisted daily rollups (cost, summons, unpriced calls) behind `/arbiter status`; rollups older than 400 days are folded into a carry-over row so all-time totals survive.
-- **Ops — maintenance:** daily after the nightly backup, on a private connection in a worker thread: bounded `PRAGMA optimize`, weekly incremental FTS5 merge (short transactions, time budget), `wal_checkpoint(TRUNCATE)` when the WAL > 64 MB; result + duration in `meta` (`maintenance.last`) and the log. `PRAGMA optimize` on clean shutdown.
+- **Ops — maintenance:** daily after the nightly backup, on a private connection in a worker thread: bounded `PRAGMA optimize`, daily incremental FTS5 merge (short transactions, time budget; `'optimize'` once fully merged), `wal_checkpoint(TRUNCATE)` when the WAL > 64 MB; result + duration in `meta` (`maintenance.last`) and the log. `PRAGMA optimize` on clean shutdown.
 
 ## 11. Repository & security
 - Public repo `NexusBetweenVoids/discord-arbiter`, **AGPL-3.0**.
@@ -290,5 +295,6 @@ Collected in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md) (owner questions from the ro
 | 16 | #27 | 2026-11-30 | Code health: pyright strict, broader ruff, module split, dead code removed |
 | — | #13, #14, #15, #18, #17 | 2026-11-30 | Optional features (§3.8): ledger, reaction summon, welcome, evidence links (all off) and verdict buttons (on, no delete button) |
 | 17 | — | 2026-11-30 | Documentation sweep: README restructure, runbook, open questions, changelog, docs-drift tests |
+| — | (this PR) | 2026-11-30 | Owner decisions on open questions 4–20: only the losing side appeals (schema v8), final rulings can't be re-judged, serialised summons per channel, thread verdicts inheritance, no Read Message History requirement (own messages only), refreshed snapshots, `secure_delete` + daily FTS optimize, public provider errors, paused hint |
 
 Details per round: [CHANGELOG.md](../CHANGELOG.md).

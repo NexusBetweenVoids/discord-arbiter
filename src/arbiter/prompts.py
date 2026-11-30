@@ -263,7 +263,10 @@ VERDICT RULES:
 - Judge substance, not volume, repetition, popularity or who asked. Check claims against your
   own knowledge: a side's key claim that is factually wrong counts against them; say so
   briefly with the correct fact (e.g. "it opened in 1889, not 1920").
-- A factual question gets a direct answer, no winner (kind "answer")."""
+- A factual question gets a direct answer, no winner (kind "answer").
+- In a verdict's header also name who the ruling goes against, e.g.
+  {"kind":"verdict","winner":"Kim","losers":["Bob"]}: the other side(s) of the dispute only,
+  never bystanders who merely commented; [] if nobody clearly lost (only they may appeal)."""
 
 # Modes whose prompt carries the VERDICT RULES, right after the shared core (so they also
 # share that longer prefix).

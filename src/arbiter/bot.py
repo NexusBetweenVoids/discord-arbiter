@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -54,7 +54,15 @@ from arbiter.ingest import (
 from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
 from arbiter.llm import LLMClient
 from arbiter.output import APPEAL_ARGUMENT_CHARS, NAME_CHARS, NO_MENTIONS, public_user_text
-from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
+from arbiter.pipeline import (
+    KeyedLocks,
+    Pipeline,
+    PipelineConfig,
+    PipelineResult,
+    QueueTimeout,
+    SummonRequest,
+    import_notice,
+)
 from arbiter.progress import (
     EDIT_MIN_INTERVAL,
     InteractionProgress,
@@ -77,15 +85,23 @@ HEARTBEAT_INTERVAL = 30
 SYNC_CONCURRENCY = 4  # channels gap-filled in parallel after (re)connecting
 BACKUP_HOUR_UTC = 3
 FOLLOW_UP_MEMORY = 10_000
-HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / no history) per user
+HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / paused) per user
+# The one cooldown-free follow-up per verdict: only its parties and summoner, and only this
+# soon after the verdict (owner decision 2026-11-30, open question 9).
+FREE_FOLLOW_UP_SECONDS = 1800.0
+# Summons in one channel run one at a time (open question 8); one that can't start within
+# this long gets a short "busy, try again" line instead.
+SUMMON_QUEUE_SECONDS = 60.0
 # Event-handler errors of the same kind (e.g. "disk full" on every message) log one line at
 # most this often instead of a traceback per event.
 EVENT_ERROR_LOG_INTERVAL = 300.0
 META_COMMANDS_HASH = "commands_synced"
 COMMAND_SYNC_MAX_AGE = 86400.0
-# Results that are refusals/errors, not answers: on a public slash command only the invoker
-# sees them (a mention summon has no private channel and replies as usual).
-PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
+# Results that are refusals, not answers: on a public slash command only the invoker sees
+# them (a mention summon has no private channel and replies as usual). Failures ("error":
+# the AI provider timed out, …) of a public command are public like its answer would have
+# been (owner decision 2026-11-30, open question 17).
+PRIVATE_RESULT_KINDS = frozenset({"info"})
 METRICS_FLUSH_INTERVAL = 60.0  # seconds between writes of the daily usage rollups
 SHUTDOWN_SUMMON_GRACE = 5.0  # close() waits this long for summons in flight (stop grace: 30 s)
 
@@ -95,6 +111,13 @@ def requested_kind(req: SummonRequest) -> str:
     if req.mode in ("tldr", "summary", "recall"):
         return req.mode
     return "clarify" if req.clarified else "question"
+
+
+async def _stop_typing(typing: asyncio.Task[None] | None) -> None:
+    if typing is not None and not typing.done():
+        typing.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await typing
 
 
 def make_intents() -> discord.Intents:
@@ -284,6 +307,8 @@ class ArbiterBot(discord.Client):
         self._heartbeat_failing = False
         self.metrics = telemetry.Metrics()
         self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
+        # One summon (or appeal) at a time per channel, from the AI call to the reply.
+        self._channel_slots = KeyedLocks()
         commands.register(self)
         ledger.register(self)  # /record, /leaderboard, /arbiter ledger (feature/ledger)
         self.reaction_summoner = reaction_summon.ReactionSummoner(self)
@@ -765,17 +790,16 @@ class ArbiterBot(discord.Client):
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
             self.note_refusal(guess, message.guild.id, message.channel.id, "paused")
-            return  # paused: record, but stay silent
-        if not await self.member_can_read_history(message):
-            self.note_refusal(guess, message.guild.id, message.channel.id, "no_history")
-            if self._hint_due("no_history", message.channel.id, message.author.id):
+            # Paused: record, and say so at most once per member and channel per 10 min.
+            if self._hint_due("paused", message.channel.id, message.author.id):
                 with contextlib.suppress(discord.HTTPException):
                     await message.reply(
-                        msg.NO_HISTORY,
-                        mention_author=False,
-                        allowed_mentions=NO_MENTIONS,
+                        msg.PAUSED, mention_author=False, allowed_mentions=NO_MENTIONS
                     )
             return
+        # Without Read Message History the summon still runs, but only on the summoner's own
+        # messages and the one they replied to (open question 10).
+        restricted = not await self.member_can_read_history(message)
         prev = (
             await self.db.verdict_by_bot_message(message.channel.id, reply_to_id)
             if reply_to_id is not None
@@ -783,9 +807,14 @@ class ArbiterBot(discord.Client):
         )
         # Clarify replies and follow-ups on a verdict continue an earlier summon: no cooldown
         # (they still count toward the daily cap). A follow-up is exempt once per user and
-        # verdict — otherwise replying to an old verdict again and again would be a way around
-        # every cooldown. (No await between this check and the cooldown claim below.)
-        follow_up = prev is not None and self._claim_follow_up(prev.id, message.author.id)
+        # verdict, only for the verdict's parties and summoner and only within
+        # FREE_FOLLOW_UP_SECONDS — otherwise replying to an old verdict again and again would
+        # be a way around every cooldown. (No await between this check and the claim below.)
+        follow_up = (
+            prev is not None
+            and self.free_follow_up_allowed(prev, message.author.id)
+            and self._claim_follow_up(prev.id, message.author.id)
+        )
         follow_up_key = (prev.id, message.author.id) if follow_up and prev is not None else None
         try:
             ticket = await self.limiter.acquire(
@@ -816,6 +845,7 @@ class ArbiterBot(discord.Client):
             reply_to_id=reply_to_id,
             reply_to_bot_message_id=reply_to_id,
             clarified=decision.clarify is not None,
+            history_restricted=restricted,
         )
         result = await self.run_summon(
             req, MessageProgress(message), ticket, typing_channel=message.channel
@@ -849,8 +879,14 @@ class ArbiterBot(discord.Client):
                 return True
         return commands.can_read_history(perms)
 
+    def free_follow_up_allowed(self, verdict: Any, user_id: int) -> bool:
+        """The verdict's parties and summoner, within FREE_FOLLOW_UP_SECONDS of it."""
+        if self.pipeline.clock() - verdict.created_at > FREE_FOLLOW_UP_SECONDS:
+            return False
+        return user_id in verdict.parties or user_id == verdict.summoner_id
+
     def _hint_due(self, kind: str, channel_id: int, user_id: int) -> bool:
-        """At most one hint of ``kind`` ("not_watched" / "no_history") per user and channel
+        """At most one hint of ``kind`` ("not_watched" / "paused") per user and channel
         every HINT_INTERVAL seconds; each kind is throttled separately."""
         now = time.monotonic()
         key = (kind, channel_id, user_id)
@@ -969,23 +1005,37 @@ class ArbiterBot(discord.Client):
                     else None
                 )
                 try:
-                    result = await self.pipeline.run(req, progress)
-                except discord.HTTPException as exc:
-                    log.warning("Discord error during summon: %s", exc.status)
-                    ev.error("discord")
-                    result = PipelineResult(msg.DISCORD_ERROR, "error")
-                except Exception:
-                    log.exception("summon failed")
-                    ev.error("internal")
-                    result = PipelineResult(msg.INTERNAL_ERROR, "error")
+                    queued_at = self.pipeline.clock()
+                    async with self.channel_slot(req.channel_id, progress) as waited:
+                        try:
+                            if waited:
+                                # A verdict on this dispute may have been posted meanwhile.
+                                result = await self.pipeline.ruled_while_waiting(req, queued_at)
+                            if result is None:
+                                result = await self.pipeline.run(req, progress)
+                        except discord.HTTPException as exc:
+                            log.warning("Discord error during summon: %s", exc.status)
+                            ev.error("discord")
+                            result = PipelineResult(msg.DISCORD_ERROR, "error")
+                        except Exception:
+                            log.exception("summon failed")
+                            ev.error("internal")
+                            result = PipelineResult(msg.INTERNAL_ERROR, "error")
+                        finally:
+                            await _stop_typing(typing)
+                        # Delivered inside the slot: the next summon sees this verdict posted.
+                        delivered = await self._deliver(
+                            req.channel_id, req.user_id, req.text, result, progress, ticket
+                        )
+                except QueueTimeout:
+                    await _stop_typing(typing)
+                    ev.refuse("busy")
+                    result = PipelineResult(msg.SUMMON_BUSY, "info")
+                    delivered = await self._deliver(
+                        req.channel_id, req.user_id, req.text, result, progress, ticket
+                    )
                 finally:
-                    if typing is not None:
-                        typing.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await typing
-                delivered = await self._deliver(
-                    req.channel_id, req.user_id, req.text, result, progress, ticket
-                )
+                    await _stop_typing(typing)  # e.g. cancelled while waiting for the slot
             except BaseException:
                 if ev.outcome == "ok":
                     ev.error("internal" if result is not None else "cancelled")
@@ -994,6 +1044,18 @@ class ArbiterBot(discord.Client):
                 self.finish_summon(ev, result, delivered)
         assert result is not None  # noqa: S101 - neither context manager swallows exceptions
         return result
+
+    @contextlib.asynccontextmanager
+    async def channel_slot(
+        self, channel_id: int, progress: MessageProgress | InteractionProgress
+    ) -> AsyncGenerator[bool]:
+        """Run one summon at a time in ``channel_id`` (open question 8). Yields whether this
+        one had to wait; raises :class:`QueueTimeout` after SUMMON_QUEUE_SECONDS."""
+        waited = self._channel_slots.busy(channel_id)
+        if waited:
+            await progress.status(msg.QUEUED)
+        async with self._channel_slots.hold(channel_id, max_wait=SUMMON_QUEUE_SECONDS):
+            yield waited
 
     async def _deliver(
         self,
@@ -1058,15 +1120,18 @@ class ArbiterBot(discord.Client):
         ticket: Ticket | None,
         *,
         verdict_id: int | None = None,
+        history_restricted: bool = False,
     ) -> None:
         """/appeal (the channel's last verdict) or, with ``verdict_id``, a verdict's Appeal
         button (VERDICT_BUTTONS).
 
         Public: once admitted, the appeal's message shows who appealed and their (filtered)
         argument above the progress and the final ruling, so the channel sees both. Refusals
-        stay private and never show the argument; an error after admission (no ruling) deletes
-        the public message and answers privately, and the party keeps their appeal. The quote
-        is the filtered argument; the AI gets the original as untrusted data."""
+        stay private and never show the argument; an error after admission (no ruling, e.g.
+        the AI provider timed out) is shown publicly under the argument, and the party keeps
+        their appeal. The quote is the filtered argument; the AI gets the original as untrusted
+        data. ``history_restricted``: the appellant lacks Read Message History (the model then
+        only sees their own messages)."""
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
         display = getattr(interaction.user, "display_name", interaction.user.name)
@@ -1083,22 +1148,41 @@ class ArbiterBot(discord.Client):
             delivered = False
             try:
                 try:
-                    result = await self.pipeline.appeal(
-                        interaction.guild_id,
+                    async with self.channel_slot(interaction.channel_id, progress):
+                        try:
+                            result = await self.pipeline.appeal(
+                                interaction.guild_id,
+                                interaction.channel_id,
+                                interaction.user.id,
+                                display,
+                                argument,
+                                progress,
+                                verdict_id=verdict_id,
+                                history_restricted=history_restricted,
+                            )
+                        except Exception:
+                            log.exception("appeal failed")
+                            ev.error("internal")
+                            result = PipelineResult(msg.INTERNAL_ERROR, "error")
+                        delivered = await self._deliver(
+                            interaction.channel_id,
+                            interaction.user.id,
+                            argument,
+                            result,
+                            progress,
+                            ticket,
+                        )
+                except QueueTimeout:
+                    ev.refuse("busy")
+                    result = PipelineResult(msg.SUMMON_BUSY, "info")
+                    delivered = await self._deliver(
                         interaction.channel_id,
                         interaction.user.id,
-                        display,
                         argument,
+                        result,
                         progress,
-                        verdict_id=verdict_id,
+                        ticket,
                     )
-                except Exception:
-                    log.exception("appeal failed")
-                    ev.error("internal")
-                    result = PipelineResult(msg.INTERNAL_ERROR, "error")
-                delivered = await self._deliver(
-                    interaction.channel_id, interaction.user.id, argument, result, progress, ticket
-                )
             except BaseException:
                 if ev.outcome == "ok":
                     ev.error("internal" if result is not None else "cancelled")

@@ -196,4 +196,15 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (day, guild_id, key)
     ) WITHOUT ROWID;
     """,
+    # v8 (owner decisions 2026-11-30): who a verdict went against (JSON list of user ids;
+    # NULL for older verdicts: derived from parties minus the winner) and who summoned it
+    # (free follow-up scope); whether a channel's /arbiter verdicts value was set explicitly
+    # (threads without their own setting inherit the parent's). An existing "off" can only
+    # have come from /arbiter verdicts, so it is marked explicit.
+    """
+    ALTER TABLE verdicts ADD COLUMN losers TEXT;
+    ALTER TABLE verdicts ADD COLUMN summoner_id INTEGER;
+    ALTER TABLE watched_channels ADD COLUMN verdicts_explicit INTEGER NOT NULL DEFAULT 0;
+    UPDATE watched_channels SET verdicts_explicit=1 WHERE verdicts_enabled=0;
+    """,
 ]

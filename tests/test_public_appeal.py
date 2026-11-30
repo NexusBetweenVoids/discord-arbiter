@@ -138,15 +138,16 @@ async def test_refusals_stay_private_and_never_show_the_argument(on, who):  # no
     assert (await on.db.last_verdict(CHAN_A)).id == v.id
 
 
-async def test_llm_error_removes_the_public_argument_and_keeps_the_appeal(on):  # noqa: F811
+async def test_llm_error_is_public_under_the_argument_and_keeps_the_appeal(on):  # noqa: F811
     _, v = await summon(on)
     on.pipeline.arbiter.responses.append(LLMError("⚠️ AI provider timed out, try again"))
     c = Click(v.bot_message_id, user_id=KIM)
     await buttons.submit_appeal(on, c, v.id, "my point")
-    # The placeholder (which may have shown the argument with a status) is deleted and the
-    # error is a private one-liner; the party keeps their one appeal.
-    assert c.deleted_original and c.followups[-1][1] is True
-    assert "my point" not in c.followups[-1][0]
+    # Open question 17: a provider failure on a public command is public like its answer
+    # would have been (under the argument); the party keeps their one appeal.
+    assert not c.deleted_original and c.followups == []
+    assert c.edits[-1][0].endswith("⚠️ AI provider timed out, try again")
+    assert "my point" in c.edits[-1][0]
     assert not await on.db.has_appealed(v.id, KIM)
 
 
