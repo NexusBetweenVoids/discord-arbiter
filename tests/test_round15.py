@@ -5,11 +5,10 @@ from __future__ import annotations
 
 import json
 import logging
-from types import SimpleNamespace
 
 import pytest
 
-from arbiter import commands, logs, telemetry
+from arbiter import logs, telemetry
 from arbiter.config import Settings
 from arbiter.db import Database
 from arbiter.limits import Refusal
@@ -356,97 +355,6 @@ def test_repeated_warnings_are_collapsed():
 
 
 # ======================================================================== /arbiter status
-async def test_status_is_compact_and_complete(bot):  # noqa: F811
-    await seed(bot.db)
-    bot.pipeline.arbiter.responses.append(verdict())
-    await bot.on_message(FakeMessage(f"<@{BOT_ID}> who's right?"))
-    for cid in range(500, 510):  # many watched channels
-        await bot.db.watch_channel(cid, GUILD)
-    it = FakeInteraction(perms=Perms(administrator=True, manage_guild=True))
-    text = await bot.status_text(it.guild, viewer=None, here=CHAN_A)
-    lines = text.splitlines()
-    assert len(lines) <= 16, text
-    assert lines[0].startswith("**Arbiter status** · ▶️ active · limits on · v")
-    assert " · up " in lines[0]
-    assert "Usage today: 1/200" in text
-    assert "watching 11 channel(s) · here: watched" in text
-    assert "Summons 24 h: 1 (verdict 1) · 1 ok" in text
-    assert "Latency p50/p95: " in text and "Tokens today: 0 in / 0 out · 7 d: " in text
-    assert "LLM: ✓ ok · no fallback" in text and "DB: ✓ writes ok" in text
-    assert "Last backup: " in text and "…and 6 more channels" in text
-
-
-async def test_status_survives_a_restart_via_rollups(bot):  # noqa: F811
-    e = ev(telemetry.time.time(), prompt_tokens=1500, completion_tokens=40, cost=0.02)
-    bot.metrics.record(e)
-    await bot.flush_metrics()
-    bot.metrics = Metrics()  # "restart": memory is empty
-    text = await bot.status_text(SimpleNamespace(id=GUILD, get_channel_or_thread=lambda i: None))
-    assert "Summons 24 h: none" in text
-    assert "Tokens today: 1.5k in / 40 out · $0.02 · 7 d: 1.5k in / 40 out · $0.02" in text
-
-
-async def test_status_hides_channels_the_admin_cannot_view(bot):  # noqa: F811
-    hidden = SimpleNamespace(
-        name="secret-mods", permissions_for=lambda m: SimpleNamespace(view_channel=False)
-    )
-    shown = SimpleNamespace(
-        name="general", permissions_for=lambda m: SimpleNamespace(view_channel=True)
-    )
-    await bot.db.watch_channel(CHAN_B, GUILD)
-    guild = SimpleNamespace(
-        id=GUILD, get_channel_or_thread=lambda i: hidden if i == CHAN_B else shown
-    )
-    viewer = SimpleNamespace(id=5, guild_permissions=SimpleNamespace(administrator=False))
-    text = await bot.status_text(guild, viewer=viewer, here=CHAN_B)
-    assert "secret-mods" not in text and commands.HIDDEN_CHANNEL in text
-    assert "#general" in text
-    # unknown (uncached) channel: the stored name is only shown to administrators
-    gone = SimpleNamespace(id=GUILD, get_channel_or_thread=lambda i: None)
-    assert "🔒" in await bot.status_text(gone, viewer=viewer)
-    admin = SimpleNamespace(id=6, guild_permissions=SimpleNamespace(administrator=True))
-    assert "🔒" not in await bot.status_text(gone, viewer=admin)
-
-
-async def test_status_command_passes_viewer_and_channel(bot):  # noqa: F811
-    from .test_bot import cmd
-
-    it = FakeInteraction(perms=Perms(administrator=True, manage_guild=True))
-    await cmd(bot, "arbiter", "status").callback(it)
-    assert "here: watched" in it.edits[-1]
-
-
-def test_metrics_lines_render_errors_fallbacks_and_cost():
-    m = Metrics()
-    now = 1_764_000_000.0
-    m.record(ev(now, total=800, ttft=300))
-    m.record(ev(now, outcome="error:llm_http_503"))
-    m.record(ev(now, outcome="refused:daily_cap"))
-    m.record(ev(now, kind="verdict", fallback=True, total=4200, ttft=1500))
-    lines = commands.metrics_lines(
-        m.snapshot(GUILD, now),
-        {"prompt_tokens": 120_000, "cached_tokens": 40_000, "completion_tokens": 8100},
-        {"prompt_tokens": 2_500_000, "completion_tokens": 61_000, "cost_usd": 0.213},
-    )
-    assert lines[0] == (
-        "Summons 24 h: 4 (question 3, verdict 1) · 2 ok · ⚠️ 1 failed (llm_http_503 1) · "
-        "1 refused · 1 via fallback · verdict cache 0/1"
-    )
-    assert lines[1] == "Latency p50/p95: 800 ms / 4.2 s · first token 300 ms / 1.5 s"
-    assert lines[2] == (
-        "Tokens today: 120k in (33% cached) / 8.1k out · 7 d: 2.5M in / 61k out · $0.21"
-    )
-
-
-def test_formatters():
-    assert commands.format_count(950) == "950" and commands.format_count(1234) == "1.2k"
-    assert commands.format_count(34_567) == "35k" and commands.format_count(1.5e6) == "1.5M"
-    assert commands.format_ms(None) == "—" and commands.format_ms(1500) == "1.5 s"
-    assert commands.format_cost(0.0012) == "$0.0012" and commands.format_cost(0) == ""
-    assert commands.format_duration(59) == "59 s" and commands.format_duration(3700) == "1 h 01 min"
-    assert commands.format_duration(2 * 86400 + 7200) == "2 d 2 h"
-
-
 # ======================================================================== review fixes (#25)
 async def test_cancelled_flush_never_double_counts(tmp_path):
     """Shutdown cancels the metrics loop while its commit runs in aiosqlite's thread: the

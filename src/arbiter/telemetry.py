@@ -1,5 +1,5 @@
 """Per-summon telemetry (round 15): one structured log line per summon/command and the
-in-memory rolling metrics behind ``/arbiter status``.
+daily rollups behind the spend in ``/arbiter status`` (plus in-memory rolling metrics).
 
 Every summon runs inside :func:`summon` which puts a :class:`SummonEvent` in a context
 variable. The pipeline annotates it (kind, path, window size, selector time), the LLM client
@@ -46,6 +46,10 @@ class SummonEvent:
     channel_id: int = 0
     window_msgs: int | None = None
     window_tokens: int | None = None
+    # Why the chat context has the size it has (pipeline: general | chat | window |
+    # selector-question | fallback …) and how many chat messages the arbiter call got.
+    scope: str | None = None
+    context_msgs: int | None = None
     selector_ms: int | None = None
     ttft_ms: int | None = None
     total_ms: int | None = None
@@ -53,6 +57,7 @@ class SummonEvent:
     completion_tokens: int = 0
     cached_tokens: int = 0
     cost: float | None = None  # USD, when the provider reports it (OpenRouter usage.cost)
+    unpriced_calls: int = 0  # LLM calls without a known cost (spend shown as "≥ $x")
     model: str | None = None
     fallback: bool = False
     llm_calls: int = 0
@@ -80,6 +85,8 @@ class SummonEvent:
             "channel": self.channel_id,
             "window_msgs": self.window_msgs,
             "window_tokens": self.window_tokens,
+            "scope": self.scope,
+            "context_msgs": self.context_msgs,
             "selector_ms": self.selector_ms,
             "ttft_ms": self.ttft_ms,
             "total_ms": self.total_ms,
@@ -163,6 +170,8 @@ def note_llm_call(
     ev.cached_tokens += cached_tokens or 0
     if cost is not None:
         ev.cost = (ev.cost or 0.0) + cost
+    else:
+        ev.unpriced_calls += 1
     # The streamed (arbiter) call names the model that answered; a selector-only summon
     # (e.g. it asked to clarify) still reports the selector's model.
     if streamed or ev.model is None:
@@ -210,6 +219,8 @@ def rollup_deltas(ev: SummonEvent) -> dict[str, float]:
     d.update({key: val for key, val in tokens.items() if val})
     if ev.cost:
         d["cost_usd"] = ev.cost
+    if ev.unpriced_calls:
+        d["unpriced_calls"] = ev.unpriced_calls
     if ev.fallback:
         d["fallback"] = 1
     if ev.path == "cached":

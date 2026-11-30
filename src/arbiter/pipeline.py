@@ -77,6 +77,8 @@ from arbiter.window import (
     WINDOW_STEP_SECONDS,
     latest_bursts,
     message_tokens,
+    question_scope,
+    recent_slice,
     trim_to_budget,
     trim_to_budget_stable,
     window_since,
@@ -110,6 +112,12 @@ class PipelineConfig:
     tz: ZoneInfo = field(default_factory=lambda: ZoneInfo("UTC"))
     summary_gap_minutes: float = 45
     summary_min_messages: int = 30
+    # Question context caps (window.question_scope): a question about the conversation gets
+    # at most the newest QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS of the window; a standalone
+    # question only the newest QUESTION_TONE_MSGS (for tone; 0 = none).
+    question_max_msgs: int = 100
+    question_max_tokens: int = 8000
+    question_tone_msgs: int = 10
     # Partial edits start this long after the first visible reply token, then at most every
     # interval (SPEC §3.4); the progress editor additionally spaces Discord edits.
     stream_after_seconds: float = 1.0
@@ -438,6 +446,15 @@ class Pipeline:
                 since = max(since, changed)
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
+    def fallback_slice(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
+        """No usable selection (selector failed or named nothing): the newest messages, sized
+        like a window the selector would have skipped (SELECTOR_SKIP_MESSAGES / _TOKENS)."""
+        return recent_slice(
+            window,
+            max_msgs=self.cfg.selector_skip_messages,
+            max_tokens=self.cfg.selector_skip_tokens,
+        )
+
     def latest_conversation(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
         """The current / most recent discussion for tldr & summary (SPEC §3.3): walk back from
         the newest message and stop at a quiet gap longer than ``summary_gap_minutes``, but
@@ -641,17 +658,47 @@ class Pipeline:
             ev.refuse("empty_window")
             return PipelineResult(msg.nothing_to_summarise(hours), "info")
 
-        await progress.status(msg.reading(len(window)))
         names = await self.display_names(req.guild_id, window)
-        names.setdefault(req.user_id, req.user_name)
-        rendered = prompts.render_messages(window, names, self.cfg.tz)
-        skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
-        ev.window_msgs, ev.window_tokens = len(window), rendered.tokens
-
         mode = "auto" if req.mode == "ask" else req.mode
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
         # in the skip path this is the only intent signal before the arbiter call.
         kw_mode = keyword_intent(req.text) if req.mode == "ask" else None
+
+        # Questions never get the whole window (owner report 2026-11-30: a plain question in a
+        # busy channel sent ~1,400 messages). A standalone question gets a tone slice, one
+        # about the conversation the newest QUESTION_MAX_* of it — small enough that the
+        # selector is skipped with the default limits. Everything else: the normal path.
+        scope = None
+        if req.mode == "ask" and prev_verdict is None and not req.clarified and kw_mode is None:
+            people: dict[int, set[str]] = {uid: {n} for uid, n in names.items()}
+            for m in window:
+                people.setdefault(m.author_id, set()).add(m.author_name)
+            scope = question_scope(
+                req.text, people=people.values(), replying=req.reply_to_id is not None
+            )
+        if scope == "general":
+            window = recent_slice(
+                window,
+                max_msgs=self.cfg.question_tone_msgs,
+                max_tokens=self.cfg.question_max_tokens,
+            )
+            mode = "question"
+        elif scope == "chat":
+            window = recent_slice(
+                window,
+                max_msgs=self.cfg.question_max_msgs,
+                max_tokens=self.cfg.question_max_tokens,
+            )
+            mode = "question"  # judgement wording never gets here (question_scope -> None)
+        ev.scope = scope or "window"
+
+        await progress.status(msg.reading(len(window)))
+        names.setdefault(req.user_id, req.user_name)
+        rendered = prompts.render_messages(window, names, self.cfg.tz)
+        skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
+        if scope == "general":
+            skip = True  # the answer comes from general knowledge; nothing to select
+        ev.window_msgs, ev.window_tokens = len(window), rendered.tokens
         # A tldr/summary without a topic covers ALL topics of the most recent conversation
         # (latest_conversation: back to a quiet gap, capped at MAX_CONTEXT_TOKENS), so the
         # selector, which picks one topic, is not needed (its alias duties move to the arbiter
@@ -699,7 +746,8 @@ class Pipeline:
                     failure_reason(exc),
                 )
                 sel, ids = None, []
-                selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+                selected = self.fallback_slice(window)
+                ev.scope = "fallback"
                 if kw_mode is not None:
                     mode = kw_mode
                 elif req.mode == "ask" and await self.should_recall(req, window):
@@ -711,8 +759,15 @@ class Pipeline:
                 if ids:
                     idset = set(ids)
                     selected = [m for m in window if m.id in idset]
+                elif req.mode == "ask" and sel.intent == "question":
+                    # Nothing in the chat is relevant: a general question; tone slice only.
+                    selected = recent_slice(
+                        window,
+                        max_msgs=self.cfg.question_tone_msgs,
+                        max_tokens=self.cfg.question_max_tokens,
+                    )
                 else:
-                    selected = trim_to_budget(list(reversed(window)), self.cfg.selector_skip_tokens)
+                    selected = self.fallback_slice(window)
                 if req.mode == "ask":
                     unsure = sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
                     if unsure and kw_mode is not None:
@@ -731,6 +786,15 @@ class Pipeline:
                     if mode in ("tldr", "summary") and not req.topic:
                         # every topic of the latest conversation, not just one
                         selected, topic = self.latest_conversation(window), None
+                    if mode == "question":
+                        # Never thousands of messages for a question, however many ids
+                        # (or "1-3000" ranges) the selector named: keep the newest.
+                        ev.scope = "selector-question"
+                        selected = recent_slice(
+                            selected,
+                            max_msgs=self.cfg.question_max_msgs,
+                            max_tokens=self.cfg.question_max_tokens,
+                        )
                     if mode == "verdict" and not verdicts_enabled:
                         ev.refuse("verdicts_off")
                         return PipelineResult(msg.VERDICTS_OFF, "info")
@@ -749,6 +813,18 @@ class Pipeline:
 
         if follow_up_question and mode in ("auto", "verdict"):
             mode = "question"
+            if not pinned:  # the selector picked from the window: cap it like any question
+                selected = recent_slice(
+                    selected,
+                    max_msgs=self.cfg.question_max_msgs,
+                    max_tokens=self.cfg.question_max_tokens,
+                )
+        # Hard ceiling for every kind (verdict, summary, tldr, re-judge): MAX_CONTEXT_TOKENS.
+        # The window already respects it; a re-judge adds the verdict's older messages, which
+        # are kept first (later replies are what gets cut).
+        keep_first = {m.id for m in prev_msgs} if pinned else set[int]()
+        selected = cap_tokens(selected, self.cfg.max_context_tokens, keep_first=keep_first)
+        ev.context_msgs = len(selected)
         ev.kind = (
             "follow-up"
             if follow_up_question
@@ -787,7 +863,7 @@ class Pipeline:
             "summoner": prompts.escape_name(req.user_name),
             "request": prompts.escape_untrusted(req.text, 600) or "(no text: infer what is wanted)",
         }
-        if not selected and prev_payload is None:
+        if not selected and prev_payload is None and scope != "general":
             payload["messages"] = []
             payload["note"] = f"No stored messages in the last {int(self.cfg.window_hours)} h."
 
@@ -868,8 +944,8 @@ class Pipeline:
             )
 
         kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
-        if kind in HEADER_LIMIT_KINDS:
-            kind = "answer"
+        if kind in HEADER_LIMIT_KINDS or (kind == "verdict" and mode == "question"):
+            kind = "answer"  # question mode never stores a verdict, whatever the header says
         if kind == "clarify":
             if req.clarified:
                 kind = "answer"
@@ -1240,6 +1316,26 @@ class Pipeline:
 
 
 # ---------------------------------------------------------------------------
+def cap_tokens(
+    msgs: Sequence[StoredMessage],
+    budget: int,
+    *,
+    keep_first: set[int] | frozenset[int] = frozenset(),
+) -> list[StoredMessage]:
+    """Chronological ``msgs`` within ``budget`` tokens: messages in ``keep_first`` are kept
+    before any other, then the newest of the rest; the result stays chronological."""
+    if sum(message_tokens(m) for m in msgs) <= budget:
+        return list(msgs)
+    first = [m for m in msgs if m.id in keep_first]
+    rest = [m for m in msgs if m.id not in keep_first]
+    kept = trim_to_budget(list(reversed(first)), budget) if first else []
+    left = budget - sum(message_tokens(m) for m in kept)
+    if left > 0 and rest:
+        kept += [m for m in trim_to_budget(list(reversed(rest)), left) if message_tokens(m) <= left]
+    ids = {m.id for m in kept}
+    return [m for m in msgs if m.id in ids]
+
+
 def continue_dispute(
     base: Sequence[StoredMessage], window: Sequence[StoredMessage], *, after: float
 ) -> list[StoredMessage]:

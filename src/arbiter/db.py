@@ -50,6 +50,9 @@ log = logging.getLogger(__name__)
 VERDICT_META_PREFIXES = ("verdict_why:", "verdict_buttons:")
 
 METRICS_KEEP_DAYS = 400
+# Rollups older than METRICS_KEEP_DAYS are folded into this pseudo-day before they are dropped,
+# so all-time totals (/arbiter status) survive the pruning. Sorts before every real day.
+METRICS_CARRY_DAY = "0000-00-00"
 
 
 OPTIMIZE_ON_CLOSE_SECONDS = 2.0
@@ -1088,7 +1091,7 @@ class Database:
         self, deltas: Mapping[tuple[str, int, str], float], now: float | None = None
     ) -> None:
         """Add (day, guild_id, key) -> delta to ``metrics_daily`` in one transaction; rows
-        older than METRICS_KEEP_DAYS are dropped on the way."""
+        older than METRICS_KEEP_DAYS are folded into the METRICS_CARRY_DAY row on the way."""
         if not deltas:
             return
         cutoff = utc_day((now or time.time()) - METRICS_KEEP_DAYS * 86400)
@@ -1100,7 +1103,17 @@ class Database:
                 "ON CONFLICT(day, guild_id, key) DO UPDATE SET value=value+excluded.value",
                 rows,
             )
-            await conn.execute("DELETE FROM metrics_daily WHERE day < ?", (cutoff,))
+            await conn.execute(
+                "INSERT INTO metrics_daily(day, guild_id, key, value) "
+                "SELECT ?, guild_id, key, SUM(value) FROM metrics_daily "
+                "WHERE day < ? AND day <> ? GROUP BY guild_id, key "
+                "ON CONFLICT(day, guild_id, key) DO UPDATE SET value=value+excluded.value",
+                (METRICS_CARRY_DAY, cutoff, METRICS_CARRY_DAY),
+            )
+            await conn.execute(
+                "DELETE FROM metrics_daily WHERE day < ? AND day <> ?",
+                (cutoff, METRICS_CARRY_DAY),
+            )
 
         await self._transaction(body)
 

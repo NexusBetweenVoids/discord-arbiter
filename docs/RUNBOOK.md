@@ -29,7 +29,8 @@ running; a restore needs it **stopped**.
    - `docker logs --tail 50 discord-arbiter` shows `Logged in as …` and no ERROR lines; a
      schema change also logs `writing pre-migration backup …` and `Applying schema migration vN`.
    - `docker ps` shows the container `healthy` after about a minute.
-   - In Discord, `/version` shows the new commit and `/arbiter status` shows `▶️ active`.
+   - In Discord, `/version` shows the new commit and model; `/arbiter status` shows the model's
+     price and the spend so far.
 
 A deploy stops the old container with SIGTERM (30 s grace): the bot closes the gateway and the
 database cleanly, removes its heartbeat, and the crash-loop history is cleared.
@@ -54,8 +55,8 @@ one that has the setting, and no data migration.
    models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-5`):
    an OpenRouter-style id with `anthropic` stops the bot with exit 2. Optional: `LLM_EFFORT`
    (`low` default; `medium` = better, slower), `SELECTOR_EFFORT`.
-4. Deploy. The start line logs `provider anthropic; model claude-…`; `/version` and
-   `/arbiter status` show the model. Summon once and check the `summon …` log line:
+4. Deploy. The start line logs `provider anthropic; model claude-…`; `/version` shows the
+   model and `/arbiter status` its price (not `price unknown`). Summon once and check the `summon …` log line:
    `outcome=ok`, a `cost=` value, and `cached_tokens>0` from the second summon within 5 minutes.
    `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_REASONING`, `SELECTOR_BASE_URL`/`_API_KEY` and
    `LLM_FALLBACK_BASE_URL`/`_API_KEY` are ignored while the provider is `anthropic`.
@@ -112,7 +113,7 @@ with the stack **stopped**.
    (nothing changed), `3` the bot appears to be running.
 4. **Start** the stack in Dockhand. A backup with an older schema is migrated on start (after
    its own pre-migrate backup). A backup from a newer schema is refused — use a newer image.
-5. Check logs and `/arbiter status` as after a deploy. Messages posted after the backup are
+5. Check logs and `/version` as after a deploy. Messages posted after the backup are
    re-imported by gap-fill on start (not in archived threads); messages deleted since the
    backup was taken stay in the restored copy.
 
@@ -126,10 +127,17 @@ verified databases; copy one into `/opt/discord-arbiter/data/backups/` (owned by
 
 ## Reading status and logs
 
-- **`/arbiter status`** (Manage Server, only you see it) — the one-screen health view. Things
-  to look for: `⏸️ paused`, `⚠️ … failed` in *Summons 24 h*, `LLM: ⚠️ provider failing`,
-  `DB:` anything but `✓ writes ok`, a backup `⚠` or older than 36 h, `free` below 1 GB / 10 %.
-  Field reference: [README](../README.md#arbiter-status).
+- **`/arbiter status`** (Manage Server, only you see it) — costs only: the current model, its
+  price per million tokens and this server's spend today / 7 d / 30 d / all time, with summons
+  and the average cost per summon. `≥ $x` means some calls had no known price (the real spend is
+  higher); `price unknown` means the model is not in the price table. Field reference:
+  [README](../README.md#arbiter-status). Health is in the logs below (it is no longer in
+  `/arbiter status`): grep for `circuit`, `Database write failed`, `backup` and `WARNING`.
+- **Big or slow answers:** the `summon …` line has `scope=` (why the chat context has its size:
+  `general`, `chat`, `window`, `selector-question`, `fallback`) and `context_msgs=` (messages sent
+  to the arbiter). A plain question should show `scope=general` and a small `context_msgs`;
+  tune `QUESTION_TONE_MSGS`, `QUESTION_MAX_MSGS`, `QUESTION_MAX_TOKENS`, and `MAX_CONTEXT_TOKENS`
+  for verdicts/summaries ([README](../README.md#context-and-pipeline)).
 - **Logs:** `docker logs --since 1h discord-arbiter`, or only problems:
   `docker logs --since 24h discord-arbiter 2>&1 | grep -E ' (WARNING|ERROR) '`.
   With `LOG_FORMAT=json`: `docker logs discord-arbiter 2>&1 | jq -c 'select(.level!="INFO")'`.
@@ -246,7 +254,7 @@ to appear; Discord clients may need a restart (Ctrl+R).
 
 ### Arbiter ignores a channel
 
-`/arbiter status` → *here:* shows whether the channel is watched. Members need View Channel +
+Run `/watch` there (it says if the channel is already watched). Members need View Channel +
 Read Message History to summon; the bot needs View Channel, Send Messages and Read Message
 History there. Check `⏸️ paused` and `verdicts off`.
 

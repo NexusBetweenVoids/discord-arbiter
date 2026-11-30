@@ -1,4 +1,4 @@
-"""Periodic SQLite upkeep and storage stats for /arbiter status.
+"""Periodic SQLite upkeep and storage stats.
 
 Maintenance runs once a day right after the nightly backup, on its **own** ``sqlite3``
 connection in a worker thread, so the event loop is never blocked and the bot's connection

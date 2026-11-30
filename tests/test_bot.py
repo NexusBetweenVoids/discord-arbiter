@@ -320,7 +320,7 @@ async def test_appeal_right_after_verdict_is_not_on_cooldown(bot):
 async def test_status_defers_first(bot):
     it = FakeInteraction(perms=Perms(manage_guild=True))
     await cmd(bot, "arbiter", "status").callback(it)
-    assert it.timeline[0] == "defer(ephemeral=True)" and "Arbiter status" in it.edits[-1]
+    assert it.timeline[0] == "defer(ephemeral=True)" and "Arbiter costs" in it.edits[-1]
 
 
 async def test_watch_checks_permissions_in_target_channel(bot):
@@ -566,12 +566,3 @@ async def test_backup_now_warns_when_stale(bot, monkeypatch, caplog):
     r = await bot.backup_now()
     assert not r.ok
     assert "No successful backup in the last 36 h" in caplog.text
-
-
-async def test_status_text_includes_backup_line(bot, tmp_path):
-    guild = SimpleNamespace(id=1, get_channel_or_thread=lambda _id: None)
-    out = await bot.status_text(guild)
-    assert "Last backup: ⚠ none recorded yet" in out
-    await backup.run_backup(bot.db, tmp_path / "backups")
-    out = await bot.status_text(guild)
-    assert "✓" in out and "Last backup: " in out

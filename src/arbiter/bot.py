@@ -33,10 +33,16 @@ from arbiter import (
 )
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
-from arbiter.anthropic_llm import AnthropicClient
+from arbiter.anthropic_llm import AnthropicClient, price_for
 from arbiter.anthropic_llm import build_clients as build_anthropic_clients
 from arbiter.config import Settings, build_info, is_openrouter
-from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, WatchedChannel, classify_sqlite_error
+from arbiter.db import (
+    METRICS_CARRY_DAY,
+    STORAGE_GUIDANCE,
+    Database,
+    ImportJob,
+    classify_sqlite_error,
+)
 from arbiter.ingest import (
     ChannelGoneError,
     HistoryImporter,
@@ -70,10 +76,8 @@ log = logging.getLogger(__name__)
 HEARTBEAT_INTERVAL = 30
 SYNC_CONCURRENCY = 4  # channels gap-filled in parallel after (re)connecting
 BACKUP_HOUR_UTC = 3
-COUNT_CACHE_TTL = 300.0
 FOLLOW_UP_MEMORY = 10_000
 HINT_INTERVAL = 600.0  # seconds between two hint replies (not watched / no history) per user
-COUNT_CACHE_MAX = 2048
 # Event-handler errors of the same kind (e.g. "disk full" on every message) log one line at
 # most this often instead of a traceback per event.
 EVENT_ERROR_LOG_INTERVAL = 300.0
@@ -84,7 +88,6 @@ COMMAND_SYNC_MAX_AGE = 86400.0
 PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
 METRICS_FLUSH_INTERVAL = 60.0  # seconds between writes of the daily usage rollups
 SHUTDOWN_SUMMON_GRACE = 5.0  # close() waits this long for summons in flight (stop grace: 30 s)
-STATUS_MAX_CHANNELS = 5  # channels listed by name in /arbiter status (the rest are counted)
 
 
 def requested_kind(req: SummonRequest) -> str:
@@ -229,6 +232,9 @@ class ArbiterBot(discord.Client):
                 selector_skip_tokens=settings.selector_skip_tokens,
                 verdict_cache_minutes=settings.verdict_cache_minutes,
                 summary_gap_minutes=settings.summary_gap_minutes,
+                question_max_msgs=settings.question_max_msgs,
+                question_max_tokens=settings.question_max_tokens,
+                question_tone_msgs=settings.question_tone_msgs,
                 recall_max_tokens=settings.recall_max_tokens,
                 tz=settings.tz,
                 evidence_links=settings.evidence_links,
@@ -260,7 +266,6 @@ class ArbiterBot(discord.Client):
             db, self.ingestor, self._fetch_page, on_finished=self._import_finished
         )
         self._tasks: set[asyncio.Task[Any]] = set()
-        self._count_cache: dict[int, tuple[float, int]] = {}
         # (verdict id, user id) pairs that already used their cooldown-free follow-up.
         self._follow_ups: OrderedDict[tuple[int, int], None] = OrderedDict()
         # (channel id, user id) -> when the "need Read Message History" hint was last sent.
@@ -272,7 +277,6 @@ class ArbiterBot(discord.Client):
         self._event_errors: dict[str, float] = {}
         self._heartbeat_failing = False
         self.metrics = telemetry.Metrics()
-        self.started_at = time.time()
         self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
         commands.register(self)
         ledger.register(self)  # /record, /leaderboard, /arbiter ledger (feature/ledger)
@@ -1291,122 +1295,31 @@ class ArbiterBot(discord.Client):
             version, commit, self.settings.llm_model, self.settings.effective_selector_model
         )
 
-    async def cached_count(self, channel_id: int, ttl: float = COUNT_CACHE_TTL) -> int:
-        now = time.monotonic()
-        hit = self._count_cache.get(channel_id)
-        if hit is not None and now - hit[0] < ttl:
-            return hit[1]
-        n = await self.db.count_messages(channel_id)
-        if len(self._count_cache) >= COUNT_CACHE_MAX:
-            for k in [k for k, (t, _) in self._count_cache.items() if now - t >= ttl]:
-                del self._count_cache[k]
-            while len(self._count_cache) >= COUNT_CACHE_MAX:
-                self._count_cache.pop(next(iter(self._count_cache)))
-        self._count_cache[channel_id] = (now, n)
-        return n
-
-    async def status_text(
-        self, guild: discord.Guild, *, viewer: Any = None, here: int | None = None
-    ) -> str:
-        """/arbiter status. ``viewer``: the invoking admin — names of channels they can't
-        view are hidden; ``here``: the channel the command ran in."""
+    async def status_text(self, guild: discord.Guild) -> str:
+        """/arbiter status: current model + price, and this server's spend today / 7 d /
+        30 d / all time (``metrics_daily`` rollups plus the not yet flushed ones)."""
         now = time.time()
-        paused, _ = await self.db.get_guild_settings(guild.id)
-        rows: list[tuple[WatchedChannel, str, int, ImportJob | None]] = []
-        for w in await self.db.list_watched(guild.id):
-            ch = guild.get_channel_or_thread(w.channel_id)
-            if not commands.can_view_channel(ch, viewer):
-                name = commands.HIDDEN_CHANNEL
-            else:
-                name = f"#{ch.name}" if ch is not None else f"#{w.name or w.channel_id}"
-            rows.append(
-                (
-                    w,
-                    name,
-                    await self.cached_count(w.channel_id),
-                    await self.db.get_import_job(w.channel_id),
-                )
-            )
-        today = telemetry.utc_day(now)
-        since = telemetry.utc_day(now - 6 * 86400)
         days = telemetry.merge_days(
-            await self.db.daily_metrics(guild.id, since), self.metrics.pending_for(guild.id)
+            await self.db.daily_metrics(guild.id, METRICS_CARRY_DAY),
+            self.metrics.pending_for(guild.id),
         )
+        real_days = sorted(d for d in days if d != METRICS_CARRY_DAY)
+        all_label = "All time"
+        if real_days and METRICS_CARRY_DAY not in days:
+            all_label += f" (since {real_days[0]})"
+        periods = [
+            ("Today", telemetry.sum_days(days, telemetry.utc_day(now))),
+            ("7 days", telemetry.sum_days(days, telemetry.utc_day(now - 6 * 86400))),
+            ("30 days", telemetry.sum_days(days, telemetry.utc_day(now - 29 * 86400))),
+            (all_label, telemetry.sum_days(days, METRICS_CARRY_DAY)),
+        ]
+        anthropic = self.settings.llm_provider == "anthropic"
+        model, selector_model = self.settings.llm_model, self.settings.effective_selector_model
         return commands.status_text(
-            paused=paused,
-            limits_enabled=self.settings.limits_enabled,
-            usage=await self.db.usage_today(guild.id),
-            cap=await self.limiter.daily_cap(guild.id),
-            model=self.settings.llm_model,
-            selector_model=self.settings.effective_selector_model,
-            channels=rows,
-            tz=self.settings.tz,
-            max_channels=STATUS_MAX_CHANNELS,
-            backup_line=backup.status_line(
-                *await backup.backup_state(self.db),
-                now,
-                await backup.copy_state(self.db) if self.settings.backup_copy_dir else None,
-            ),
-            personality=await personality.get(
-                self.db, guild.id, self.pipeline.cfg.personality_default
-            ),
-            maintenance_line=maintenance.status_part(
-                maintenance.MaintenanceResult.from_json(
-                    await self.db.get_meta(maintenance.META_LAST)
-                )
-            ),
-            storage_line=maintenance.storage_line(
-                await asyncio.to_thread(maintenance.storage_stats, self.db.path),
-                await self.db.count_guild_messages(guild.id),
-            )
-            if self.db.path != ":memory:"
-            else "",
-            version_line=self.uptime_text(now),
-            overview_line=await self.overview_line(rows, here),
-            metrics=commands.metrics_lines(
-                self.metrics.snapshot(guild.id, now),
-                days.get(today, {}),
-                telemetry.sum_days(days, since),
-            ),
-            llm_line=self.llm_status_line(),
-            db_line=self.db_status_line(),
+            provider=self.settings.llm_provider,
+            model=model,
+            price=price_for(model) if anthropic else None,
+            selector_model=selector_model,
+            selector_price=price_for(selector_model) if anthropic else None,
+            periods=periods,
         )
-
-    def uptime_text(self, now: float | None = None) -> str:
-        version, commit = build_info()
-        short = commit[:7] if commit and commit != "unknown" else "dev"
-        up = commands.format_duration((now or time.time()) - self.started_at)
-        return f"v{version} ({short}) · up {up}"
-
-    async def overview_line(self, rows: Sequence[Any], here: int | None) -> str:
-        """Gateway latency, how much is watched, and this channel's state."""
-        lat = self.latency
-        gateway = f"{lat * 1000:.0f} ms" if math.isfinite(lat) else "—"
-        tops = sum(1 for r in rows if r[0].parent_id is None)
-        threads = len(rows) - tops
-        line = f"Gateway {gateway} · watching {tops} channel(s)" + (
-            f" + {threads} thread(s)" if threads else ""
-        )
-        if here is not None:
-            w = await self.db.get_watched(here)
-            if w is None or not w.active:
-                state = "not watched"
-            else:
-                state = "watched" + ("" if w.verdicts_enabled else ", verdicts off")
-            line += f" · here: {state}"
-        return line
-
-    def llm_status_line(self) -> str:
-        line = self.arbiter_chat.status_line()
-        if self.selector_chat.breaker is not self.arbiter_chat.breaker:
-            sel = self.selector_chat.health_line()
-            if sel:
-                line += " · " + sel.replace("LLM:", "selector:", 1)
-        return line
-
-    def db_status_line(self) -> str:
-        p = self.db.write_problem
-        if p is not None:
-            since = datetime.fromtimestamp(p.since, self.settings.tz).strftime("%H:%M")
-            return f"⚠️ Storage: database {p.kind} — {p.count} write(s) failed since {since}"
-        return "DB: ✓ writes ok"

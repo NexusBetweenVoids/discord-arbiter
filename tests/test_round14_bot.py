@@ -338,16 +338,6 @@ def test_bot_role_ids(bot, monkeypatch):  # noqa: F811
 
 
 # ======================================================================== caches / supervision
-async def test_count_cache_serves_fresh_hits_and_refreshes_after_ttl(bot, monkeypatch):  # noqa: F811
-    t = [1000.0]
-    monkeypatch.setattr("arbiter.bot.time.monotonic", lambda: t[0])
-    assert await bot.cached_count(CHAN_A) == 0
-    await bot.db.insert_messages([stored("x")])
-    assert await bot.cached_count(CHAN_A, ttl=60) == 0  # cached
-    t[0] += 61
-    assert await bot.cached_count(CHAN_A, ttl=60) == 1
-
-
 async def test_supervisor_resets_backoff_after_a_healthy_run():
     now = [0.0]
     sleeps = []
@@ -505,15 +495,6 @@ async def test_warm_up_touches_both_clients(bot):  # noqa: F811
     bot.selector_llm.warm_up = lambda: warm("selector")
     await bot.warm_up_llm()
     assert sorted(seen) == ["arbiter", "selector"]
-
-
-def test_selector_breaker_shows_in_the_llm_status_line(bot):  # noqa: F811
-    from arbiter.resilience import CircuitBreaker
-
-    bot.selector_chat.breaker = CircuitBreaker(threshold=1, name="selector")
-    assert "selector" not in bot.llm_status_line()
-    bot.selector_chat.breaker.record_failure("HTTP 500")
-    assert "· selector: ⚠️ provider failing" in bot.llm_status_line()
 
 
 # ======================================================================== entry point

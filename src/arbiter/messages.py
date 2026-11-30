@@ -3,7 +3,8 @@
 Voice: one line, an emoji that says what kind of line it is, then *what happened* and — for
 refusals and errors — *what to do next / when*, joined by " — " and ending with a period.
 Never a stack trace, exception text or internal id. Model output is not in here (it is shaped
-by the prompts and the output filter); neither are admin data views (``/arbiter status``).
+by the prompts and the output filter); neither is the admin cost view (``/arbiter status``,
+built in ``commands.status_text``).
 
 Emoji legend: ⚠️ error (retry) · ⏳ cooldown · 🛑 daily cap · 🔒 missing permission ·
 ⏸️/▶️ paused/resumed · 👁️/🙈 watching · ⚖️ verdicts/appeals · 📭 nothing found ·
@@ -179,7 +180,6 @@ RESUMED_OK = "▶️ Arbiter resumed in this server."
 VERDICTS_ON_OK = "✅ Verdicts are on in this channel."
 VERDICTS_OFF_OK = "✅ Verdicts are off in this channel (answers, /tldr and /summarize still work)."
 CAP_VALUE_AND_RESET = "⚠️ Both a value and reset were given — use one or the other."
-NO_WATCHED_CHANNELS = "No watched channels. Use /watch in a channel."
 
 
 def cap_out_of_range(cap_max: int) -> str:

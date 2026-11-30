@@ -195,9 +195,12 @@ with OpenRouter; the SDK's own retries are off.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CONTEXT_WINDOW_HOURS` | `24` | How far back a summon looks |
-| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window |
+| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window, and the hard ceiling on the chat context of every arbiter call (verdict, summary, tldr, re-judge) |
 | `SELECTOR_SKIP_MESSAGES` | `100` | The selector runs when the window has more messages than this **or** … |
-| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both |
+| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. When the selector fails or names nothing, the newest messages within both limits are used |
+| `QUESTION_MAX_MSGS` | `100` | A question about the conversation ("what did Kim mean?", a reply to a message) gets at most the newest this many messages … |
+| `QUESTION_MAX_TOKENS` | `8000` | … and this many tokens. Also the cap when the selector classifies a mention as a question |
+| `QUESTION_TONE_MSGS` | `10` | A standalone question ("what's the capital of France?") gets only the newest this many messages, for tone (`0` = none); no selector call |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
 | `EVIDENCE_LINKS` | `false` | Proposal: append a jump link to the one deciding message under each new verdict ([details](#commands)) |
 | `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
@@ -243,8 +246,8 @@ settings:
 |---|---|---|
 | `ARBITER_TAG` | required | Image tag to run (`sha-<commit>` or `vX.Y.Z`) |
 | `ARBITER_DATA_DIR` | `/opt/discord-arbiter/data` | Host folder bind-mounted at `/data` (owned by 10001:10001) |
-| `ARBITER_VERSION` | image build arg | Version shown by `/version` and `/arbiter status` |
-| `GIT_COMMIT` | image build arg | Commit shown by `/version` and `/arbiter status` |
+| `ARBITER_VERSION` | image build arg | Version shown by `/version` |
+| `GIT_COMMIT` | image build arg | Commit shown by `/version` |
 
 ## Commands
 
@@ -263,7 +266,7 @@ settings:
 | `/alias ignore` | `word` | Manage Server | Never treat a word as a nickname (in-jokes) |
 | `/watch` | `channel` | Manage Channels | Start logging a channel, forum or thread (default: this one) and import its history |
 | `/unwatch` | `channel` | Manage Channels | Stop logging (stored data is kept) |
-| `/arbiter status` | — | Manage Server (ephemeral) | Health and usage overview ([fields](#arbiter-status)) |
+| `/arbiter status` | — | Manage Server (ephemeral) | Current model, its price and this server's spend ([fields](#arbiter-status)) |
 | `/arbiter cap` | `value`, `reset` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
 | `/arbiter pause` | — | Manage Server (public) | Stop answering in this server (still records) |
 | `/arbiter resume` | — | Manage Server (public) | Resume answering |
@@ -304,7 +307,7 @@ count in the ledger like any other. Every personality keeps the functional rules
 header/trailer format, the length caps) and the output filter; content moderation is left to the
 model provider and Discord (owner decision: extra content rules made the replies worse). Only an admin can change
 it (chat text can't). Stored in the `meta` table (no schema change); verdicts cached before a
-change are not re-served as "(already ruled)". `/help` and `/arbiter status` show the current one.
+change are not re-served as "(already ruled)". `/help` shows the current one.
 
 **Reaction summon** (optional, `REACTION_SUMMON=true`): reacting with ⚖️
 (`REACTION_SUMMON_EMOJI`) on a message in a watched channel works like replying to that message
@@ -395,7 +398,6 @@ Design details: [docs/SPEC.md](docs/SPEC.md).
 - **Permissions checks:** summoners need View Channel + Read Message History in the channel;
   `/watch` checks Manage Channels in the *target* channel and refuses unless the consent
   notice can be posted there; admin commands re-check Manage Server server-side.
-  `/arbiter status` hides the names of channels the admin can't view.
 - **Files are owner-only:** the database, its `-wal`/`-shm`, backups and `BACKUP_COPY_DIR`
   copies are mode 600 (umask 077; `backups/` is 700).
 - **Logs** never contain message content, member names or channel names, at any level
@@ -427,7 +429,7 @@ structured fields and `exc` (traceback) — for Loki, Vector or `jq`.
 The summon line (logger `arbiter.telemetry`) is the source of every metric:
 
 ```
-summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
+summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 scope=window context_msgs=14 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
 ```
 
 | Field | Meaning |
@@ -436,45 +438,41 @@ summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_
 | `path` | `skip` (no selector), `selector`, `rejudge` (reply to a verdict), `cached`, `direct` (`/recall`, `/appeal`), `none` (refused) |
 | `guild`, `channel` | ids only — never names or content |
 | `window_msgs`, `window_tokens` | candidate window (recall: excerpts; appeal: messages re-read) |
+| `scope` | why the chat context has its size: `general` (standalone question: tone slice), `chat` (question about the conversation: newest `QUESTION_MAX_*`), `window` (verdict/summary/other: the window, selector permitting), `selector-question` (selector said question: capped), `fallback` (selector failed: newest within the skip limits); `-` for recall/appeal |
+| `context_msgs` | chat messages sent to the arbiter call |
 | `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon (ms) |
 | `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over all LLM calls of the summon |
-| `cost` | USD when the provider reports it (OpenRouter `usage.cost`), else `-` |
+| `cost` | USD when the provider reports it (OpenRouter `usage.cost`) or it is computed from the price table (`LLM_PROVIDER=anthropic`), else `-` |
 | `model`, `fallback`, `llm_calls` | answering model, whether the fallback answered, number of calls |
 | `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
 
 ### `/arbiter status`
 
-Ephemeral, Manage Server only; lines with nothing to say are left out:
+Ephemeral, Manage Server only. Just the costs: the current model, its price and what this server
+has spent.
 
 ```
-**Arbiter status** · ▶️ active · limits on · v0.1.0 (abc1234) · up 3 h 05 min
-Usage today: 37/200 · model `deepseek/deepseek-v4.1-flash-1017` · personality spicy
-Gateway 87 ms · watching 3 channel(s) + 12 thread(s) · here: watched
-Summons 24 h: 30 (verdict 6, question 6, tldr 6, summary 6) · 28 ok · ⚠️ 1 failed (llm_timeout 1) · 1 refused · 1 via fallback · verdict cache 2/6
-Latency p50/p95: 5.2 s / 7.2 s · first token 1.5 s / 2.0 s
-Tokens today: 270k in (44% cached) / 9.0k out · $0.03 · 7 d: 1.9M in (41% cached) / 61k out · $0.21
-LLM: ✓ ok · last error HTTP 503 (2 h ago) · fallback `other/model` unused
-DB: ✓ writes ok
-Last backup: 2026-11-30 03:00 UTC ✓ 12.3 MB · copy ✓ · maintenance 11-30 03:00 UTC ✓
-Storage: DB 1.2 GB (+WAL 3.1 MB) · 412,345 msgs · free 50.0 GB (42%)
-• #general: 400,000 msgs
-• 🔒 (a channel you can't view): 12,000 msgs · verdicts off
-• 12 threads/posts: 345 msgs
+**Arbiter costs** · anthropic · model `claude-opus-5-5`
+Price: $4.00 in · $20.00 out · $0.20 cache read per 1M tokens
+Selector `claude-haiku-5-5`: $0.10 in · $0.50 out · $0.01 cache read per 1M tokens ($0.50 / $2.50 above 100k prompt tokens)
+Spend in this server (UTC days):
+• Today: $0.42 · 12 summons · avg $0.035
+• 7 days: $3.10 · 80 summons · avg $0.039
+• 30 days: ≥ $9.80 · 300 summons · avg ≥ $0.033
+• All time (since 2026-10-01): ≥ $12.40 · 410 summons · avg ≥ $0.030
+≥: some calls had no known price, so the real spend is higher.
 ```
 
 | Line | Shows |
 |---|---|
-| Header | paused/active, limits on/off, version (commit), uptime |
-| Usage today | this server's summons against its daily cap, model ids, personality |
-| Gateway | heartbeat latency, watched channels/threads, state of the current channel |
-| Summons 24 h | by kind and outcome, top error kinds, fallback answers, verdict-cache hits (in memory, ≤ 5000 events) |
-| Latency | p50/p95 of successful summons, total and time to first token |
-| Tokens | today and 7 days (UTC): prompt (share cached) / completion, cost — from the `metrics_daily` table, survives restarts |
-| LLM | breaker state (`✓ ok`, `⚠️ provider failing — fast-fail for Ns more`, `recovering`), last provider error, fallback use |
-| DB | `✓ writes ok` or the storage problem (full / read-only / I/O) and since when |
-| Last backup | last result (`✓ size` / `⚠ failed: …`, warns when > 36 h old), copy result, last maintenance |
-| Storage | DB and WAL size, stored messages, free space on `/data` (⚠ below 1 GB or 10 %) |
-| Channels | first 5 watched channels with message counts, import progress, verdicts-off flag |
+| Header | provider (`LLM_PROVIDER`) and arbiter model (`LLM_MODEL`) |
+| Price | input / output / cache-read USD per million tokens from the built-in price table (`LLM_PROVIDER=anthropic`); `price unknown` for a model not in it and for OpenRouter (which reports a cost per call instead) |
+| Selector | only when `SELECTOR_MODEL` differs from the arbiter model |
+| Spend | today, last 7 and 30 UTC days and all time: cost, summons, average cost per summon — from the `metrics_daily` rollups (survive restarts) plus not yet flushed ones. `≥` marks a period with LLM calls whose cost was unknown (unpriced model, or the provider reported none). All time is "since" the first recorded day; rollups older than 400 days are folded into one carry-over row, so the total is kept |
+
+Health details that used to be here (gateway, breaker, DB, backups, storage, channel list) are
+in the logs: the `summon …` line per summon, `WARNING`/`ERROR` lines for provider, storage and
+backup problems, and `docker inspect` health ([runbook](docs/RUNBOOK.md#reading-status-and-logs)).
 
 ### Backups, restore and maintenance
 
@@ -520,10 +518,10 @@ Codes 2–6 need operator action; restarting won't fix them.
   connection errors) are retried once before any output with jittered backoff (`Retry-After`
   honoured up to 20 s); timeouts are not retried. Then the optional fallback model, then a
   one-line error. The circuit breaker fails fast while a provider is down; the selector falls
-  back to the recent window, the recall planner to a keyword search.
+  back to the newest messages within the selector-skip limits, the recall planner to a keyword search.
 - **SQLite:** every write is a transaction rolled back on failure; `database is locked` is
-  retried twice; disk full / read-only / I/O errors are logged once (then every 10 min) and shown
-  in `/arbiter status`, and the bot keeps running.
+  retried twice; disk full / read-only / I/O errors are logged once (then every 10 min), and
+  the bot keeps running.
 - **Background loops** (heartbeat, backup + maintenance, history import) are supervised and
   restarted with backoff (2 s … 5 min).
 - **Reconnects** run a single-flight, idempotent gap-fill.
