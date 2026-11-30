@@ -84,7 +84,7 @@ Interaction rules: every command defers at once (`thinking`, ephemeral unless it
 - Errors: one line (e.g. `⚠️ The AI provider timed out — try again.`).
 
 ### 3.5 Answer format
-- Verdict: 2–3 lines. Winner first, then a one-line reason, optionally citing a timestamp/short quote.
+- Verdict: 2–3 lines. Winner first, then a one-line reason, optionally citing a timestamp/short quote. Claims are checked against the model's own knowledge: a side whose key claim is factually wrong is marked down for it, and the reason says so briefly with the correct fact.
 - Answers states the time span it was based on when that's not obvious (e.g. "based on 14:02–15:40").
 - **No pings ever**: `allowed_mentions` = none for all bot output; users referred to by display name.
 - Output filter: hard line/char cap; strip any URL not present in the selected source messages; strip mentions.
@@ -120,7 +120,7 @@ summon ─► local candidate window ─► [CALL 1: selector] ─► CALL 2: ar
 ```
 
 ### 4.1 Local candidate window (no AI)
-Stored messages in this channel/thread within the window (default last 24 h), newest first, up to `MAX_CONTEXT_TOKENS`. Rendered compactly: `#<short-id> HH:MM <name>: <text>`. The window start moves only in coarse steps (time cutoff snapped up to 30 min; a token-budget cut snapped up to 5 min unless that would drop more than a quarter of the budget), so short ids — counted from the window start — and the prompt prefix stay identical between summons a few minutes apart. Prompts put this stable content first and the per-summon fields (summoner, request, topic) last, for providers that cache prompt prefixes.
+Stored messages in this channel/thread within the window (default last 24 h), newest first, up to `MAX_CONTEXT_TOKENS`. Rendered compactly: `#<short-id> HH:MM <name>: <text>`. The window start moves only in coarse steps (time cutoff snapped up to 30 min; a token-budget cut snapped up to 5 min unless that would drop more than a quarter of the budget), so short ids — counted from the window start — and the prompt prefix stay identical between summons a few minutes apart. Prompts put this stable content first and the per-summon fields (summoner, request, topic) last, for providers that cache prompt prefixes. System prompts are prefix-stable too: all start with the same security block, all arbiter modes share one core (plus the verdict rules for verdict/appeal/auto), and only the mode's task, limit and trailer request differ at the end.
 
 **Question scope** (no AI, `window.question_scope`): a summon in auto mode that is not a follow-up, clarification or tldr/summary keyword is classified by its text:
 - **general** — question-shaped (ends in `?` or starts with what/who/how/explain …), ≥ 3 words, and no reference to the chat: no pronouns (this, that, it, he, we, I, my, you — except "can/could/would you"), past-tense auxiliaries (was, were, did, had), chat words (above, earlier, said, posted, link, video, plan, tonight, chat …), no member name, no `<@…>` mention, not a reply. A false "chat" only costs the bounded slice, so the check leans that way. Gets only the newest `QUESTION_TONE_MSGS` (10) messages, no selector call, question mode (no verdict).
