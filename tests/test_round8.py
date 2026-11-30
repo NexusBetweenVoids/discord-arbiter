@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from arbiter.db import _MSG_COLS, MIGRATIONS, _row_to_message
+from arbiter.db import MIGRATIONS, MSG_COLS, row_to_message
 
 from .conftest import CHAN_A, CHAN_B, GUILD, NOW, msg
 
@@ -29,14 +29,14 @@ async def _old_search_fts(
         inner += f" AND author_id IN ({','.join('?' * len(author_ids))})"
         params.extend(author_ids)
     sql = (
-        f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
+        f"SELECT {MSG_COLS} FROM ("  # noqa: S608
         "SELECT rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
         f"WHERE messages_fts MATCH ? AND rowid IN ({inner}) ORDER BY score LIMIT ?"
         ") hits JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
         "ORDER BY hits.score, m.created_at DESC"
     )
     async with db.conn.execute(sql, [match, *params, limit, channel_id]) as cur:
-        return [_row_to_message(r) for r in await cur.fetchall()]
+        return [row_to_message(r) for r in await cur.fetchall()]
 
 
 async def _seed_fts(db):
@@ -121,7 +121,7 @@ async def test_context_around_with_identical_timestamps(db):
 
 async def test_context_queries_seek_the_index(db):
     sql = (
-        f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
+        f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
         "(m.created_at, m.id) < (?, ?) ORDER BY m.created_at DESC, m.id DESC LIMIT ?"
     )
     async with db.conn.execute("EXPLAIN QUERY PLAN " + sql, (1, 1.0, 1, 3)) as cur:

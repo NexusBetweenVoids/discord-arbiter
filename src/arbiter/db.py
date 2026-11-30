@@ -8,14 +8,13 @@ method that returns content across channels.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import random
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -29,303 +28,25 @@ from arbiter.backup import (
     prune_pre_migrate_pair,
     snapshot,
 )
+from arbiter.records import (
+    FINISHED_STATUSES,
+    MSG_COLS,
+    ImportJob,
+    StoredMessage,
+    VerdictRecord,
+    WatchedChannel,
+    message_set_key,
+    row_to_job,
+    row_to_message,
+    row_to_verdict,
+    row_to_watched,
+)
+from arbiter.schema import MIGRATIONS
 
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class StoredMessage:
-    id: int
-    channel_id: int
-    guild_id: int
-    author_id: int
-    author_name: str
-    content: str
-    created_at: float
-    reply_to_id: int | None = None
-    is_summon: bool = False
-    edited_at: float | None = None
-
-
-@dataclass(slots=True)
-class WatchedChannel:
-    channel_id: int
-    guild_id: int
-    parent_id: int | None
-    kind: str
-    name: str
-    active: bool
-    verdicts_enabled: bool
-    archived: bool
-    gone: str | None = None  # None | "deleted" | "inaccessible"
-
-
-@dataclass(slots=True)
-class ImportJob:
-    channel_id: int
-    guild_id: int
-    root_id: int
-    status: str  # pending | running | done | skipped
-    before_id: int | None
-    imported: int
-    oldest_at: float | None
-    stop_before: float | None
-    notice_channel_id: int | None
-    failures: int = 0
-    next_attempt_at: float | None = None
-
-    @property
-    def finished(self) -> bool:
-        return self.status in FINISHED_STATUSES
-
-
-@dataclass(slots=True)
-class VerdictRecord:
-    id: int
-    guild_id: int
-    channel_id: int
-    kind: str  # verdict | appeal
-    message_ids: list[int]
-    question: str
-    answer: str
-    winner: str | None
-    parties: list[int]
-    snapshot: list[dict[str, Any]]
-    created_at: float
-    appeal_of: int | None = None
-    bot_message_id: int | None = None
-    final: bool = False
-    cache_key: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
-
-
-FINISHED_STATUSES = ("done", "skipped")
-
-
-def message_set_key(ids: Iterable[int]) -> str:
-    """Stable key for an exact message set (verdict cache)."""
-    return hashlib.sha256(",".join(str(i) for i in sorted(set(ids))).encode()).hexdigest()[:32]
-
-
-# ---------------------------------------------------------------------------
-# Schema migrations: list index + 1 == schema version.
-# ---------------------------------------------------------------------------
-MIGRATIONS: list[str] = [
-    # v1
-    """
-    CREATE TABLE guild_settings (
-        guild_id   INTEGER PRIMARY KEY,
-        paused     INTEGER NOT NULL DEFAULT 0,
-        daily_cap  INTEGER
-    );
-    CREATE TABLE watched_channels (
-        channel_id       INTEGER PRIMARY KEY,
-        guild_id         INTEGER NOT NULL,
-        parent_id        INTEGER,
-        kind             TEXT NOT NULL DEFAULT 'channel',
-        name             TEXT NOT NULL DEFAULT '',
-        active           INTEGER NOT NULL DEFAULT 1,
-        verdicts_enabled INTEGER NOT NULL DEFAULT 1,
-        archived         INTEGER NOT NULL DEFAULT 0,
-        watched_at       REAL NOT NULL,
-        watched_by       INTEGER
-    );
-    CREATE INDEX ix_watched_guild ON watched_channels(guild_id);
-    CREATE INDEX ix_watched_parent ON watched_channels(parent_id);
-
-    CREATE TABLE messages (
-        id          INTEGER PRIMARY KEY,
-        channel_id  INTEGER NOT NULL,
-        guild_id    INTEGER NOT NULL,
-        author_id   INTEGER NOT NULL,
-        author_name TEXT NOT NULL,
-        content     TEXT NOT NULL,
-        created_at  REAL NOT NULL,
-        edited_at   REAL,
-        reply_to_id INTEGER,
-        is_summon   INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX ix_messages_channel_created ON messages(channel_id, created_at);
-    CREATE INDEX ix_messages_guild_author ON messages(guild_id, author_id);
-
-    CREATE VIRTUAL TABLE messages_fts USING fts5(
-        content, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
-    );
-    CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
-        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-    END;
-    CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
-        INSERT INTO messages_fts(messages_fts, rowid, content)
-            VALUES ('delete', old.id, old.content);
-    END;
-    CREATE TRIGGER messages_au AFTER UPDATE OF content ON messages BEGIN
-        INSERT INTO messages_fts(messages_fts, rowid, content)
-            VALUES ('delete', old.id, old.content);
-        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-    END;
-
-    CREATE TABLE members (
-        guild_id     INTEGER NOT NULL,
-        user_id      INTEGER NOT NULL,
-        username     TEXT NOT NULL DEFAULT '',
-        display_name TEXT NOT NULL DEFAULT '',
-        updated_at   REAL NOT NULL,
-        PRIMARY KEY (guild_id, user_id)
-    );
-
-    CREATE TABLE aliases (
-        guild_id   INTEGER NOT NULL,
-        alias_norm TEXT NOT NULL,
-        alias      TEXT NOT NULL,
-        user_id    INTEGER NOT NULL,
-        status     TEXT NOT NULL,  -- candidate | confirmed | rejected | abuse | manual
-        source     TEXT NOT NULL,  -- heuristic | ai | manual
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        PRIMARY KEY (guild_id, alias_norm, user_id)
-    );
-    CREATE TABLE alias_observations (
-        guild_id    INTEGER NOT NULL,
-        alias_norm  TEXT NOT NULL,
-        user_id     INTEGER NOT NULL,
-        message_id  INTEGER NOT NULL,
-        observer_id INTEGER NOT NULL,
-        source      TEXT NOT NULL,
-        created_at  REAL NOT NULL,
-        PRIMARY KEY (guild_id, alias_norm, user_id, message_id, observer_id)
-    );
-    CREATE TABLE alias_ignore (
-        guild_id  INTEGER NOT NULL,
-        word_norm TEXT NOT NULL,
-        PRIMARY KEY (guild_id, word_norm)
-    );
-
-    CREATE TABLE verdicts (
-        id             INTEGER PRIMARY KEY AUTOINCREMENT,
-        guild_id       INTEGER NOT NULL,
-        channel_id     INTEGER NOT NULL,
-        kind           TEXT NOT NULL,
-        message_ids    TEXT NOT NULL,
-        question       TEXT NOT NULL,
-        answer         TEXT NOT NULL,
-        winner         TEXT,
-        parties        TEXT NOT NULL,
-        snapshot       TEXT NOT NULL,
-        created_at     REAL NOT NULL,
-        appeal_of      INTEGER,
-        bot_message_id INTEGER,
-        final          INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX ix_verdicts_channel ON verdicts(channel_id, created_at);
-    CREATE INDEX ix_verdicts_bot_message ON verdicts(bot_message_id);
-    CREATE TABLE appeals (
-        verdict_id        INTEGER NOT NULL,
-        user_id           INTEGER NOT NULL,
-        created_at        REAL NOT NULL,
-        result_verdict_id INTEGER,
-        PRIMARY KEY (verdict_id, user_id)
-    );
-
-    CREATE TABLE usage (
-        guild_id INTEGER NOT NULL,
-        day      TEXT NOT NULL,
-        requests INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (guild_id, day)
-    );
-
-    CREATE TABLE import_jobs (
-        channel_id        INTEGER PRIMARY KEY,
-        guild_id          INTEGER NOT NULL,
-        root_id           INTEGER NOT NULL,
-        status            TEXT NOT NULL,
-        before_id         INTEGER,
-        imported          INTEGER NOT NULL DEFAULT 0,
-        oldest_at         REAL,
-        stop_before       REAL,
-        notice_channel_id INTEGER,
-        started_at        REAL NOT NULL,
-        finished_at       REAL
-    );
-    """,
-    # v2: gap-fill watermarks, import retry/backoff state, exact verdict cache key, indexes
-    """
-    CREATE TABLE channel_state (
-        channel_id        INTEGER PRIMARY KEY,
-        high_water        INTEGER,   -- newest id known to be synced (gap-fill/import only)
-        threads_synced_at REAL       -- last enumeration of threads under this parent
-    );
-    INSERT INTO channel_state(channel_id, high_water)
-        SELECT channel_id, MAX(id) FROM messages GROUP BY channel_id;
-    ALTER TABLE import_jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE import_jobs ADD COLUMN next_attempt_at REAL;
-    ALTER TABLE verdicts ADD COLUMN cache_key TEXT;
-    CREATE INDEX ix_verdicts_cache ON verdicts(channel_id, cache_key, created_at);
-    CREATE INDEX ix_messages_channel_id ON messages(channel_id, id);
-    CREATE INDEX ix_messages_channel_author ON messages(channel_id, author_id);
-    """,
-    # v3: channels/threads that vanished on Discord ('deleted') or that we can't read
-    # ('inaccessible'); stored messages are kept either way.
-    """
-    ALTER TABLE watched_channels ADD COLUMN gone TEXT;
-    """,
-    # v4: small key/value store for operational state (last backup result, ...)
-    """
-    CREATE TABLE meta (
-        key        TEXT PRIMARY KEY,
-        value      TEXT NOT NULL,
-        updated_at REAL NOT NULL
-    );
-    """,
-    # v5: drop ix_messages_channel_id (channel_id, id): no query needs it — lookups by id use
-    # the primary key and per-channel scans use ix_messages_channel_created/_author. Saves
-    # ~25 bytes per message plus its write cost. (ix_messages_guild_author stays: it serves
-    # the per-guild COUNT in /arbiter status.)
-    """
-    DROP INDEX IF EXISTS ix_messages_channel_id;
-    """,
-    # v6: why a thread is inactive. 1 = it was deactivated together with its parent by
-    # /unwatch (a re-watch of the parent revives it); 0 = unwatched on its own (a mod opted
-    # this thread out) or never active. Existing inactive threads stay 0: their reason is
-    # unknown, so a re-watch never revives a thread that may have been opted out.
-    """
-    ALTER TABLE watched_channels ADD COLUMN unwatched_with_parent INTEGER NOT NULL DEFAULT 0;
-    """,
-    # v7: daily usage rollups for /arbiter status (round 15): per UTC day and guild, counters
-    # such as summons, kind.<k>, outcome.<ok|error|refused>, prompt/completion/cached tokens,
-    # cost_usd, fallback, cache_hits. Counts only — no content. Pruned after a year.
-    """
-    CREATE TABLE metrics_daily (
-        day      TEXT NOT NULL,
-        guild_id INTEGER NOT NULL,
-        key      TEXT NOT NULL,
-        value    REAL NOT NULL DEFAULT 0,
-        PRIMARY KEY (day, guild_id, key)
-    ) WITHOUT ROWID;
-    """,
-]
-
 METRICS_KEEP_DAYS = 400
-
-
-def _row_to_message(r: aiosqlite.Row) -> StoredMessage:
-    return StoredMessage(
-        id=r["id"],
-        channel_id=r["channel_id"],
-        guild_id=r["guild_id"],
-        author_id=r["author_id"],
-        author_name=r["author_name"],
-        content=r["content"],
-        created_at=r["created_at"],
-        reply_to_id=r["reply_to_id"],
-        is_summon=bool(r["is_summon"]),
-        edited_at=r["edited_at"],
-    )
-
-
-_MSG_COLS = (
-    "m.id, m.channel_id, m.guild_id, m.author_id, m.author_name, m.content, m.created_at, "
-    "m.edited_at, m.reply_to_id, m.is_summon"
-)
 
 
 OPTIMIZE_ON_CLOSE_SECONDS = 2.0
@@ -392,6 +113,22 @@ def default_backup_dir(db_path: str | Path) -> Path:
 
 def utc_day(ts: float) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(ts))
+
+
+# Re-exported: the records and the schema moved to their own modules in round 16.
+__all__ = [
+    "FINISHED_STATUSES",
+    "MIGRATIONS",
+    "Database",
+    "DatabaseCorrupt",
+    "ImportJob",
+    "StorageProblem",
+    "StoredMessage",
+    "VerdictRecord",
+    "WatchedChannel",
+    "classify_sqlite_error",
+    "message_set_key",
+]
 
 
 class Database:
@@ -745,7 +482,7 @@ class Database:
         row = await self._fetchone(
             "SELECT * FROM watched_channels WHERE channel_id=?", (channel_id,)
         )
-        return _row_to_watched(row) if row else None
+        return row_to_watched(row) if row else None
 
     async def is_watched(self, channel_id: int) -> bool:
         w = await self.get_watched(channel_id)
@@ -758,7 +495,7 @@ class Database:
             rows = await self._fetchall(
                 "SELECT * FROM watched_channels WHERE active=1 AND guild_id=?", (guild_id,)
             )
-        return [_row_to_watched(r) for r in rows]
+        return [row_to_watched(r) for r in rows]
 
     # ------------------------------------------------------------------ messages
     async def insert_messages(self, msgs: Iterable[StoredMessage]) -> int:
@@ -822,10 +559,10 @@ class Database:
 
     async def get_message(self, channel_id: int, message_id: int) -> StoredMessage | None:
         row = await self._fetchone(
-            f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.id=?",  # noqa: S608
+            f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.id=?",  # noqa: S608
             (channel_id, message_id),
         )
-        return _row_to_message(row) if row else None
+        return row_to_message(row) if row else None
 
     async def get_window(
         self, channel_id: int, since: float, *, limit: int = 5000, include_summons: bool = False
@@ -833,11 +570,11 @@ class Database:
         """Messages in one channel since ``since``, newest first."""
         summon_clause = "" if include_summons else "AND m.is_summon=0"
         rows = await self._fetchall(
-            f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.created_at>=? "  # noqa: S608
+            f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.created_at>=? "  # noqa: S608
             f"{summon_clause} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
             (channel_id, since, limit),
         )
-        return [_row_to_message(r) for r in rows]
+        return [row_to_message(r) for r in rows]
 
     async def get_messages_by_ids(
         self, channel_id: int, message_ids: Iterable[int]
@@ -849,10 +586,10 @@ class Database:
             chunk = ids[start : start + 500]
             marks = ",".join("?" * len(chunk))
             rows = await self._fetchall(
-                f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.id IN ({marks})",  # noqa: S608
+                f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.id IN ({marks})",  # noqa: S608
                 (channel_id, *chunk),
             )
-            out.extend(_row_to_message(r) for r in rows)
+            out.extend(row_to_message(r) for r in rows)
         out.sort(key=lambda m: (m.created_at, m.id))
         return out
 
@@ -865,20 +602,20 @@ class Database:
         # Row values let SQLite seek ix_messages_channel_created to the anchor directly; the
         # equivalent OR form only used channel_id and walked the channel to the anchor.
         older = await self._fetchall(
-            f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
+            f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
             "(m.created_at, m.id) < (?, ?) "
             "ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
             (channel_id, anchor.created_at, anchor.id, before),
         )
         newer = await self._fetchall(
-            f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
+            f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
             "(m.created_at, m.id) > (?, ?) "
             "ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
             (channel_id, anchor.created_at, anchor.id, after),
         )
-        msgs = [_row_to_message(r) for r in reversed(older)]
+        msgs = [row_to_message(r) for r in reversed(older)]
         msgs.append(anchor)
-        msgs.extend(_row_to_message(r) for r in newer)
+        msgs.extend(row_to_message(r) for r in newer)
         return msgs
 
     async def search_fts(
@@ -909,7 +646,7 @@ class Database:
             where += f" AND x.author_id IN ({','.join('?' * len(author_ids))})"
             params.extend(author_ids)
         sql = (
-            f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
+            f"SELECT {MSG_COLS} FROM ("  # noqa: S608
             "SELECT messages_fts.rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
             f"CROSS JOIN messages x ON x.id = messages_fts.rowid WHERE {where} "
             "ORDER BY score LIMIT ?"
@@ -917,7 +654,7 @@ class Database:
             "ORDER BY hits.score, m.created_at DESC"
         )
         rows = await self._fetchall(sql, [*params, limit, channel_id])
-        return [_row_to_message(r) for r in rows]
+        return [row_to_message(r) for r in rows]
 
     async def channel_author_ids(self, channel_id: int) -> list[int]:
         rows = await self._fetchall(
@@ -959,11 +696,11 @@ class Database:
         self, channel_id: int, start: float, end: float, *, limit: int = 200
     ) -> list[StoredMessage]:
         rows = await self._fetchall(
-            f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 "  # noqa: S608
+            f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 "  # noqa: S608
             "AND m.created_at>=? AND m.created_at<? ORDER BY m.created_at ASC, m.id ASC LIMIT ?",
             (channel_id, start, end, limit),
         )
-        return [_row_to_message(r) for r in rows]
+        return [row_to_message(r) for r in rows]
 
     async def get_high_water(self, channel_id: int) -> int | None:
         row = await self._fetchone(
@@ -997,7 +734,7 @@ class Database:
         rows = await self._fetchall(
             "SELECT * FROM watched_channels WHERE parent_id=?", (parent_id,)
         )
-        return [_row_to_watched(r) for r in rows]
+        return [row_to_watched(r) for r in rows]
 
     async def newest_message_id(self, channel_id: int) -> int | None:
         row = await self._fetchone("SELECT MAX(id) FROM messages WHERE channel_id=?", (channel_id,))
@@ -1188,7 +925,7 @@ class Database:
             "SELECT * FROM verdicts WHERE channel_id=? AND created_at>=? ORDER BY created_at DESC",
             (channel_id, since),
         )
-        return [_row_to_verdict(r) for r in rows]
+        return [row_to_verdict(r) for r in rows]
 
     async def cached_verdict(
         self, channel_id: int, cache_key: str, since: float
@@ -1198,7 +935,7 @@ class Database:
             "ORDER BY created_at DESC, id DESC LIMIT 1",
             (channel_id, cache_key, since),
         )
-        return _row_to_verdict(row) if row else None
+        return row_to_verdict(row) if row else None
 
     async def last_verdict(
         self, channel_id: int, *, kind: str | None = None
@@ -1210,7 +947,7 @@ class Database:
             sql += " AND kind=?"
             params.append(kind)
         row = await self._fetchone(sql + " ORDER BY created_at DESC, id DESC LIMIT 1", params)
-        return _row_to_verdict(row) if row else None
+        return row_to_verdict(row) if row else None
 
     async def has_appeal_ruling(self, verdict_id: int) -> bool:
         """Whether an appeal of this verdict has already been ruled on."""
@@ -1226,7 +963,7 @@ class Database:
             "SELECT * FROM verdicts WHERE channel_id=? AND bot_message_id=?",
             (channel_id, bot_message_id),
         )
-        return _row_to_verdict(row) if row else None
+        return row_to_verdict(row) if row else None
 
     async def record_appeal(self, verdict_id: int, user_id: int) -> bool:
         """Reserve the user's single appeal for this verdict. False if already used."""
@@ -1341,7 +1078,7 @@ class Database:
 
     async def get_import_job(self, channel_id: int) -> ImportJob | None:
         row = await self._fetchone("SELECT * FROM import_jobs WHERE channel_id=?", (channel_id,))
-        return _row_to_job(row) if row else None
+        return row_to_job(row) if row else None
 
     async def list_import_jobs(
         self,
@@ -1361,7 +1098,7 @@ class Database:
         if unfinished:
             sql += " AND status NOT IN ('done', 'skipped')"
         sql += " ORDER BY started_at, channel_id"
-        return [_row_to_job(r) for r in await self._fetchall(sql, params)]
+        return [row_to_job(r) for r in await self._fetchall(sql, params)]
 
     async def checkpoint_import(
         self, channel_id: int, before_id: int, added: int, oldest_at: float | None
@@ -1425,53 +1162,3 @@ async def _startup_check(conn: aiosqlite.Connection, mode: str) -> None:
     if rows != ["ok"]:
         raise DatabaseCorrupt(f"{pragma} failed: " + "; ".join(rows[:5]))
     log.info("Database %s ok (%.1fs)", pragma, took)
-
-
-def _row_to_watched(r: aiosqlite.Row) -> WatchedChannel:
-    return WatchedChannel(
-        channel_id=r["channel_id"],
-        guild_id=r["guild_id"],
-        parent_id=r["parent_id"],
-        kind=r["kind"],
-        name=r["name"],
-        active=bool(r["active"]),
-        verdicts_enabled=bool(r["verdicts_enabled"]),
-        archived=bool(r["archived"]),
-        gone=r["gone"],
-    )
-
-
-def _row_to_job(r: aiosqlite.Row) -> ImportJob:
-    return ImportJob(
-        channel_id=r["channel_id"],
-        guild_id=r["guild_id"],
-        root_id=r["root_id"],
-        status=r["status"],
-        before_id=r["before_id"],
-        imported=r["imported"],
-        oldest_at=r["oldest_at"],
-        stop_before=r["stop_before"],
-        notice_channel_id=r["notice_channel_id"],
-        failures=r["failures"],
-        next_attempt_at=r["next_attempt_at"],
-    )
-
-
-def _row_to_verdict(r: aiosqlite.Row) -> VerdictRecord:
-    return VerdictRecord(
-        id=r["id"],
-        guild_id=r["guild_id"],
-        channel_id=r["channel_id"],
-        kind=r["kind"],
-        message_ids=json.loads(r["message_ids"]),
-        question=r["question"],
-        answer=r["answer"],
-        winner=r["winner"],
-        parties=json.loads(r["parties"]),
-        snapshot=json.loads(r["snapshot"]),
-        created_at=r["created_at"],
-        appeal_of=r["appeal_of"],
-        bot_message_id=r["bot_message_id"],
-        final=bool(r["final"]),
-        cache_key=r["cache_key"],
-    )
