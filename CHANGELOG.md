@@ -8,6 +8,27 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Prompt trim: less hidden thinking — 2026-11-30
+
+#### Changed
+- **Leaner arbiter prompts.** A live eval after round 13 showed the same verdicts but ~40% more
+  hidden thinking. The shared core no longer lists header kinds (each TASK gives its one
+  header), duplicated rules are gone (mentions live only in the SECURITY RULES, the alias
+  example appears once), and the VERDICT RULES are four flat bullets (header with `losers`,
+  one winner, lone claim, substance + fact check) that only auto / verdict / appeal carry.
+  Stable system blocks shrink 3–18% (planner and selector untouched; every block stays above
+  Anthropic's 512-token cache minimum).
+- **Clarifying questions are only the question.** The prompt asks for "🤔" plus one question
+  under 60 characters and never a description of the chat; `clarify_question` also drops a
+  lead-in sentence ("No dispute here, just greetings; what should I rule on?" → "🤔 What
+  should I rule on?").
+
+#### Evals
+- Expectation patterns are case-insensitive; an aliases-only trailer is legal (and not body
+  text) when the prompt asked for one; clarify replies must be one short question
+  (`clarify_short`); two `based_vibes` cases are scored per personality (based: the funnier,
+  factually wrong side wins with the wink; others: the factual side).
+
 ### Owner decisions on open questions 4–20 — 2026-11-30
 
 Schema **v8** (additive; the usual verified `pre-migrate-v7-to-v8-…` snapshot is written first).

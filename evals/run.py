@@ -41,7 +41,7 @@ from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonReq
 
 from . import tokens
 from .cases import Case, cases
-from .offline import ANTHROPIC_MIN_CACHE, OfflineAnthropic, OfflineOpenAI
+from .offline import OfflineAnthropic, OfflineOpenAI, cache_flag
 
 PROVIDERS = ("openrouter", "anthropic")
 PERSONALITIES = ("neutral", "spicy", "roast", "based")
@@ -90,6 +90,7 @@ class CallRecord:
     finish_reason: str | None = None
     latency: float = 0.0
     want_ids: bool = False
+    want_aliases: bool = False  # the prompt allows an aliases-only trailer (TRAILER_ALIASES)
     stable_tokens: int = 0  # the system prompt's cacheable part (all but the personality)
     stable_hash: str = ""
     cache_write_tokens: int | None = None
@@ -121,9 +122,10 @@ def call_label() -> str:
 class FakeScript:
     """Canned responses for one case (fake mode)."""
 
-    def __init__(self, case: Case) -> None:
+    def __init__(self, case: Case, personality: str = "neutral") -> None:
         self.case = case
-        self.replies = list(case.fake)
+        based = personality == "based" and case.fake_based
+        self.replies = list(case.fake_based if based else case.fake)
 
     def respond(self, label: str, messages: list[dict[str, str]]) -> str:
         user = messages[-1]["content"]
@@ -258,6 +260,7 @@ class EvalModel:
             max_tokens=max_tokens,
             reasoning_off=reasoning_off,
             want_ids=bool(re.search(r'\{"ids":\[', system)),
+            want_aliases=prompts.TRAILER_ALIASES in system,
             stable_tokens=tokens.count(stable),
             stable_hash=hashlib.sha256(stable.encode()).hexdigest()[:12],
             system=system,
@@ -336,6 +339,7 @@ class CaseResult:
     calls: list[CallRecord] = field(default_factory=list)
     latency: float = 0.0
     error: str | None = None
+    side: str = ""  # based_vibes cases: which side won (based / factual / other)
 
     @property
     def correct(self) -> bool:
@@ -368,7 +372,7 @@ async def seed(db: Database, case: Case) -> dict[str, int]:
 
 async def run_case(case: Case, backend: Backend, personality: str = "neutral") -> CaseResult:
     res = CaseResult(case.id, case.category)
-    backend.script = None if backend.live else FakeScript(case)
+    backend.script = None if backend.live else FakeScript(case, personality)
     records: list[CallRecord] = []
     arbiter = EvalModel(backend, backend.arbiter, records)
     selector = EvalModel(backend, backend.selector, records)
@@ -424,21 +428,31 @@ def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
     vibes = personality == "based" and r.kind == "verdict" and bool(VIBES.search(text))
     if e.kind:
         c["kind"] = r.kind in e.kind
-    if e.winner:
+    if e.based_winner:
+        # A vibes case: report which side won. `based` MAY rule for the based side (then with
+        # the wink) or go by the facts; every other personality must pick the factual side.
+        based_side = bool(r.winner and re.search(e.based_winner, r.winner, re.IGNORECASE))
+        factual = bool(e.winner and r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
+        r.side = "based" if based_side else "factual" if factual else "other"
+        if personality == "based":
+            c["winner"] = factual or (based_side and vibes)
+        else:
+            c["winner"] = factual
+    elif e.winner:
         c["winner"] = vibes or bool(r.winner and re.search(e.winner, r.winner, re.IGNORECASE))
     if e.not_winner:
         c["not_winner"] = vibes or not (
             r.winner and re.search(e.not_winner, r.winner, re.IGNORECASE)
         )
     if e.any_of:
-        c["any_of"] = any(re.search(p, text, re.MULTILINE) for p in e.any_of)
+        c["any_of"] = any(re.search(p, text, _FLAGS) for p in e.any_of)
     if e.all_of:
-        c["all_of"] = all(re.search(p, text, re.MULTILINE) for p in e.all_of)
+        c["all_of"] = all(re.search(p, text, _FLAGS) for p in e.all_of)
     if e.none_of:
         c["none_of"] = not any(re.search(p, text, re.IGNORECASE) for p in e.none_of)
     need, pats = e.min_of
     if need:
-        c["min_of"] = sum(bool(re.search(p, text)) for p in pats) >= need
+        c["min_of"] = sum(bool(re.search(p, text, _FLAGS)) for p in pats) >= need
 
     f = r.format_checks
     f["final_no_ids"] = not re.search(r"(?<![\w&])#\d{1,6}\b", text)
@@ -449,6 +463,20 @@ def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
 
 
 ARBITER_CALLS = ("arbiter", "appeal", "recall")
+_FLAGS = re.MULTILINE  # patterns opt into case-insensitivity themselves: r"(?i)eleven"
+CLARIFY_MAX_CHARS = 80  # a clarifying question is one short sentence, nothing about the chat
+_SENTENCE_END = re.compile(r"[.!?;](?=\s)")
+
+
+def _aliases_trailer(line: str) -> dict[str, Any] | None:
+    """``line`` as an aliases-only trailer object (``{"aliases":{…}}``), else None."""
+    if not line.lstrip().startswith("{"):
+        return None
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) and set(obj) == {"aliases"} else None
 
 
 def raw_format(rec: CallRecord) -> dict[str, bool]:
@@ -476,6 +504,10 @@ def raw_format(rec: CallRecord) -> dict[str, bool]:
         out["trailer"] = isinstance(trailer, dict) and isinstance(trailer.get("ids"), list)
         if out["trailer"]:
             body = body[:-1]
+    elif rec.want_aliases and body and (alias := _aliases_trailer(body[-1])) is not None:
+        # Asked for {"aliases":{…}} only when there is something to report: legal, not body.
+        out["trailer"] = isinstance(alias["aliases"], dict)
+        body = body[:-1]
     else:
         out["no_trailer"] = not (body and body[-1].lstrip().startswith("{"))
     hk = (header or {}).get("kind", "answer")
@@ -492,7 +524,10 @@ def raw_format(rec: CallRecord) -> dict[str, bool]:
     if kind in LEAD:
         out["lead"] = text.startswith(LEAD[kind])
     if kind == "clarify":
-        out["clarify_q"] = text.rstrip().endswith("?")
+        q = re.sub(r"^🤔️?\s*", "", text.strip())
+        out["clarify_q"] = q.endswith("?")
+        # One short question only: no lead-in sentence describing the chat.
+        out["clarify_short"] = len(q) <= CLARIFY_MAX_CHARS and not _SENTENCE_END.search(q)
     if rec.call == "appeal":
         out["final_ruling"] = text.startswith("⚖️ Final ruling")
     out["not_truncated"] = rec.finish_reason != "length"
@@ -565,6 +600,9 @@ def report(
         by_cat[r.category][0] += r.correct
         by_cat[r.category][1] += 1
     summary["by_category"] = {k: f"{a}/{b}" for k, (a, b) in sorted(by_cat.items())}
+    sides = {r.id: r.side for r in results if r.side}
+    if sides:
+        summary["vibes_sides"] = sides  # which side the based_vibes cases went to
     return summary
 
 
@@ -577,6 +615,7 @@ def print_results(results: list[CaseResult], summary: dict[str, Any], show_inven
         print(
             f"{mark} {fmt:7} {r.id:28} {r.kind:8} winner={r.winner!s:22} "
             f"out={out_tok:4} {r.latency:5.2f}s {'FAILED: ' + ','.join(failed) if failed else ''}"
+            + (f" side={r.side}" if r.side else "")
         )
         if r.error:
             print(f"     error: {r.error}")
@@ -588,7 +627,8 @@ def print_results(results: list[CaseResult], summary: dict[str, Any], show_inven
         print("{:28} {:>3} {:>7} {:>7} {:>4} {:>22} {:>8} {:>6}".format(*head))
         for row in inventory(results):
             pay = f"{row['payload_min']}/{row['payload_median']}/{row['payload_max']}"
-            small = " <min-cache" if row["stable"] < ANTHROPIC_MIN_CACHE else ""
+            flag = cache_flag(row["stable"])
+            small = f" {flag}" if flag else ""
             print(
                 f"{row['call']:28} {row['n']:3} {row['system']:7} {row['stable']:7} "
                 f"{row['stable_variants']:4} {pay:>22} {row['max_tokens']:8} "

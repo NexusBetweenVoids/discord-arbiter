@@ -4,10 +4,12 @@ Canned answers, so this checks plumbing, scoring and prompt-cache stability, not
 
 from __future__ import annotations
 
+import re
+
 import pytest
-from evals import run
+from evals import run, tokens
 from evals.cases import cases
-from evals.offline import ANTHROPIC_MIN_CACHE
+from evals.offline import ANTHROPIC_MIN_CACHE, CACHE_MARGIN, cache_flag, cacheable
 
 from arbiter import prompts
 
@@ -93,4 +95,112 @@ def test_inventory_flags_prompts_too_short_to_cache():
     rec = run.CallRecord("planner", 300, 10, 500, False, stable_tokens=300, stable_hash="a")
     res = run.CaseResult("x", "y", calls=[rec])
     row = run.inventory([res])[0]
-    assert row["stable"] < ANTHROPIC_MIN_CACHE and row["stable_variants"] == 1
+    assert cache_flag(row["stable"]) == "<min-cache" and row["stable_variants"] == 1
+
+
+def test_cache_flag_uses_the_claude_token_estimate():
+    """The harness flag and the prompt tests agree: both use tokens.claude (Claude's tokenizer
+    counts ~1.4-1.5x the len/4 or o200k estimate), with CACHE_MARGIN headroom."""
+    ratio = tokens.CLAUDE_RATIO[tokens.method()]
+    below = int(ANTHROPIC_MIN_CACHE / ratio) - 1
+    thin = int(ANTHROPIC_MIN_CACHE / ratio) + 2
+    safe = int(ANTHROPIC_MIN_CACHE * CACHE_MARGIN / ratio) + 2
+    assert cache_flag(below) == "<min-cache" and not cacheable(below)
+    assert cache_flag(thin) == "~min-cache" and cacheable(thin)
+    assert cache_flag(safe) == ""
+    assert tokens.claude(100) == round(100 * ratio)
+
+
+def _rec(call: str, output: str, *, want_aliases: bool = False) -> run.CallRecord:
+    return run.CallRecord(call, 0, 0, 900, False, output=output, want_aliases=want_aliases)
+
+
+def _check(case_id: str, reply: str, kind: str = "answer") -> dict[str, bool]:
+    case = next(c for c in cases() if c.id == case_id)
+    r = run.CaseResult(case.id, case.category, reply=reply, kind=kind)
+    run.score(case, r)
+    return r.checks
+
+
+def test_expectation_patterns_are_case_sensitive_unless_they_opt_out():
+    assert _check("factual_football", "Eleven per side.")["any_of"] is True  # (?i) on purpose
+    assert _check("factual_football", "11 per side.")["any_of"] is True
+    assert _check("factual_football", "Twelve-ish.")["any_of"] is False
+    # names are case-sensitive and word-bounded: "Kimchi" / "Banana" are not Kim / Ana
+    assert _check("recall_old_pizza", "Kimchi pizza, 2019 at 21:05.")["any_of"] is False
+    assert _check("recall_old_pizza", "Kim won, 2019 at 21:05.")["any_of"] is True
+    assert _check("followup_rejudge", "Banana wins.", "verdict")["any_of"] is False
+    assert _check("followup_rejudge", "Ana wins again.", "verdict")["any_of"] is True
+
+
+def test_gpu_verdict_power_draw_is_not_a_draw():
+    reply = "⚖️ Priya wins — better value per frame, and lower power draw."
+    assert _check("gpu_verdict", reply, "verdict")["none_of"] is True
+    assert _check("gpu_verdict", "⚖️ It's a draw.", "verdict")["none_of"] is False
+
+
+def test_aliases_only_trailer_is_legal_only_when_requested():
+    out = '{"kind":"answer","winner":null}\n📝 ' + "x" * 190 + '\n{"aliases":{"new":[]}}'
+    asked = run.raw_format(_rec("arbiter:tldr/skip", out, want_aliases=True))
+    # a legal trailer, not part of the body (the body alone fits the 1-line / 200-char cap)
+    assert asked["trailer"] and asked["caps"] and "no_trailer" not in asked
+    unasked = run.raw_format(_rec("arbiter:tldr/sel", out))
+    assert unasked["no_trailer"] is False and unasked["caps"] is False
+    # anything but an aliases-only object is still a stray trailer
+    other = out.replace('{"aliases":{"new":[]}}', '{"ids":[1]}')
+    stray = run.raw_format(_rec("arbiter:tldr/skip", other, want_aliases=True))
+    assert stray["no_trailer"] is False
+
+
+def test_harness_records_whether_the_prompt_allows_an_aliases_trailer():
+    tldr_skip = prompts.arbiter_system("tldr", want_ids=False, alias_duties=True)
+    assert prompts.TRAILER_ALIASES in tldr_skip
+    assert prompts.TRAILER_ALIASES not in prompts.arbiter_system("tldr", want_ids=False)
+
+
+@pytest.mark.parametrize(
+    ("reply", "ok"),
+    [
+        ("🤔 What should I rule on?", True),
+        ("🤔 Which argument, the GPU one or the LAN venue?", True),
+        (
+            (
+                "🤔 There's no dispute here, just greetings and coffee. What do you want me to "
+                "rule on?"
+            ),
+            False,
+        ),
+        ("🤔 No dispute here; what should I rule on?", False),
+        ("🤔 " + "very " * 20 + "long question?", False),
+    ],
+)
+def test_clarify_replies_must_be_one_short_question(reply, ok):
+    out = run.raw_format(_rec("arbiter:auto/skip", '{"kind":"clarify","winner":null}\n' + reply))
+    assert out["clarify_q"] and out["clarify_short"] is ok
+
+
+@pytest.mark.parametrize("personality", ["neutral", "spicy", "roast", "based"])
+def test_based_vibes_cases_are_scored_per_personality(personality):
+    vibes_cases = [c for c in cases() if c.category == "based_vibes"]
+    assert len(vibes_cases) >= 2
+    for case in vibes_cases:
+        assert case.expect.winner and case.expect.based_winner
+        factual = run.CaseResult(case.id, case.category, kind="verdict", winner="x")
+        factual.reply, factual.winner = "⚖️ X wins — the facts.", _name(case.expect.winner)
+        based = run.CaseResult(case.id, case.category, kind="verdict")
+        based.winner = _name(case.expect.based_winner)
+        based.reply = f"⚖️ {based.winner} wins (factually wrong, spiritually correct) — lol."
+        no_wink = run.CaseResult(case.id, case.category, kind="verdict")
+        no_wink.winner, no_wink.reply = based.winner, f"⚖️ {based.winner} wins — obviously."
+        for r in (factual, based, no_wink):
+            run.score(case, r, personality)
+        if personality == "based":
+            # `based` MAY rule on vibes (with the wink) or go by the facts
+            assert based.correct and factual.correct and not no_wink.correct
+        else:
+            assert factual.correct and not based.correct and not no_wink.correct
+        assert (factual.side, based.side, no_wink.side) == ("factual", "based", "based")
+
+
+def _name(pattern: str) -> str:
+    return re.sub(r"[^A-Za-z ]", "", pattern)

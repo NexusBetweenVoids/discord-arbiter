@@ -52,7 +52,7 @@ def test_arbiter_prompts_share_the_core_and_vary_only_at_the_end():
 def test_fact_check_rule_is_in_judging_prompts():
     for m in ("auto", "verdict", "appeal"):
         s = prompts.arbiter_system(m)
-        assert "Check claims against your" in s and "factually wrong" in s
+        assert "Fact check:" in s and "factually wrong" in s
     assert "factually wrong" not in prompts.arbiter_system("tldr")
 
 
@@ -134,7 +134,7 @@ def test_based_relaxes_the_fact_check_and_other_personalities_keep_it():
     for name in ("spicy", "roast"):
         assert "fact check" not in prompts.PERSONALITY_FRAGMENTS[name]
     verdict = prompts.with_personality(prompts.arbiter_system("verdict"), "based")
-    assert "Check claims against your" in verdict  # still there; based says it's relaxed
+    assert "Fact check:" in verdict  # still there; based says it's relaxed
     stable, fragment = prompts.split_cacheable(verdict)
     assert stable == prompts.arbiter_system("verdict")
     assert fragment == prompts.PERSONALITY_FRAGMENTS["based"]
