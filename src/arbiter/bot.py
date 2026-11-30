@@ -26,6 +26,7 @@ from arbiter import (
     ledger,
     logs,
     maintenance,
+    personality,
     reaction_summon,
     telemetry,
     welcome,
@@ -221,6 +222,7 @@ class ArbiterBot(discord.Client):
                 tz=settings.tz,
                 evidence_links=settings.evidence_links,
                 verdict_reason=settings.verdict_buttons,
+                personality_default=personality.parse(settings.personality_default),
             ),
             selector=self.selector_chat,
             arbiter=self.arbiter_chat,
@@ -1333,6 +1335,9 @@ class ArbiterBot(discord.Client):
                 *await backup.backup_state(self.db),
                 now,
                 await backup.copy_state(self.db) if self.settings.backup_copy_dir else None,
+            ),
+            personality=await personality.get(
+                self.db, guild.id, self.pipeline.cfg.personality_default
             ),
             maintenance_line=maintenance.status_part(
                 maintenance.MaintenanceResult.from_json(

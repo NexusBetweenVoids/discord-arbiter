@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from arbiter import evidence, prompts, telemetry, verdict_extras
+from arbiter import evidence, personality, prompts, telemetry, verdict_extras
 from arbiter import messages as msg
 from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
 from arbiter.clarify import (
@@ -120,6 +120,8 @@ class PipelineConfig:
     # VERDICT_BUTTONS: the arbiter adds a short hidden "why" to its verdict header, stored for
     # the "Why?" button (verdict_extras).
     verdict_reason: bool = False
+    # PERSONALITY_DEFAULT: the tone for servers that never ran `/arbiter personality`.
+    personality_default: personality.Personality = "neutral"
 
 
 Mode = Literal["ask", "tldr", "summary", "recall"]
@@ -284,6 +286,12 @@ class Pipeline:
         newest_first = await self.db.get_window(channel_id, since)
         return trim_to_budget_stable(newest_first, self.cfg.max_context_tokens)
 
+    async def personality_system(self, guild_id: int, system: str) -> str:
+        """``system`` with the server's personality fragment appended last (prompt caching:
+        the shared prefix stays stable); unchanged for "neutral"."""
+        p = await personality.get(self.db, guild_id, self.cfg.personality_default)
+        return prompts.with_personality(system, p)
+
     async def display_names(self, guild_id: int, msgs: Iterable[StoredMessage]) -> dict[int, str]:
         msgs = list(msgs)
         names = {m.author_id: m.author_name for m in msgs}
@@ -416,13 +424,18 @@ class Pipeline:
         return header, finish(body, header), None
 
     async def find_cached_verdict(
-        self, channel_id: int, ids: Iterable[int]
+        self, channel_id: int, ids: Iterable[int], guild_id: int | None = None
     ) -> VerdictRecord | None:
-        """Verdict for exactly this message set in this channel within the cache window."""
+        """Verdict for exactly this message set in this channel within the cache window (and,
+        with ``guild_id``, since the server's personality last changed)."""
         ids = list(ids)
         if not ids:
             return None
         since = self.clock() - self.cfg.verdict_cache_minutes * 60
+        if guild_id is not None:
+            changed = await personality.changed_at(self.db, guild_id)
+            if changed is not None:
+                since = max(since, changed)
         return await self.db.cached_verdict(channel_id, message_set_key(ids), since)
 
     def latest_conversation(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
@@ -723,7 +736,7 @@ class Pipeline:
                         return PipelineResult(msg.VERDICTS_OFF, "info")
                     if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
-                            req.channel_id, [m.id for m in selected]
+                            req.channel_id, [m.id for m in selected], req.guild_id
                         )
                         if cached is not None:
                             return PipelineResult(
@@ -802,6 +815,7 @@ class Pipeline:
             system += "\n\n" + evidence.KEY_PROMPT
         if self.cfg.verdict_reason and verdicts_enabled and mode in ("auto", "verdict"):
             system += "\n\n" + verdict_extras.WHY_PROMPT
+        system = await self.personality_system(req.guild_id, system)
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -824,7 +838,7 @@ class Pipeline:
         async def on_header(header: dict[str, Any]) -> str | None:
             if header.get("kind") != "verdict" or not skip or not verdicts_enabled or no_cache:
                 return None
-            cached = await self.find_cached_verdict(req.channel_id, cache_ids)
+            cached = await self.find_cached_verdict(req.channel_id, cache_ids, req.guild_id)
             if cached is None:
                 return None
             cache_hit["v"] = cached
@@ -886,7 +900,7 @@ class Pipeline:
             # A concurrent summon on the same message set may have ruled while this one was
             # generating: return its verdict instead of a re-roll (SPEC §4.4, no re-rolls).
             if not no_cache:
-                ruled = await self.find_cached_verdict(req.channel_id, cache_ids)
+                ruled = await self.find_cached_verdict(req.channel_id, cache_ids, req.guild_id)
                 if ruled is not None:
                     return PipelineResult(
                         mark_already_ruled(ruled.answer),
@@ -1032,6 +1046,7 @@ class Pipeline:
             system = prompts.arbiter_system("appeal", want_ids=False)
             if self.cfg.verdict_reason:
                 system += "\n\n" + verdict_extras.WHY_PROMPT
+            system = await self.personality_system(guild_id, system)
             header, body, _ = await self._generate(
                 system,
                 prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
@@ -1208,7 +1223,9 @@ class Pipeline:
             "excerpts": rendered.lines,
         }
         _, body, _ = await self._generate(
-            prompts.arbiter_system("recall", want_ids=False),
+            await self.personality_system(
+                req.guild_id, prompts.arbiter_system("recall", want_ids=False)
+            ),
             prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT.",
             progress,
             limits_kind="recall",

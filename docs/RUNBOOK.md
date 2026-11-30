@@ -123,6 +123,7 @@ Set in Dockhand's env editor, then **Deploy** (restart) — see the
 | `EVIDENCE_LINKS` | `false` | Jump link to the deciding message under new verdicts |
 | `REACTION_SUMMON` | `false` | ⚖️ reaction (`REACTION_SUMMON_EMOJI`) summons a judgement; adds the non-privileged reactions intent (no portal change) |
 | `WELCOME_MESSAGE` | `false` | One welcome per server on join or first `/watch` |
+| `PERSONALITY_DEFAULT` | `neutral` | Reply tone (`neutral`, `spicy`, `roast`, `based`) where no admin ran `/arbiter personality`; a server's own choice always wins. `based` may rule on vibes over facts (and says so) |
 | `LEDGER_DEFAULT_ENABLED` | `false` | `/record` + `/leaderboard` where no admin ran `/arbiter ledger on\|off` |
 
 A verdict reply posted before 2026-11-30 may still show a 🗑 button. Clicking it deletes

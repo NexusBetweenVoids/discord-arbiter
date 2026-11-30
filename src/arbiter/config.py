@@ -125,6 +125,9 @@ class Settings(BaseSettings):
     guild_daily_cap_max: int = 1000
     # /record and /leaderboard for guilds that never ran `/arbiter ledger on|off`.
     ledger_default_enabled: bool = False
+    # Reply tone for guilds that never ran `/arbiter personality`: neutral (the original voice),
+    # spicy, roast or based (arbiter.personality).
+    personality_default: str = "neutral"
 
     @field_validator(
         "dev_guild_id",
@@ -185,6 +188,16 @@ class Settings(BaseSettings):
         v = "quick" if v is None or not str(v).strip() else str(v).strip().lower()
         if v not in ("quick", "full", "off"):
             raise ValueError("DB_STARTUP_CHECK must be quick, full or off")
+        return v
+
+    @field_validator("personality_default", mode="before")
+    @classmethod
+    def _valid_personality(cls, v: Any) -> Any:
+        if v is None or not str(v).strip():
+            return "neutral"
+        v = str(v).strip().lower()
+        if v not in ("neutral", "spicy", "roast", "based"):  # = arbiter.personality.NAMES
+            raise ValueError("PERSONALITY_DEFAULT must be neutral, spicy, roast or based")
         return v
 
     @field_validator("log_format", mode="before")

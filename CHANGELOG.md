@@ -8,6 +8,19 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Personality — 2026-11-30
+
+#### Added
+- `/arbiter personality [neutral|spicy|roast|based]` (Manage Server; no option shows the
+  current one) sets the tone of every reply in the server, stored in `meta` (no schema change).
+  `PERSONALITY_DEFAULT` (`neutral`) applies to servers that never chose. `neutral` keeps the
+  prompts byte-identical; `spicy` is blunt gamer banter; `roast` adds a roast of the loser;
+  both still pick the evidence-backed winner. `based` may rule on vibes over facts and must say
+  so in the verdict ("factually wrong, spiritually correct"). All keep the functional rules (no
+  pings, header/trailer format, length caps) and the output filter; content safety is left to
+  the model provider and Discord's moderation (owner decision). `/help` and
+  `/arbiter status` show the current personality.
+
 ### Optional features — 2026-11-30 (#13, #14, #15, #18, #17)
 
 Owner decision 2026-11-30 (see `docs/OPEN_QUESTIONS.md` #28). No schema change.

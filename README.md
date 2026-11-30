@@ -42,6 +42,9 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
   conversation; `/recall` searches the channel's entire history (keywords, dates, authors).
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
   "(already ruled)". Each party of a verdict may `/appeal` once; the appeal ruling is final.
+- **Has a personality** (per server, `/arbiter personality`): `neutral` (the original terse
+  referee), `spicy` (blunt gamer banter), `roast` (spicy + roasts the loser) or `based` (roast +
+  may rule on vibes over facts — and says so).
 - **Learns nicknames** per server ("Al" = Alice) without extra AI calls; admins can correct
   them with `/alias`.
 - **Safe by default.** Never pings anyone, never posts links that weren't in the chat, treats
@@ -174,6 +177,7 @@ name of the offending setting (never its value).
 | `GUILD_DAILY_REQUEST_CAP` | `200` | Summons per server per UTC day (override per server with `/arbiter cap`) |
 | `GUILD_DAILY_CAP_MAX` | `1000` | Upper bound for `/arbiter cap <value>` |
 | `LEDGER_DEFAULT_ENABLED` | `false` | `/record` and `/leaderboard` in servers that never ran `/arbiter ledger on\|off` (opt-in: off until an admin turns it on; see [Commands](#commands)) |
+| `PERSONALITY_DEFAULT` | `neutral` | Reply tone in servers that never ran `/arbiter personality`: `neutral`, `spicy`, `roast` or `based` ([details](#commands)) |
 
 ### Storage, backups and logging
 
@@ -223,6 +227,7 @@ settings:
 | `/arbiter resume` | — | Manage Server (public) | Resume answering |
 | `/arbiter verdicts` | `mode` | Manage Server (public) | `off`: no winners in this channel (answers and summaries still work); `on` |
 | `/arbiter ledger` | `mode` | Manage Server (ephemeral) | Turn `/record` + `/leaderboard` `on`/`off` in this server (default `LEDGER_DEFAULT_ENABLED`, off) |
+| `/arbiter personality` | `mode` | Manage Server (view ephemeral, change public) | View the tone, or set it: `neutral`, `spicy`, `roast`, `based` (default `PERSONALITY_DEFAULT`) |
 | `/record` | `user`, `private` | anyone (when the ledger is on) | Wins / losses / appeals won / current streak from stored verdicts |
 | `/leaderboard` | `period` | anyone (when the ledger is on) | Top 10 by verdicts won: `week`, `month` or `all` (plain names, no pings) |
 | `/help` | — | anyone (ephemeral) | What Arbiter does, with examples |
@@ -243,6 +248,20 @@ the winner gets a win and every other party a loss. A verdict and its appeal are
 when the appeal names a winner, that result replaces the original (an appeal is *won* when the
 appellant wins after having lost). `week`/`month` mean the last 7/30 days. The per-server switch
 is stored in the `meta` table (no schema change).
+
+**Personality** (`/arbiter personality [mode]`, default `PERSONALITY_DEFAULT=neutral`) sets
+the tone of every reply in the server — verdicts, answers, tl;drs, summaries, clarifying
+questions, appeal rulings, `/recall` answers and the **Why?** reason. `neutral` is the original
+voice (its prompts are unchanged). `spicy` is blunt, confident gamer banter (slang, swearing,
+no both-sidesing); `roast` adds trash talk at the loser and a closing roast line. Both still
+pick the evidence-backed winner — only the wording changes. `based` is roast's tone and may
+pick the more based, funny or contrarian side even when it is factually wrong, but must say
+so in the verdict (e.g. "⚖️ Bob wins (factually wrong, spiritually correct)"); such verdicts
+count in the ledger like any other. Every personality keeps the functional rules (no pings, the
+header/trailer format, the length caps) and the output filter; content moderation is left to the
+model provider and Discord (owner decision: extra content rules made the replies worse). Only an admin can change
+it (chat text can't). Stored in the `meta` table (no schema change); verdicts cached before a
+change are not re-served as "(already ruled)". `/help` and `/arbiter status` show the current one.
 
 **Reaction summon** (optional, `REACTION_SUMMON=true`): reacting with ⚖️
 (`REACTION_SUMMON_EMOJI`) on a message in a watched channel works like replying to that message
@@ -386,7 +405,7 @@ Ephemeral, Manage Server only; lines with nothing to say are left out:
 
 ```
 **Arbiter status** · ▶️ active · limits on · v0.1.0 (abc1234) · up 3 h 05 min
-Usage today: 37/200 · model `deepseek/deepseek-v4.1-flash-1017`
+Usage today: 37/200 · model `deepseek/deepseek-v4.1-flash-1017` · personality spicy
 Gateway 87 ms · watching 3 channel(s) + 12 thread(s) · here: watched
 Summons 24 h: 30 (verdict 6, question 6, tldr 6, summary 6) · 28 ok · ⚠️ 1 failed (llm_timeout 1) · 1 refused · 1 via fallback · verdict cache 2/6
 Latency p50/p95: 5.2 s / 7.2 s · first token 1.5 s / 2.0 s
@@ -403,7 +422,7 @@ Storage: DB 1.2 GB (+WAL 3.1 MB) · 412,345 msgs · free 50.0 GB (42%)
 | Line | Shows |
 |---|---|
 | Header | paused/active, limits on/off, version (commit), uptime |
-| Usage today | this server's summons against its daily cap, model ids |
+| Usage today | this server's summons against its daily cap, model ids, personality |
 | Gateway | heartbeat latency, watched channels/threads, state of the current channel |
 | Summons 24 h | by kind and outcome, top error kinds, fallback answers, verdict-cache hits (in memory, ≤ 5000 events) |
 | Latency | p50/p95 of successful summons, total and time to first token |

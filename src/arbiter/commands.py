@@ -14,7 +14,7 @@ import discord
 from discord import app_commands
 
 from arbiter import messages as msg
-from arbiter import welcome
+from arbiter import personality, welcome
 from arbiter.aliases import format_alias_list
 from arbiter.db import ImportJob, WatchedChannel
 from arbiter.limits import Ticket, refusal_reason
@@ -196,6 +196,7 @@ def status_text(
     llm_line: str = "",
     db_line: str = "",
     maintenance_line: str = "",
+    personality: str | None = None,
 ) -> str:
     """/arbiter status: a compact block (≈ 15 lines). Optional parts are left out when empty:
     header (+ version/uptime), usage/model, degraded-mode warnings, overview (gateway, watched,
@@ -205,7 +206,8 @@ def status_text(
         f"limits {'on' if limits_enabled else 'off'}"
         + (f" · {version_line}" if version_line else ""),
         f"Usage today: {usage}/{cap} · model `{model}`"
-        + ("" if selector_model == model else f" · selector `{selector_model}`"),
+        + ("" if selector_model == model else f" · selector `{selector_model}`")
+        + (f" · personality {personality}" if personality else ""),
     ]
     lines.extend(h for h in health_lines if h)
     if overview_line:
@@ -679,13 +681,47 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         )(cap)
     )
 
+    @admin.command(name="personality", description="View or set Arbiter's tone in this server")
+    @app_commands.describe(
+        mode="neutral · spicy · roast · based (rules on vibes); leave empty to view the current one"
+    )
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name=f"{n} — {personality.DESCRIPTIONS[n]}", value=n)
+            for n in personality.NAMES
+        ]
+    )
+    async def personality_cmd(
+        interaction: discord.Interaction, mode: app_commands.Choice[str] | None = None
+    ):
+        # Viewing is admin-only output (ephemeral); a change is public, like pause/verdicts,
+        # so members know why the tone changed.
+        if not await admin_deferred(interaction, public=mode is not None):
+            return
+        assert interaction.guild_id is not None  # noqa: S101
+        gid = interaction.guild_id
+        default = bot.pipeline.cfg.personality_default
+        old = await personality.get(bot.db, gid, default)
+        if mode is None:
+            await answer(interaction, msg.personality_view(old, personality.DESCRIPTIONS[old]))
+            return
+        new = personality.parse(mode.value)
+        await personality.set_(bot.db, gid, new)
+        log.info("guild %s personality set to %s by %s", gid, new, interaction.user.id)
+        await answer(interaction, msg.personality_set_ok(new, old))
+
     tree.add_command(admin)
 
     # ---------------------------------------------------------------- instant, anyone
     @tree.command(name="help", description="What Arbiter does and how to summon it")
     async def help_(interaction: discord.Interaction):
+        current = None
+        if interaction.guild_id is not None:
+            current = await personality.get(
+                bot.db, interaction.guild_id, bot.pipeline.cfg.personality_default
+            )
         await interaction.response.send_message(
-            msg.HELP, ephemeral=True, allowed_mentions=NO_MENTIONS
+            msg.help_text(current), ephemeral=True, allowed_mentions=NO_MENTIONS
         )
 
     @tree.command(name="version", description="Bot version, git commit and model ids")
