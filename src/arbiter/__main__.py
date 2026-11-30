@@ -141,14 +141,16 @@ async def crash_backoff(db: Any, now: float) -> float:
     except Exception as exc:  # noqa: BLE001 - never block startup on bookkeeping
         log.debug("crash-loop bookkeeping failed: %s", exc)
         return 0.0
-    if len(crashes) < CRASH_THRESHOLD:
-        return 0.0
+    if not previous_unclean or len(crashes) < CRASH_THRESHOLD:
+        return 0.0  # a clean stop (e.g. a deploy) before this start: never delayed
     return min(CRASH_MAX_DELAY, CRASH_BASE_DELAY * 2 ** (len(crashes) - CRASH_THRESHOLD))
 
 
 async def mark_clean_exit(db: Any) -> None:
+    """A clean stop also forgets earlier crashes: the loop (if any) is over."""
     with contextlib.suppress(Exception):
         await db.set_meta(META_RUNNING, "0")
+        await db.set_meta(META_CRASHES, "[]")
 
 
 async def wait_unless_closed(bot: Any, seconds: float, step: float = 1.0) -> bool:
@@ -166,16 +168,12 @@ async def wait_unless_closed(bot: Any, seconds: float, step: float = 1.0) -> boo
 async def _run_locked(settings: Settings) -> int:
     import time
 
-    from arbiter.backup import BackupError, tighten_permissions
+    from arbiter.backup import BackupError, tighten_copy_dir, tighten_permissions
     from arbiter.bot import ArbiterBot
     from arbiter.db import Database, DatabaseCorrupt
 
-    changed = await asyncio.to_thread(
-        tighten_permissions,
-        settings.backup_dir,
-        settings.backup_copy_path,
-        settings.arbiter_instance,
-    )
+    # Local /data only here; BACKUP_COPY_DIR (often a NAS) is checked in the background.
+    changed = await asyncio.to_thread(tighten_permissions, settings.backup_dir)
     if changed:
         log.info("Made %d backup file(s)/folder(s) owner-only", len(changed))
     try:
@@ -207,6 +205,11 @@ async def _run_locked(settings: Settings) -> int:
         log.error("Cannot open database at %s: %s", settings.db_path, exc)
         return EXIT_STORAGE
     bot = ArbiterBot(settings, db)
+    if settings.backup_copy_path is not None:
+        bot.spawn(
+            tighten_copy_dir(settings.backup_copy_path, settings.arbiter_instance),
+            "copy-dir-perms",
+        )
     loop = asyncio.get_running_loop()
     install_signal_handlers(loop, bot)
     clean = False

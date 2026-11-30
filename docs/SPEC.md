@@ -157,6 +157,8 @@ Two AI calls in total; still channel-isolated.
 | `LLM_DEADLINE_SECONDS` | Hard total time per LLM call (keep-alives don't extend it); empty/0 = auto: 60 s reasoning off, 180 s on (+1 s per 40 tokens above 1600) | auto |
 | `LLM_FALLBACK_MODEL` / `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` | Arbiter-call fallback on provider-side failures (not 400/401/403); URL/key default to `LLM_*` | off |
 | `LLM_BREAKER_THRESHOLD` / `LLM_BREAKER_WINDOW_SECONDS` / `LLM_BREAKER_COOLDOWN_SECONDS` | Circuit breaker: N consecutive provider failures within the window → fail fast for the cool-off (0 disables) | 5 / 120 / 60 |
+| `LLM_FALLBACK_REASONING` | Fallback's reasoning control; empty = inherit `LLM_REASONING` on `LLM_BASE_URL`/OpenRouter URLs, none elsewhere | empty |
+| `FORCE_COMMAND_SYNC` | Re-register slash commands on every start (else only when commands, app id or build changed, or daily) | false |
 | `DB_STARTUP_CHECK` | `quick` (`PRAGMA quick_check`), `full` (`integrity_check`) or `off`; a damaged DB refuses to start (exit 6) | quick |
 | `SELECTOR_TIMEOUT_SECONDS` | Selector / recall-planner timeout; no HTTP retries (the pipeline retries once, then falls back to the recent window / a keyword search) | 10 |
 | `LLM_REASONING` | OpenRouter `reasoning` control for both calls: `off`, an effort (`minimal`…`high`), a token cap, or `default` | off |

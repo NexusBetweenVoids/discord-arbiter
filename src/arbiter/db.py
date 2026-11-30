@@ -568,10 +568,14 @@ class Database:
                 return result
 
     async def _rollback(self) -> None:
-        if not self.conn.in_transaction:
-            return
+        """Always queue a ROLLBACK, even when no transaction is open *yet*: after a
+        cancellation, statements already handed to aiosqlite's worker thread still run
+        later. Its queue is FIFO, so this ROLLBACK runs after them (a no-op when nothing is
+        open). Shielded, so a second cancellation can't skip it."""
         try:
-            await self.conn.rollback()
+            await asyncio.shield(self.conn.rollback())
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001 - the original error matters more
             log.warning("rollback after a failed write failed: %s", exc)
 
@@ -1348,10 +1352,15 @@ class Database:
             (channel_id,),
         )
 
-    async def clear_import_notice(self, root_id: int) -> None:
-        await self._write(
-            "UPDATE import_jobs SET notice_channel_id=NULL WHERE root_id=?", (root_id,)
+    async def clear_import_notice(self, root_id: int) -> bool:
+        """Claim the import notice of a /watch: True for exactly one caller (the one whose
+        UPDATE cleared it), so concurrent announcers never post it twice."""
+        n = await self._write(
+            "UPDATE import_jobs SET notice_channel_id=NULL "
+            "WHERE root_id=? AND notice_channel_id IS NOT NULL",
+            (root_id,),
         )
+        return n > 0
 
 
 def _non_empty_file(path: str) -> bool:

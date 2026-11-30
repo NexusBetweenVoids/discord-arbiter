@@ -4,11 +4,13 @@ SQLite, filesystem) and the bounds that keep the bot alive and quiet when they m
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import sqlite3
 import stat
+import threading
 import time
 from types import SimpleNamespace
 
@@ -636,8 +638,10 @@ async def test_crash_loop_guard_backs_off_after_repeated_unclean_exits(db):
     assert await entry.crash_backoff(db, now + 30) == 30  # 3 unclean within 15 min
     assert await entry.crash_backoff(db, now + 40) == 60
     await entry.mark_clean_exit(db)
-    assert await entry.crash_backoff(db, now + 50) == 60  # a clean stop isn't counted…
-    assert await entry.crash_backoff(db, now + 5000) == 0  # …and old crashes age out
+    assert await entry.crash_backoff(db, now + 50) == 0  # a clean stop clears the history
+    for i in range(3):
+        await entry.crash_backoff(db, now + 60 + i)
+    assert await entry.crash_backoff(db, now + 5000) == 0  # old crashes age out
 
 
 async def test_crash_loop_wait_is_interrupted_by_shutdown():
@@ -832,3 +836,210 @@ async def test_crash_loop_wait_then_sigterm_exits_cleanly(tmp_path, monkeypatch)
     db = await Database.open(s.db_path)
     assert await db.get_meta(entry.META_RUNNING) == "0"
     await db.close()
+
+
+# ======================================================================== review fixes (R1-R7)
+async def test_r1_cancelled_write_never_half_commits(tmp_path):
+    """A write cancelled after its first statement reached aiosqlite's worker thread: that
+    statement still runs later. The rollback is always queued behind it, so the next
+    unrelated commit can't persist half an unwatch (parent off, thread still on)."""
+    for spins in range(1, 8):
+        d = await Database.open(str(tmp_path / f"c{spins}.sqlite3"))
+        await d.watch_channel(1, 10)
+        await d.watch_channel(2, 10, parent_id=1, kind="thread")
+        t = asyncio.create_task(d.unwatch_channel(1))
+        for _ in range(spins):
+            await asyncio.sleep(0)
+        t.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+        await asyncio.sleep(0.05)
+        assert not d.conn.in_transaction
+        await d.set_meta("x", "y")  # an unrelated write commits
+        states = {(await d.get_watched(c)).active for c in (1, 2)}
+        assert len(states) == 1, f"split unwatch after {spins} spins"
+        await d.close()
+
+
+async def test_r2_cancelled_retry_sleep_frees_the_probe():
+    clock = Clock(0)
+    b = CircuitBreaker(1, 60, 10, clock=clock)
+
+    class P:
+        model = "m"
+
+        async def complete(self, *a, **k):
+            cause = RuntimeError("5xx")
+            cause.status_code = 503  # type: ignore[attr-defined]
+            raise LLMError("err", cause=cause)
+
+    async def slow_sleep(s):
+        await asyncio.sleep(10)
+
+    chat = ResilientChat(P(), breaker=b, retries=1, sleep=slow_sleep)
+    b.record_failure("HTTP 503")  # the circuit is open
+    clock.advance(20)
+    task = asyncio.create_task(chat.complete([]))  # the probe; 503 -> retry sleep
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not b._probing and b.allow()  # the slot is free again
+
+
+async def test_r2_cancelled_stream_probe_frees_the_slot():
+    clock = Clock(0)
+    b = CircuitBreaker(1, 60, 10, clock=clock)
+    b.record_failure()
+    clock.advance(10)
+
+    class Hang:
+        model = "m"
+
+        async def stream(self, *a, **k):
+            await asyncio.Event().wait()
+            yield ""
+
+    chat = ResilientChat(Hang(), breaker=b, retries=0)
+    task = asyncio.create_task(drain(chat.stream([])))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert b.allow()
+
+
+async def test_r3_clean_deploy_after_crashes_is_not_delayed(db):
+    now = 1_000_000.0
+    for i in range(4):
+        await entry.crash_backoff(db, now + i)
+    assert await entry.crash_backoff(db, now + 10) > 0
+    await entry.mark_clean_exit(db)  # operator fixed it; clean SIGTERM deploy
+    assert await entry.crash_backoff(db, now + 20) == 0
+    # A start after an unclean exit with no recent crash history is not delayed either.
+    assert await entry.crash_backoff(db, now + 30) == 0
+
+
+async def test_r4_openrouter_params_only_for_openrouter_endpoints(monkeypatch, tmp_path, db):
+    s = env(
+        monkeypatch,
+        tmp_path,
+        LLM_REASONING="high",
+        LLM_FALLBACK_MODEL="llama3",
+        LLM_FALLBACK_BASE_URL="http://localhost:11434/v1",
+        SELECTOR_BASE_URL="https://api.example.com/v1",
+    )
+    b = ArbiterBot(s, db)
+    assert b.arbiter_llm._extra_body() == {
+        "provider": {"data_collection": "deny"},
+        "reasoning": {"effort": "high", "exclude": True},
+    }
+    for c in (b.fallback_llm, b.selector_llm):
+        assert c._extra_body() is None  # no provider object, no reasoning
+        assert c._extra_body(reasoning_off=True) is None
+    assert b.fallback_llm.deadline_for(1200, reasoning_off=True) == 180  # can't turn it off
+    for c in (b.arbiter_llm, b.selector_llm, b.fallback_llm):
+        await c.aclose()
+    # Explicit fallback reasoning is sent even to a non-OpenRouter endpoint.
+    s2 = env(
+        monkeypatch,
+        tmp_path,
+        LLM_FALLBACK_MODEL="m2",
+        LLM_FALLBACK_BASE_URL="http://localhost:11434/v1",
+        LLM_FALLBACK_REASONING="low",
+    )
+    b2 = ArbiterBot(s2, db)
+    assert b2.fallback_llm._extra_body() == {"reasoning": {"effort": "low", "exclude": True}}
+    # Another OpenRouter URL inherits the primary's parameters.
+    s3 = env(
+        monkeypatch,
+        tmp_path,
+        LLM_FALLBACK_MODEL="m3",
+        LLM_FALLBACK_BASE_URL="https://openrouter.ai/api/v1/",
+    )
+    b3 = ArbiterBot(s3, db)
+    assert b3.fallback_llm._extra_body()["provider"] == {"data_collection": "deny"}
+    for c in (b2.arbiter_llm, b2.fallback_llm, b3.arbiter_llm, b3.fallback_llm):
+        await c.aclose()
+
+
+async def test_r5_command_hash_covers_app_id_and_build(bot, monkeypatch):  # noqa: F811
+    calls = []
+
+    async def sync(**kw):
+        calls.append(1)
+        return []
+
+    bot.tree.sync = sync
+    monkeypatch.setattr(type(bot), "application_id", 111, raising=False)
+    assert await bot.sync_commands() is True
+    assert await bot.sync_commands() is False
+    monkeypatch.setattr(type(bot), "application_id", 222, raising=False)  # other app/token
+    assert await bot.sync_commands() is True
+    monkeypatch.setenv("ARBITER_VERSION", "9.9.9")  # another build
+    assert await bot.sync_commands() is True
+    assert await bot.sync_commands() is False
+    bot.settings.force_command_sync = True
+    assert await bot.sync_commands() is True
+    assert len(calls) == 4
+
+
+async def test_r6_stuck_copy_dir_does_not_block(monkeypatch, tmp_path, caplog):
+    gate = threading.Event()
+    monkeypatch.setattr(backup, "_tighten_files", lambda d: (gate.wait(5), [])[1])
+    caplog.set_level(logging.INFO)
+    t0 = time.monotonic()
+    assert await backup.tighten_copy_dir(tmp_path, "arbiter", wait=0.1) is None
+    assert time.monotonic() - t0 < 1
+    assert "stuck mount" in caplog.text
+    gate.set()
+
+
+async def test_r6_copy_dir_logs_only_when_changed(tmp_path, caplog):
+    d = tmp_path / "arbiter"
+    d.mkdir()
+    f = d / "arbiter-1.sqlite3"
+    f.write_bytes(b"x")
+    os.chmod(f, 0o644)
+    caplog.set_level(logging.INFO)
+    assert await backup.tighten_copy_dir(tmp_path, "arbiter") == [f]
+    assert stat.S_IMODE(f.stat().st_mode) == 0o600
+    caplog.clear()
+    assert await backup.tighten_copy_dir(tmp_path, "arbiter") == []
+    assert caplog.text == ""
+
+
+async def test_r6_startup_does_not_touch_copy_dir_synchronously(tmp_path, monkeypatch):
+    seen = []
+    real = backup.tighten_permissions
+
+    def spy(backup_dir, copy_dir=None, instance="arbiter"):
+        seen.append(copy_dir)
+        return real(backup_dir, copy_dir, instance)
+
+    monkeypatch.setattr(backup, "tighten_permissions", spy)
+    p = tmp_path / "arbiter.sqlite3"
+    p.write_bytes(b"garbage" * 1000)  # exits right after the synchronous part
+    (tmp_path / "nas").mkdir()
+    s = env(monkeypatch, tmp_path, DB_PATH=str(p), BACKUP_COPY_DIR=str(tmp_path / "nas"))
+    assert await entry.run_bot(s) == entry.EXIT_CORRUPT
+    assert seen == [None]
+
+
+async def test_r7_concurrent_announcers_post_the_import_notice_once(bot):  # noqa: F811
+    from .test_bot import FakeChannel
+
+    ch = FakeChannel(CHAN_A)
+    bot.get_channel = lambda cid: ch if cid == CHAN_A else None
+    await bot.db.upsert_import_job(
+        CHAN_A, GUILD, CHAN_A, stop_before=None, notice_channel_id=CHAN_A
+    )
+    await bot.db.finish_import(CHAN_A)
+    # e.g. the importer's completion hook racing a RESUME's announce_pending_imports
+    await asyncio.gather(
+        bot._announce_import(CHAN_A),
+        bot.announce_pending_imports(),
+        bot._announce_import(CHAN_A),
+    )
+    assert len(ch.sent) == 1
+    assert await bot.db.clear_import_notice(CHAN_A) is False

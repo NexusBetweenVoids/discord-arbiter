@@ -142,12 +142,16 @@ class LLMClient:
         client: AsyncOpenAI | None = None,
         max_retries: int = 0,
         deadline: float | None = None,
+        reasoning_control: bool = True,
     ) -> None:
         """``deadline``: hard total seconds per call; None = :func:`auto_deadline`.
         ``max_retries``: HTTP-level retries inside the SDK (0: arbiter.resilience retries)."""
         self.model = model
         self.timeout = timeout
         self.deadline = deadline
+        # False for endpoints that don't know OpenRouter's ``reasoning`` parameter: a call's
+        # ``reasoning_off`` then sends nothing instead of {"effort": "none"}.
+        self.reasoning_control = reasoning_control
         self.provider_prefs = provider_prefs or {}
         self.reasoning = reasoning
         self.base_url = base_url
@@ -188,14 +192,15 @@ class LLMClient:
     def deadline_for(self, max_tokens: int, reasoning_off: bool = False) -> float:
         if self.deadline is not None and self.deadline > 0:
             return self.deadline
-        reasoning_on = not reasoning_off and self.reasoning != REASONING_OFF
+        off = reasoning_off and self.reasoning_control
+        reasoning_on = not off and self.reasoning != REASONING_OFF
         return auto_deadline(max_tokens, reasoning_on)
 
     def _extra_body(self, reasoning_off: bool = False) -> dict[str, Any] | None:
         body: dict[str, Any] = {}
         if self.provider_prefs:
             body["provider"] = self.provider_prefs
-        reasoning = REASONING_OFF if reasoning_off else self.reasoning
+        reasoning = REASONING_OFF if reasoning_off and self.reasoning_control else self.reasoning
         if reasoning is not None:
             body["reasoning"] = reasoning
         return body or None

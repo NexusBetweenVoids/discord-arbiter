@@ -267,8 +267,7 @@ class ArbiterBot(discord.Client):
             api_key=settings.effective_selector_api_key.get_secret_value(),
             model=settings.effective_selector_model,
             timeout=min(settings.selector_timeout_seconds, settings.llm_timeout_seconds),
-            provider_prefs=settings.provider_prefs,
-            reasoning=reasoning,
+            **settings.endpoint_params(settings.effective_selector_base_url),
             client=self.arbiter_llm.client if same_endpoint else None,
             max_retries=0,
             deadline=settings.selector_deadline,
@@ -285,8 +284,9 @@ class ArbiterBot(discord.Client):
                 api_key=settings.effective_fallback_api_key.get_secret_value(),
                 model=settings.llm_fallback_model,
                 timeout=settings.llm_timeout_seconds,
-                provider_prefs=settings.provider_prefs,
-                reasoning=reasoning,
+                **settings.endpoint_params(
+                    settings.effective_fallback_base_url, settings.llm_fallback_reasoning
+                ),
                 client=self.arbiter_llm.client if fb_same else None,
                 max_retries=0,
                 deadline=settings.llm_deadline_seconds or None,
@@ -404,9 +404,15 @@ class ArbiterBot(discord.Client):
         self.spawn(self.warm_up_llm(), "llm-warm-up")
 
     def commands_hash(self) -> str:
-        guild = self.settings.dev_guild_id
-        payload = [c.to_dict(self.tree) for c in self.tree.get_commands()]
-        raw = json.dumps({"guild": guild, "commands": payload}, sort_keys=True, default=str)
+        version, commit = build_info()
+        state = {
+            "application_id": self.application_id,  # another bot token/app: sync again
+            "guild": self.settings.dev_guild_id,
+            "version": version,  # an older/newer build always syncs once
+            "commit": commit,
+            "commands": [c.to_dict(self.tree) for c in self.tree.get_commands()],
+        }
+        raw = json.dumps(state, sort_keys=True, default=str)
         return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
     async def sync_commands(self) -> bool:
@@ -421,7 +427,8 @@ class ArbiterBot(discord.Client):
             prev = None
         now = time.time()
         if (
-            isinstance(prev, dict)
+            not self.settings.force_command_sync
+            and isinstance(prev, dict)
             and prev.get("hash") == digest
             and now - float(prev.get("at", 0)) < COMMAND_SYNC_MAX_AGE
         ):
@@ -1199,7 +1206,8 @@ class ArbiterBot(discord.Client):
         notice_ids = {j.notice_channel_id for j in jobs if j.notice_channel_id}
         if not notice_ids:
             return  # already announced, or a background (startup/thread) import
-        await self.db.clear_import_notice(root_id)  # persist: announce once
+        if not await self.db.clear_import_notice(root_id):  # persist: announce once
+            return  # another announcer (e.g. a resume's sync) claimed it meanwhile
         text = import_notice(total, oldest, self.settings.tz)
         log.info("Import finished for root %s: %d messages", root_id, total)
         ch = self.get_channel(min(notice_ids))

@@ -298,45 +298,52 @@ class ResilientChat:
     ) -> str:
         last: LLMError | None = None
         for client, breaker, is_fallback in self._targets():
+            # Taken in half-open state, this call is the single probe: whatever
+            # happens (incl. cancellation in a retry sleep), the slot is freed.
+            probe = breaker.state == "half-open"
             if not breaker.allow():
                 continue
-            attempt = 0
-            while True:
-                try:
-                    out = await client.complete(
-                        messages,
-                        json_mode=json_mode,
-                        max_tokens=max_tokens,
-                        reasoning_off=reasoning_off,
-                        info=info,
-                    )
-                except LLMError as exc:
-                    attempt += 1
-                    delay = await self._retry_delay(exc, attempt)
-                    if delay is not None:
-                        log.info(
-                            "LLM %s %s: %s; retry %d in %.1fs",
-                            self.name,
-                            client.model,
-                            _reason(exc),
-                            attempt,
-                            delay,
+            try:
+                attempt = 0
+                while True:
+                    try:
+                        out = await client.complete(
+                            messages,
+                            json_mode=json_mode,
+                            max_tokens=max_tokens,
+                            reasoning_off=reasoning_off,
+                            info=info,
                         )
-                        await self.sleep(delay)
-                        continue
-                    if not is_provider_failure(exc):
+                    except LLMError as exc:
+                        attempt += 1
+                        delay = await self._retry_delay(exc, attempt)
+                        if delay is not None:
+                            log.info(
+                                "LLM %s %s: %s; retry %d in %.1fs",
+                                self.name,
+                                client.model,
+                                _reason(exc),
+                                attempt,
+                                delay,
+                            )
+                            await self.sleep(delay)
+                            continue
+                        if not is_provider_failure(exc):
+                            breaker.release()
+                            raise
+                        breaker.record_failure(_reason(exc))
+                        last = exc
+                        break
+                    except BaseException:
                         breaker.release()
                         raise
-                    breaker.record_failure(_reason(exc))
-                    last = exc
-                    break
-                except BaseException:
+                    breaker.record_success()
+                    if is_fallback:
+                        self._note_fallback(_reason(last) if last else "circuit open")
+                    return out
+            finally:
+                if probe:
                     breaker.release()
-                    raise
-                breaker.record_success()
-                if is_fallback:
-                    self._note_fallback(_reason(last) if last else "circuit open")
-                return out
         raise last if last is not None else self._open_error()
 
     async def stream(
@@ -349,61 +356,68 @@ class ResilientChat:
     ) -> AsyncIterator[str]:
         last: LLMError | None = None
         for client, breaker, is_fallback in self._targets():
+            # Taken in half-open state, this call is the single probe: whatever
+            # happens (incl. cancellation in a retry sleep), the slot is freed.
+            probe = breaker.state == "half-open"
             if not breaker.allow():
                 continue
-            attempt = 0
-            while True:
-                yielded = False
-                gen = client.stream(
-                    messages, max_tokens=max_tokens, reasoning_off=reasoning_off, info=info
-                )
-                try:
-                    async for chunk in gen:
+            try:
+                attempt = 0
+                while True:
+                    yielded = False
+                    gen = client.stream(
+                        messages, max_tokens=max_tokens, reasoning_off=reasoning_off, info=info
+                    )
+                    try:
+                        async for chunk in gen:
+                            if not yielded:
+                                yielded = True
+                                breaker.record_success()  # the provider is answering
+                                if is_fallback:
+                                    self._note_fallback(_reason(last) if last else "circuit open")
+                            yield chunk
+                    except LLMError as exc:
+                        if yielded:
+                            # Mid-stream: the consumer already has part of the answer, so neither
+                            # a retry nor the fallback can continue it transparently.
+                            if is_provider_failure(exc):
+                                breaker.record_failure(_reason(exc))
+                            raise
+                        attempt += 1
+                        delay = await self._retry_delay(exc, attempt)
+                        if delay is not None:
+                            log.info(
+                                "LLM %s %s: %s; retry %d in %.1fs",
+                                self.name,
+                                client.model,
+                                _reason(exc),
+                                attempt,
+                                delay,
+                            )
+                            await self.sleep(delay)
+                            continue
+                        if not is_provider_failure(exc):
+                            breaker.release()
+                            raise
+                        breaker.record_failure(_reason(exc))
+                        last = exc
+                        break
+                    except BaseException:
                         if not yielded:
-                            yielded = True
-                            breaker.record_success()  # the provider is answering
-                            if is_fallback:
-                                self._note_fallback(_reason(last) if last else "circuit open")
-                        yield chunk
-                except LLMError as exc:
-                    if yielded:
-                        # Mid-stream: the consumer already has part of the answer, so neither
-                        # a retry nor the fallback can continue it transparently.
-                        if is_provider_failure(exc):
-                            breaker.record_failure(_reason(exc))
+                            breaker.release()
                         raise
-                    attempt += 1
-                    delay = await self._retry_delay(exc, attempt)
-                    if delay is not None:
-                        log.info(
-                            "LLM %s %s: %s; retry %d in %.1fs",
-                            self.name,
-                            client.model,
-                            _reason(exc),
-                            attempt,
-                            delay,
-                        )
-                        await self.sleep(delay)
-                        continue
-                    if not is_provider_failure(exc):
-                        breaker.release()
-                        raise
-                    breaker.record_failure(_reason(exc))
-                    last = exc
-                    break
-                except BaseException:
+                    finally:
+                        aclose = getattr(gen, "aclose", None)
+                        if aclose is not None:
+                            await aclose()
                     if not yielded:
-                        breaker.release()
-                    raise
-                finally:
-                    aclose = getattr(gen, "aclose", None)
-                    if aclose is not None:
-                        await aclose()
-                if not yielded:
-                    breaker.record_success()  # an empty but successful reply
-                    if is_fallback:
-                        self._note_fallback(_reason(last) if last else "circuit open")
-                return
+                        breaker.record_success()  # an empty but successful reply
+                        if is_fallback:
+                            self._note_fallback(_reason(last) if last else "circuit open")
+                    return
+            finally:
+                if probe:
+                    breaker.release()
         raise last if last is not None else self._open_error()
 
     # ----------------------------------------------------------------- status

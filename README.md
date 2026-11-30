@@ -143,7 +143,10 @@ Every external call is bounded; failures end in one line for the user, never a h
   fails provider-side (5xx, 429, 404, timeouts, unreachable, garbage) before streaming anything —
   never for request/config errors (400/401/403/413). Logged as WARNING and shown in
   `/arbiter status` (`fallback \`model\` used N× (last … ago)`) for 24 h. The selector keeps its
-  own fallback (recent window / keyword search).
+  own fallback (recent window / keyword search). OpenRouter-only request parameters (the
+  `provider` routing object, `reasoning`) go to `LLM_BASE_URL` and other OpenRouter URLs only:
+  a fallback or selector on another endpoint gets neither, unless `LLM_FALLBACK_REASONING` is
+  set for the fallback.
 - **Circuit breaker.** `LLM_BREAKER_THRESHOLD` (5) consecutive provider failures within
   `LLM_BREAKER_WINDOW_SECONDS` (120) open the circuit: summons fail fast with "⚠️ The AI
   provider is failing right now — try again in a minute." (or go straight to the fallback) for
@@ -165,10 +168,12 @@ Every external call is bounded; failures end in one line for the user, never a h
   backoff (2 s … 5 min). All are cancelled cleanly on shutdown.
 - **Reconnects.** `on_ready` and `on_resumed` run the gap-fill pass single-flight (a reconnect
   during a pass queues exactly one more); gap-fill is idempotent (`INSERT OR IGNORE`).
-- **Crash loops.** Slash commands are re-registered only when they changed (or once a day) and
-  a failed sync no longer stops startup. After 3 unclean exits within 15 min the bot waits
-  30 s, 60 s … 5 min before logging in to Discord again (protects the daily IDENTIFY budget;
-  SIGTERM still stops it at once). Docker's restart backoff applies on top.
+- **Crash loops.** Slash commands are re-registered only when they, the application id or the
+  build changed (or once a day; `FORCE_COMMAND_SYNC=true` on every start), and a failed sync
+  no longer stops startup. After 3 unclean exits within 15 min the bot waits 30 s, 60 s … 5 min
+  before logging in to Discord again (protects the daily IDENTIFY budget; SIGTERM still stops
+  it at once). A clean stop (e.g. a deploy) clears that history. Docker's restart backoff
+  applies on top.
 - **Memory.** All in-memory maps are bounded: per-channel locks are dropped when idle,
   cooldown stamps are pruned, pending clarifications are capped at 1000, follow-up/hint/
   deleted-id memories at 10 000.
@@ -234,8 +239,9 @@ writable by uid 10001. Every backup is an online SQLite copy written to a temp f
 with `PRAGMA integrity_check`, fsynced and then renamed into place, so every `*.sqlite3` there is
 a complete, verified, single-file database (no `-wal`/`-shm` needed).
 Backups and the instance lock are owner-only (files 600, `backups/` 700); on startup the bot
-also tightens older backups (from before round 10) in `backups/` and `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/`
-(best effort).
+also tightens older backups (from before round 10) in `backups/` (before connecting) and in
+`$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` (in the background, given up after 30 s so a stuck NAS
+can't block startup); best effort, logged only when a mode changed.
 
 - `arbiter-<UTC stamp>.sqlite3`: nightly at 03:00 UTC, plus on startup when the newest one is
   older than 24 h (missed night). Only the newest `BACKUP_KEEP` (7) are kept.

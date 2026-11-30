@@ -52,11 +52,17 @@ class Settings(BaseSettings):
     llm_fallback_model: str | None = None
     llm_fallback_base_url: str | None = None
     llm_fallback_api_key: SecretStr | None = None
+    # Reasoning control for the fallback (same values as LLM_REASONING). Empty = inherit
+    # LLM_REASONING when the fallback is on LLM_BASE_URL or another OpenRouter URL, else none.
+    llm_fallback_reasoning: str | None = None
     # Circuit breaker: this many consecutive provider failures within the window make calls
     # fail fast for the cool-off (0 disables it).
     llm_breaker_threshold: int = 5
     llm_breaker_window_seconds: float = 120
     llm_breaker_cooldown_seconds: float = 60
+    # Re-register slash commands on every start (normally only when they or the build changed,
+    # or once a day).
+    force_command_sync: bool = False
     # Startup database check: quick (PRAGMA quick_check, default), full (integrity_check), off.
     db_startup_check: str = "quick"
 
@@ -108,6 +114,7 @@ class Settings(BaseSettings):
         "llm_fallback_model",
         "llm_fallback_base_url",
         "llm_fallback_api_key",
+        "llm_fallback_reasoning",
         mode="before",
     )
     @classmethod
@@ -141,6 +148,13 @@ class Settings(BaseSettings):
     def _positive_seconds(cls, v: float) -> float:
         if v <= 0:
             raise ValueError("must be > 0")
+        return v
+
+    @field_validator("force_command_sync", mode="before")
+    @classmethod
+    def _empty_force_is_false(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return False
         return v
 
     @field_validator("db_startup_check", mode="before")
@@ -225,6 +239,26 @@ class Settings(BaseSettings):
     def effective_fallback_api_key(self) -> SecretStr:
         return self.llm_fallback_api_key or self.llm_api_key
 
+    def endpoint_params(
+        self, base_url: str, reasoning_override: str | None = None
+    ) -> dict[str, Any]:
+        """LLMClient kwargs for a client on ``base_url``. OpenRouter's ``provider`` routing
+        object and ``reasoning`` parameter go to LLM_BASE_URL (configured for it) and to
+        OpenRouter URLs; another endpoint gets neither (it may reject unknown parameters)
+        unless a reasoning value is set for it explicitly."""
+        from arbiter.llm import reasoning_param
+
+        native = base_url == self.llm_base_url or is_openrouter(base_url)
+        if reasoning_override is not None:
+            reasoning = reasoning_param(reasoning_override)
+        else:
+            reasoning = self.reasoning if native else None
+        return {
+            "provider_prefs": self.provider_prefs if native else {},
+            "reasoning": reasoning,
+            "reasoning_control": native or reasoning_override is not None,
+        }
+
     @property
     def selector_deadline(self) -> float:
         """The selector falls back to the recent window, so it gets a short hard deadline:
@@ -232,12 +266,13 @@ class Settings(BaseSettings):
         d = max(30.0, 3 * self.selector_timeout_seconds)
         return min(d, self.llm_deadline_seconds) if self.llm_deadline_seconds else d
 
-    @field_validator("llm_reasoning")
+    @field_validator("llm_reasoning", "llm_fallback_reasoning")
     @classmethod
-    def _valid_reasoning(cls, v: str) -> str:
+    def _valid_reasoning(cls, v: str | None) -> str | None:
         from arbiter.llm import reasoning_param
 
-        reasoning_param(v)  # raises ValueError on garbage
+        if v is not None:
+            reasoning_param(v)  # raises ValueError on garbage
         return v
 
     @property
@@ -269,6 +304,13 @@ class Settings(BaseSettings):
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
         return frozenset(int(x) for x in self.trusted_bot_ids.split(",") if x.strip())
+
+
+def is_openrouter(base_url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def validate_instance(v: Any) -> str:
