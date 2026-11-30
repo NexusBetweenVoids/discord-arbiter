@@ -26,6 +26,8 @@ class Settings(BaseSettings):
 
     discord_token: SecretStr
     dev_guild_id: int | None = None
+    # One short welcome per guild (on join, or on its first /watch) — see arbiter.welcome.
+    welcome_message: bool = False
 
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_api_key: SecretStr

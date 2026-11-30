@@ -49,6 +49,7 @@
  "VERDICTS_ON_OK": "✅ Verdicts are on in this channel.",
  "WATCH_FORUM_POST_TITLE": "Arbiter is logging this forum",
  "WATCH_NOTICE": "👁️ Arbiter is now logging this channel and its threads. Being here means consent to being logged and judged — summon me with @Arbiter or /ask.",
+ "WELCOME": "👋 I'm Arbiter. I store the messages of channels an admin has `/watch`ed (kept indefinitely) so I can settle arguments when asked.\nSummon me with @Arbiter (e.g. reply to a message with “@Arbiter who's right?”) or `/ask who's right?` · `/tldr` · `/summarize` · `/recall what did we decide in May?` · `/appeal`.\nAdmins (Manage Server) can stop me answering with `/arbiter pause`; `/unwatch` stops logging a channel.",
  "alias_ignored_ok()": "✅ “lol” will never be treated as a nickname.",
  "alias_is_member_name()": "⚠️ “Bob” is another member's name, so it can't be an alias — verdicts and /recall would mix the two people up.",
  "alias_limit()": "⚠️ A member can have at most 10 manual aliases — remove one first.",

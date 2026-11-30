@@ -14,6 +14,7 @@ import discord
 from discord import app_commands
 
 from arbiter import messages as msg
+from arbiter import welcome
 from arbiter.aliases import format_alias_list
 from arbiter.db import ImportJob, WatchedChannel
 from arbiter.limits import Ticket, refusal_reason
@@ -537,8 +538,11 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if notice_id is None:
             await answer(interaction, msg.cant_post(channel_label(target)))
             return
+        first = await welcome.guild_never_watched(bot.db, interaction.guild.id)
         await bot.watch(target, interaction.user.id, notice_channel_id=notice_id)
         await answer(interaction, msg.watch_started(channel_label(target)))
+        # Opt-in one-time welcome (WELCOME_MESSAGE), after the admin got their answer.
+        await welcome.after_watch(bot, target, notice_id, first=first)
 
     @tree.command(name="unwatch", description="Stop logging this channel (stored data is kept)")
     @app_commands.guild_only()
