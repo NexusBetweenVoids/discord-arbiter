@@ -109,6 +109,8 @@ class Settings(BaseSettings):
     arbiter_instance: str = "arbiter"
     # Upper bound for `/arbiter cap <value>` (per-guild daily summon cap).
     guild_daily_cap_max: int = 1000
+    # /record and /leaderboard for guilds that never ran `/arbiter ledger on|off`.
+    ledger_default_enabled: bool = False
 
     @field_validator(
         "dev_guild_id",

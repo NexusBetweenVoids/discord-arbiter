@@ -19,7 +19,7 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, logs, maintenance, telemetry
+from arbiter import backup, commands, ledger, logs, maintenance, telemetry
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
 from arbiter.config import Settings, build_info, is_openrouter
@@ -249,6 +249,7 @@ class ArbiterBot(discord.Client):
         self.started_at = time.time()
         self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
         commands.register(self)
+        ledger.register(self)  # /record, /leaderboard, /arbiter ledger (feature/ledger)
 
     # ------------------------------------------------------------------ tasks
     def spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
