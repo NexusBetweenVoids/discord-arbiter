@@ -219,7 +219,7 @@ async def test_record_and_leaderboard_after_real_verdict_and_appeal(bot):  # noq
 
     appeal = FakeInteraction(user_id=BOB)
     await cmd(bot, "appeal").callback(appeal, argument="soggy")
-    assert appeal.edits[-1].startswith("⚖️ Final ruling")
+    assert appeal.edits[-1].split("\n\n", 1)[1].startswith("⚖️ Final ruling")
 
     it = FakeInteraction(user_id=BOB)
     await cmd(bot, "record").callback(it, user=None, private=False)

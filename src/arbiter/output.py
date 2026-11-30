@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import discord
 
 from arbiter.prompts import strip_invisible
+from arbiter.trailer import split_trailer
 
 # Nothing the bot sends may ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -182,3 +183,28 @@ def strip_internal_ids(text: str, ids: set[str]) -> str:
 
 def one_line(text: str, max_chars: int = 200) -> str:
     return filter_output(text, Limits(1, max_chars))
+
+
+# Longest appeal argument: the /appeal option and the Appeal pop-up both allow this much.
+APPEAL_ARGUMENT_CHARS = 500
+# Longest display name shown in a public line.
+NAME_CHARS = 40
+# Line breaks of any kind fold to a space (the quote stays one line); remaining control
+# characters, soft hyphens and blank-looking fillers go (a name of only fillers is empty).
+_PUBLIC_BREAKS = re.compile(r"[\r\n\v\f\x1c-\x1e\x85  ]+")
+_PUBLIC_BLANKS = re.compile(r"[\x00-\x08\x0e-\x1b\x7f\xadᅟᅠㅤﾠ⠀]")
+
+
+def public_user_text(text: str, max_chars: int) -> str:
+    """User-written text (an appeal argument, a display name) quoted in a public bot message.
+
+    Same filter as model output — invisible characters, user/role/channel mentions,
+    @everyone/@here, links, invites and headings go — folded onto one line, with any
+    trailer-shaped JSON (``{"ids"…``) cut out and markdown escaped, so it can't ping anyone,
+    restyle or break out of the bot's own formatting. The result may be empty."""
+    t = _PUBLIC_BLANKS.sub("", _PUBLIC_BREAKS.sub(" ", strip_invisible(text)))
+    t = split_trailer(t)[1]
+    t = filter_output(t, Limits(1, max_chars))
+    # Filtering can join fragments into a new trailer opener: cut once more.
+    t = split_trailer(t)[1]
+    return discord.utils.escape_markdown(t).strip()

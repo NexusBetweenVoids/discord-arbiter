@@ -30,7 +30,7 @@ from arbiter import messages as msg
 from arbiter import verdict_extras
 from arbiter.commands import can_read_history, reply_private
 from arbiter.limits import Ticket, refusal_reason
-from arbiter.output import NO_MENTIONS
+from arbiter.output import APPEAL_ARGUMENT_CHARS, NO_MENTIONS
 
 if TYPE_CHECKING:
     from arbiter.bot import ArbiterBot
@@ -188,7 +188,7 @@ class AppealModal(discord.ui.Modal, title=msg.APPEAL_MODAL_TITLE):
         label=msg.APPEAL_MODAL_LABEL,
         style=discord.TextStyle.paragraph,
         required=False,
-        max_length=500,
+        max_length=APPEAL_ARGUMENT_CHARS,
     )
 
     def __init__(self, bot: ArbiterBot, verdict_id: int) -> None:
@@ -209,7 +209,8 @@ async def submit_appeal(
     bot: ArbiterBot, interaction: discord.Interaction, verdict_id: int, argument: str
 ) -> None:
     """Same gate as /appeal (watched, Read Message History, paused, daily cap; cooldown-exempt),
-    then the existing appeal pipeline for this verdict, delivered as a public reply."""
+    then the existing appeal pipeline for this verdict: the argument and the ruling are public,
+    refusals private."""
     await interaction.response.defer(thinking=True)
     ch = interaction.channel
     gid, cid = interaction.guild_id or 0, interaction.channel_id or 0

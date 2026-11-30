@@ -44,7 +44,7 @@ from arbiter.ingest import (
 )
 from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
 from arbiter.llm import LLMClient
-from arbiter.output import NO_MENTIONS
+from arbiter.output import APPEAL_ARGUMENT_CHARS, NAME_CHARS, NO_MENTIONS, public_user_text
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
 from arbiter.progress import (
     EDIT_MIN_INTERVAL,
@@ -1017,10 +1017,21 @@ class ArbiterBot(discord.Client):
         verdict_id: int | None = None,
     ) -> None:
         """/appeal (the channel's last verdict) or, with ``verdict_id``, a verdict's Appeal
-        button (VERDICT_BUTTONS)."""
+        button (VERDICT_BUTTONS).
+
+        Public: once admitted, the appeal's message shows who appealed and their (filtered)
+        argument above the progress and the final ruling, so the channel sees both. Refusals
+        stay private and never show the argument; an error after admission (no ruling) deletes
+        the public message and answers privately, and the party keeps their appeal. The quote
+        is the filtered argument; the AI gets the original as untrusted data."""
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
-        progress = InteractionProgress(interaction)
+        display = getattr(interaction.user, "display_name", interaction.user.name)
+        header = msg.appeal_statement(
+            public_user_text(display, NAME_CHARS),
+            public_user_text(argument, APPEAL_ARGUMENT_CHARS),
+        )
+        progress = InteractionProgress(interaction, header=header)
         with (
             self._tracking_summon(),
             telemetry.summon("appeal", interaction.guild_id, interaction.channel_id) as ev,
@@ -1033,7 +1044,7 @@ class ArbiterBot(discord.Client):
                         interaction.guild_id,
                         interaction.channel_id,
                         interaction.user.id,
-                        getattr(interaction.user, "display_name", interaction.user.name),
+                        display,
                         argument,
                         progress,
                         verdict_id=verdict_id,

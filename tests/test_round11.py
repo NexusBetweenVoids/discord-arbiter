@@ -43,6 +43,12 @@ def test_every_message_follows_the_voice(key):
     text = messages.catalogue()[key]
     if key in ("HELP", "WELCOME"):  # multi-line by design; checked in their own tests
         return
+    if key.startswith("appeal_statement"):
+        # Two lines by design: who appealed, then their argument as a quote.
+        head, quote = text.split("\n")
+        assert head.startswith("⚖️ **") and head.endswith("** appeals:")
+        assert quote.startswith("> ") and "<@" not in text and "@everyone" not in text
+        return
     assert "\n" not in text, "one line"
     assert len(text) <= 200
     assert "<@" not in text and "@everyone" not in text and "@here" not in text

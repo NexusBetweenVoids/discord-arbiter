@@ -138,7 +138,7 @@ Input: selected messages (chronological, resolved names, confirmed aliases), the
 - Asked to judge a single person/claim with no counterparty ("rate X", "is X right?") → the arbiter **constructs the strongest counter-arguments itself** and judges the person against those (still picks a winner: the person or "the counter-argument").
 - Factual question → direct answer, no winner.
 - **Verdict cache:** same channel + same selected message set within 10 min → returns the cached verdict marked "(already ruled)". No re-rolls.
-- **Appeal:** `/appeal` by a party re-judges with the appellant's argument added; max one per party per verdict; outcome is final and may flip the result.
+- **Appeal:** `/appeal` (or the verdict's Appeal button) by a party re-judges with the appellant's argument added; max one per party per verdict; outcome is final and may flip the result. **Public:** the appeal's message shows `⚖️ **<name>** appeals:` with the argument quoted (output-filtered, one line, ≤ 500 chars, no mentions), then the final ruling; refusals and errors stay private and never show the argument.
 - Verdict + quoted text are snapshotted at verdict time; later edits don't re-trigger judgement.
 
 ### 4.5 Unclear summons
