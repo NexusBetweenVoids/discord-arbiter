@@ -27,9 +27,8 @@ log = logging.getLogger(__name__)
 
 AUTOCOMPLETE_TIMEOUT = 2.0
 
-# Kept for callers/tests that import them from here; the wording lives in arbiter.messages.
+# Kept for tests that import it from here; the wording lives in arbiter.messages.
 WATCH_NOTICE = msg.WATCH_NOTICE
-UNWATCH_NOTICE = msg.UNWATCH_NOTICE
 
 
 # ---------------------------------------------------------------------------
