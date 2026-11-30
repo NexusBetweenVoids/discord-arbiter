@@ -200,7 +200,17 @@ def test_standalone_questions_are_general(text):
         "is that a real thing?",
         "what did kim mean?",
         "how old is <@123>?",
-        "what do you think about the chat?",
+        "what was the link?",
+        "who posted the video?",
+        "who brought up the movie first?",
+        "can you explain the joke?",
+        "what's the plan for tonight?",
+        "what time is the meeting tomorrow?",
+        "what was my score?",
+        "did you see the clip?",
+        "what was the answer to the quiz?",
+        "when is the raid?",
+        "where are you from?",
     ],
 )
 def test_questions_about_the_chat_are_chat(text):
@@ -233,6 +243,9 @@ def test_replying_to_a_message_makes_it_a_chat_question():
         "what did I miss?",
         "what's going on?",
         "what happened here?",
+        "what do you think about the chat?",
+        "is that true?",
+        "thoughts on what he said?",
     ],
 )
 def test_verdicts_and_vague_summons_keep_the_normal_path(text):
@@ -265,3 +278,24 @@ async def test_weather_question_after_a_large_backfill(db, clock):
     assert ev.kind == "question" and ev.scope == "general" and ev.path == "skip"
     assert ev.window_msgs == len(sent) and rec.statuses[0] == f"🔍 Reading {len(sent)} messages…"
     assert not any("old " in s for s in sent)
+
+
+async def test_chat_question_is_answered_not_ruled(db, clock):
+    """A chat question skips the selector, so it must not turn into a verdict on a slice."""
+    await seed_busy(db)
+    arb = FakeLLM([json.dumps({"kind": "verdict", "winner": "Kim"}) + "\n⚖️ Kim wins."])
+    p = make(db, clock, FakeLLM(), arb)
+    r = await p.run(req("what did Kim say earlier?"), Rec())
+    assert r.kind == "answer" and r.verdict_id is None
+    assert "Answer the summoner's question" in arb.calls[-1]["messages"][0]["content"]
+
+
+def test_cap_tokens_keeps_the_pinned_dispute_first():
+    from arbiter.pipeline import cap_tokens
+
+    dispute = [msg("x" * 400, author=1, t=NOW - 900 + i, id=900 + i) for i in range(3)]
+    later = [msg("y" * 400, author=2, t=NOW - 100 + i, id=950 + i) for i in range(10)]
+    out = cap_tokens(dispute + later, 500, keep_first={m.id for m in dispute})
+    assert [m.id for m in out[:3]] == [900, 901, 902] and len(out) == 4
+    assert out[-1].id == 959  # then the newest reply that fits
+    assert cap_tokens(later, 10_000) == later

@@ -689,6 +689,7 @@ class Pipeline:
                 max_msgs=self.cfg.question_max_msgs,
                 max_tokens=self.cfg.question_max_tokens,
             )
+            mode = "question"  # judgement wording never gets here (question_scope -> None)
         ev.scope = scope or "window"
 
         await progress.status(msg.reading(len(window)))
@@ -812,9 +813,17 @@ class Pipeline:
 
         if follow_up_question and mode in ("auto", "verdict"):
             mode = "question"
+            if not pinned:  # the selector picked from the window: cap it like any question
+                selected = recent_slice(
+                    selected,
+                    max_msgs=self.cfg.question_max_msgs,
+                    max_tokens=self.cfg.question_max_tokens,
+                )
         # Hard ceiling for every kind (verdict, summary, tldr, re-judge): MAX_CONTEXT_TOKENS.
-        # The window already respects it; a re-judge adds the verdict's older messages.
-        selected = trim_to_budget(list(reversed(selected)), self.cfg.max_context_tokens)
+        # The window already respects it; a re-judge adds the verdict's older messages, which
+        # are kept first (later replies are what gets cut).
+        keep_first = {m.id for m in prev_msgs} if pinned else set[int]()
+        selected = cap_tokens(selected, self.cfg.max_context_tokens, keep_first=keep_first)
         ev.context_msgs = len(selected)
         ev.kind = (
             "follow-up"
@@ -935,8 +944,8 @@ class Pipeline:
             )
 
         kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
-        if kind in HEADER_LIMIT_KINDS:
-            kind = "answer"
+        if kind in HEADER_LIMIT_KINDS or (kind == "verdict" and mode == "question"):
+            kind = "answer"  # question mode never stores a verdict, whatever the header says
         if kind == "clarify":
             if req.clarified:
                 kind = "answer"
@@ -1307,6 +1316,26 @@ class Pipeline:
 
 
 # ---------------------------------------------------------------------------
+def cap_tokens(
+    msgs: Sequence[StoredMessage],
+    budget: int,
+    *,
+    keep_first: set[int] | frozenset[int] = frozenset(),
+) -> list[StoredMessage]:
+    """Chronological ``msgs`` within ``budget`` tokens: messages in ``keep_first`` are kept
+    before any other, then the newest of the rest; the result stays chronological."""
+    if sum(message_tokens(m) for m in msgs) <= budget:
+        return list(msgs)
+    first = [m for m in msgs if m.id in keep_first]
+    rest = [m for m in msgs if m.id not in keep_first]
+    kept = trim_to_budget(list(reversed(first)), budget) if first else []
+    left = budget - sum(message_tokens(m) for m in kept)
+    if left > 0 and rest:
+        kept += [m for m in trim_to_budget(list(reversed(rest)), left) if message_tokens(m) <= left]
+    ids = {m.id for m in kept}
+    return [m for m in msgs if m.id in ids]
+
+
 def continue_dispute(
     base: Sequence[StoredMessage], window: Sequence[StoredMessage], *, after: float
 ) -> list[StoredMessage]:

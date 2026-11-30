@@ -102,7 +102,9 @@ def recent_slice(
 #   "general": a standalone question ("what's the capital of France?") -> a tiny tone slice;
 #   "chat":    a question that refers to the conversation -> a bounded recent slice;
 #   None:      anything else (verdicts, vague or bare summons) -> the normal selector path.
-# It errs towards "chat"/None: a false "general" would answer without the context it needed.
+# It errs towards "chat"/None: a false "general" would answer without the context it needed,
+# while a false "chat" only costs the bounded slice. Past-tense auxiliaries (was, did …),
+# I/me/you and chat things (link, video, plan …) all count as references to the chat.
 Scope = Literal["general", "chat"]
 
 _WORD = re.compile(r"[a-z0-9]+")
@@ -116,7 +118,7 @@ _VERDICT_WORDS = frozenset(
     """right wrong correct incorrect judge judging judgement judgment rule ruling rules settle
     verdict won win wins winner winning lose loses lost loser argument arguing argue argued
     debate debating fight fighting dispute side sides fault agree agrees disagree disagrees
-    better worse best worst vs versus""".split()
+    better worse best worst vs versus true false think thoughts opinion""".split()
 )
 # Catch-up questions ("what did I miss?", "what's going on?") are summaries in disguise.
 _CATCHUP_WORDS = frozenset("miss missed happen happened happening going catch news".split())
@@ -126,8 +128,13 @@ _CHAT_WORDS = frozenset(
     earlier before previous previously recent recently last said say says saying mean meant
     means chat conversation convo thread discussion discussing discussed talking talked talk
     here we us our ours guys everyone anyone someone somebody anybody everybody people yall
-    think thoughts opinion lol message messages""".split()
+    lol message messages i me my mine you your yours posted post sent send shared share
+    mentioned brought asked linked pinged link links video clip pic pics picture image meme
+    joke plan plans poll vote score game match meeting raid stream tonight tomorrow yesterday
+    was were did had""".split()
 )
+# "can you explain …" is a request to the bot, not a reference to someone in the chat.
+_TO_THE_BOT = re.compile(r"\b(?:can|could|would|will|do)\s+you\b")
 _DISCORD_REF = re.compile(r"<[@#][!&]?\d+>")
 _MIN_GENERAL_WORDS = 3
 
@@ -150,7 +157,8 @@ def question_scope(
     named = sum(1 for names in people if any(_names_in(t, n) for n in names))
     if named >= 2:
         return None  # "Kim or Bob?": two people side by side reads as a dispute
-    if replying or named or _DISCORD_REF.search(text) or _CHAT_WORDS.intersection(words):
+    chat_words = _WORD.findall(_TO_THE_BOT.sub(" ", t))
+    if replying or named or _DISCORD_REF.search(text) or _CHAT_WORDS.intersection(chat_words):
         return "chat"
     return "general"
 

@@ -21,7 +21,7 @@ merge dates (UTC).
   the weather like in Amsterdam today?") gets only the newest `QUESTION_TONE_MSGS` (10)
   messages and no selector call; a question that refers to the chat (pronouns, "above",
   "said", a member's name, a mention, a reply) gets the newest `QUESTION_MAX_MSGS` (100) /
-  `QUESTION_MAX_TOKENS` (8000). Verdict/comparison wording, catch-up questions ("what did I
+  `QUESTION_MAX_TOKENS` (8000) and is answered in question mode (never a stored verdict). Verdict/comparison wording, catch-up questions ("what did I
   miss?"), recall/re-judge phrasing and vague summons keep the normal path, where a selector
   intent of `question` is capped the same way (tone slice when it named nothing), the
   selector-failure fallback is limited by `SELECTOR_SKIP_MESSAGES` as well as tokens, and every
@@ -34,6 +34,8 @@ merge dates (UTC).
   `fallback`) and `context_msgs=` (chat messages sent to the arbiter). No content.
 - Daily rollups count `unpriced_calls` (LLM calls without a known cost); rollups older than
   400 days are folded into a carry-over row instead of being dropped, so all-time spend is kept.
+  Rollups written before this release have no `unpriced_calls`, so unpriced calls from before
+  the deploy are not marked `≥`.
 
 #### Changed
 - **`/arbiter status` shows only costs** (owner request): provider and model, its price per
