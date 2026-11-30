@@ -380,10 +380,13 @@ class HistoryImporter:
         on_finished: Callable[[ImportJob], Awaitable[None]] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.time,
+        guild_allowed: Callable[[int], bool] | None = None,
     ) -> None:
         self.db = db
         self.ingestor = ingestor
         self.fetch_page = fetch_page
+        # ALLOWED_GUILD_IDS: jobs of other guilds wait (kept, not run).
+        self.guild_allowed = guild_allowed
         self.cfg = cfg or ImportConfig()
         self.on_finished = on_finished
         self.sleep = sleep
@@ -455,6 +458,8 @@ class HistoryImporter:
         self.next_attempt_at = None
         for job in await self.db.list_import_jobs(unfinished=True):
             if not await self.db.is_watched(job.channel_id):
+                continue
+            if self.guild_allowed is not None and not self.guild_allowed(job.guild_id):
                 continue
             if job.next_attempt_at is not None and job.next_attempt_at > now:
                 self._note_next(job.next_attempt_at)

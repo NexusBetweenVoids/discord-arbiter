@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Pinned exact OpenRouter id (verified against https://openrouter.ai/api/v1/models at build time).
@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     dev_guild_id: int | None = None
     # One short welcome per guild (on join, or on its first /watch) — see arbiter.welcome.
     welcome_message: bool = False
+    # Comma-separated guild (server) ids the bot works in; empty = every guild (arbiter.allowlist).
+    allowed_guild_ids: str = ""
+    # Parsed once at validation (_parse_allowed_guilds); read via allowed_guild_id_set.
+    _allowed_guilds: frozenset[int] = PrivateAttr(default=frozenset())
 
     # openrouter (default): any OpenAI-compatible endpoint at LLM_BASE_URL (arbiter.llm);
     # anthropic: the Anthropic API through the official SDK (arbiter.anthropic_llm).
@@ -330,6 +334,24 @@ class Settings(BaseSettings):
                 raise ValueError("TRUSTED_BOT_IDS must be comma-separated numeric user ids")
         return v
 
+    @field_validator("allowed_guild_ids", mode="before")
+    @classmethod
+    def _valid_allowed_guilds(cls, v: Any) -> Any:
+        if v is None:
+            return ""
+        parts = [p.strip() for p in str(v).split(",")]
+        for part in parts:
+            if part and not re.fullmatch(r"\d{1,20}", part):
+                raise ValueError(
+                    "ALLOWED_GUILD_IDS must be comma-separated numeric guild (server) ids"
+                )
+        return ",".join(p for p in parts if p)
+
+    @model_validator(mode="after")
+    def _parse_allowed_guilds(self) -> Self:
+        self._allowed_guilds = frozenset(int(x) for x in self.allowed_guild_ids.split(",") if x)
+        return self
+
     @field_validator("verdict_buttons_hours", mode="before")
     @classmethod
     def _empty_hours_is_default(cls, v: Any) -> Any:
@@ -460,6 +482,17 @@ class Settings(BaseSettings):
     @property
     def trusted_bot_id_set(self) -> frozenset[int]:
         return frozenset(int(x) for x in self.trusted_bot_ids.split(",") if x.strip())
+
+    @property
+    def allowed_guild_id_set(self) -> frozenset[int]:
+        """ALLOWED_GUILD_IDS; empty = no allowlist (every guild)."""
+        return self._allowed_guilds
+
+    def guild_allowed(self, guild_id: int | None) -> bool:
+        """True when Arbiter may work in ``guild_id`` (None = a DM: allowed only without an
+        allowlist)."""
+        allowed = self._allowed_guilds
+        return not allowed or (guild_id is not None and guild_id in allowed)
 
 
 def is_openrouter(base_url: str) -> bool:

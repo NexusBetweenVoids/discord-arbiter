@@ -125,6 +125,7 @@ exit code 2 and the name of the offending setting (never its value).
 | `DISCORD_TOKEN` | required | Bot token |
 | `DEV_GUILD_ID` | empty | Register slash commands in this server only (instant); empty = global |
 | `WELCOME_MESSAGE` | `false` | Post one ≤ 4-line, ping-free welcome per server (what is stored and for how long, how to summon, `/arbiter pause`): when the bot joins (system channel, else the first channel it can post in) or, failing that, on the server's first `/watch` (in that channel). Remembered in the `meta` table, so never twice |
+| `ALLOWED_GUILD_IDS` | empty | Comma-separated server (guild) ids Arbiter works in; empty = every server. See [Guild allowlist](#guild-allowlist) |
 | `LLM_PROVIDER` | `openrouter` | `openrouter`: any OpenAI-compatible endpoint at `LLM_BASE_URL` (OpenRouter by default). `anthropic`: the Anthropic API directly through the official `anthropic` SDK ([Anthropic provider](#anthropic-provider)); the selector and the fallback model use it too |
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call (`openrouter` only) |
 | `LLM_API_KEY` | empty | Key for `LLM_BASE_URL`; required with `LLM_PROVIDER=openrouter` |
@@ -236,6 +237,22 @@ with OpenRouter; the SDK's own retries are off.
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `LOG_FORMAT` | `text` | `text` or `json` (one object per line) |
 | `TRUSTED_BOT_IDS` | empty | Comma-separated bot user ids treated like humans — only for the integration tester bot |
+
+### Guild allowlist
+
+`ALLOWED_GUILD_IDS=111,222` (comma-separated server ids, spaces allowed; a non-numeric entry
+stops the bot at start with exit code 2) limits Arbiter to those servers. Empty (the default)
+changes nothing. With a list set:
+
+- Messages (mentions, replies, recording), ⚖️ reactions and thread/member events from other
+  servers — and DMs — are ignored. Edits and deletions still reach already stored messages.
+- Slash commands, autocomplete, verdict buttons and the appeal form from other servers (or a
+  DM) only get a private "🔒 Arbiter isn't enabled on this server."
+- Added to another server: logged and the bot leaves it at once (no welcome message).
+- At startup the active list is logged (INFO) and servers the bot is already in but that are
+  not on it are listed as a WARNING — they are **not** left automatically, so a typo can't make
+  the bot kick itself out; remove it there by hand.
+- Background work (startup gap-fill, history import, verdict-button sweep) skips them.
 
 ### Deployment variables
 

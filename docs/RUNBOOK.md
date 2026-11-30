@@ -157,6 +157,7 @@ Set in Dockhand's env editor, then **Deploy** (restart) — see the
 | `EVIDENCE_LINKS` | `false` | Jump link to the deciding message under new verdicts |
 | `REACTION_SUMMON` | `false` | ⚖️ reaction (`REACTION_SUMMON_EMOJI`) summons a judgement; adds the non-privileged reactions intent (no portal change) |
 | `WELCOME_MESSAGE` | `false` | One welcome per server on join or first `/watch` |
+| `ALLOWED_GUILD_IDS` | empty | Only these servers (comma-separated guild ids); empty = every server. Other servers: messages ignored, commands answered privately "not enabled", newly joined ones left. Check the startup log for `ALLOWED_GUILD_IDS active` and a WARNING listing servers the bot is in but that are not on the list (it does **not** leave those: kick it manually) |
 | `PERSONALITY_DEFAULT` | `neutral` | Reply tone (`neutral`, `spicy`, `roast`, `based`) where no admin ran `/arbiter personality`; a server's own choice always wins. `based` may rule on vibes over facts (and says so) |
 | `LEDGER_DEFAULT_ENABLED` | `false` | `/record` + `/leaderboard` where no admin ran `/arbiter ledger on\|off` |
 

@@ -95,7 +95,9 @@ class ReactionSummoner:
         bot = self.bot
         s = bot.settings
         me = bot.user
-        if not s.reaction_summon or payload.guild_id is None or me is None:
+        # Off, a DM, not logged in yet, or a guild outside ALLOWED_GUILD_IDS.
+        guild_id = payload.guild_id
+        if not s.reaction_summon or guild_id is None or me is None or not s.guild_allowed(guild_id):
             return False
         if not emoji_matches(payload.emoji, s.reaction_summon_emoji):
             return False

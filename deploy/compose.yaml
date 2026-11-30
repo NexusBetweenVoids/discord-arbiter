@@ -21,6 +21,8 @@ services:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?set DISCORD_TOKEN}
       DEV_GUILD_ID: ${DEV_GUILD_ID:-}
       WELCOME_MESSAGE: ${WELCOME_MESSAGE:-false}
+      # empty = every server; else comma-separated guild ids (README "Guild allowlist")
+      ALLOWED_GUILD_IDS: ${ALLOWED_GUILD_IDS:-}
       # openrouter (default) needs LLM_API_KEY; anthropic needs ANTHROPIC_API_KEY (the bot
       # exits with code 2 at start when the chosen provider's key is missing).
       LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
