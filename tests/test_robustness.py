@@ -24,12 +24,12 @@ def test_trim_to_sentence_on_the_recorded_fragment():
     cut = lf.reply("truncated_strongest_point")  # ended "…the multiplayer and indie exceptions"
     assert not cut.rstrip().endswith((".", "!", "?"))
     out = trim_to_sentence(cut)
-    assert out.endswith((".", '."', ".”", "?", "!")) or out.endswith("…")
+    assert out.endswith((".", '."', ".”", "?", "!", "…"))
     assert cut.startswith(out.rstrip("…"))
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    ("text", "expected"),
     [
         ("Sol wins. Priya conceded at 15:43 that wait", "Sol wins."),
         ('He said "fine." and then', 'He said "fine."'),
@@ -183,7 +183,7 @@ MULTI = (
 )
 
 
-@pytest.mark.parametrize("text,mode", [("summarize", "ask"), ("", "summary")])
+@pytest.mark.parametrize(("text", "mode"), [("summarize", "ask"), ("", "summary")])
 async def test_summary_covers_every_topic_in_long_window(db, clock, text, mode):
     await lf.seed(db)
     sel = FakeLLM()  # must not be needed
@@ -237,7 +237,7 @@ PLAN = '{"keywords":["lan","location"],"phrases":[],"authors":[]}'
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    ("text", "expected"),
     [
         (FIRST_Q, "first"),
         ("who first said the 9070 XT was better?", "first"),
@@ -323,7 +323,7 @@ from arbiter.pipeline import CLARIFY_DEFAULT, clarify_question  # noqa: E402
 
 
 @pytest.mark.parametrize(
-    "raw,expected",
+    ("raw", "expected"),
     [
         (lf.data()["replies"]["clarify_with_trailing_text"], "🤔 What should I rule on?"),
         ("🤔 Rule on what — pizza or the movie?", "🤔 Rule on what — pizza or the movie?"),

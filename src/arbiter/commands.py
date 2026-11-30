@@ -348,7 +348,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             bot.note_refusal(kind, gid, cid, "no_history")
             await reply_private(interaction, msg.NO_HISTORY, ephemeral=ephemeral)
             return None
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        assert interaction.guild_id is not None  # noqa: S101
+        assert interaction.channel_id is not None  # noqa: S101
         ticket = await bot.gate(
             interaction.guild_id, interaction.channel_id, interaction.user.id, exempt=exempt
         )
@@ -367,7 +368,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             await bot.run_interaction_summon(interaction, req, ticket, ephemeral=ephemeral)
 
     def base_req(interaction: discord.Interaction, text: str, mode: Any, topic: str | None):
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        assert interaction.guild_id is not None  # noqa: S101
+        assert interaction.channel_id is not None  # noqa: S101
         return SummonRequest(
             guild_id=interaction.guild_id,
             channel_id=interaction.channel_id,

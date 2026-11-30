@@ -429,7 +429,7 @@ class HistoryImporter:
             return True
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # isolate: one broken channel must not stop the others
+        except Exception as exc:  # noqa: BLE001 - one broken channel must not stop the others
             nxt = self.clock() + import_backoff(job.failures + 1, self.cfg)
             failures = await self.db.import_failed(job.channel_id, nxt)
             log.warning(

@@ -104,7 +104,7 @@ def req(text="who's right?", **kw):
 
 # ---------------------------------------------------------------- pure helpers
 @pytest.mark.parametrize(
-    "n,tokens,skip",
+    ("n", "tokens", "skip"),
     [
         (100, 10_000, True),  # at both limits -> skipped
         (100, 50_000, False),  # token limit exceeded -> selector runs
@@ -194,7 +194,7 @@ async def test_small_window_skips_selector_and_returns_verdict(db, clock):
     assert "Infer what the summoner wants" in system
     v = await db.last_verdict(CHAN_A)
     assert v.winner == "Kim" and v.parties == [1, 2]
-    assert [s["text"] for s in v.snapshot][0] == "pineapple on pizza is great"
+    assert next(s["text"] for s in v.snapshot) == "pineapple on pizza is great"
 
 
 async def test_answer_has_no_winner_and_no_verdict_record(db, clock):
@@ -627,7 +627,7 @@ def _long_lines(n=8):
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    ("text", "expected"),
     [
         ("tldr", "tldr"),
         ("TL;DR please", "tldr"),
@@ -703,7 +703,7 @@ async def test_selector_failure_falls_back_to_keyword_mode(db, clock):
     assert r.text.count("\n") <= 4 and len(r.text) <= 600
 
 
-@pytest.mark.parametrize("mode,lines,chars", [("tldr", 1, 200), ("summary", 5, 600)])
+@pytest.mark.parametrize(("mode", "lines", "chars"), [("tldr", 1, 200), ("summary", 5, 600)])
 @pytest.mark.parametrize("header_kind", ["answer", "verdict", "summary", "tldr"])
 async def test_slash_commands_enforce_caps(db, clock, mode, lines, chars, header_kind):
     await seed_dispute(db)

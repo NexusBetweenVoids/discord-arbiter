@@ -18,13 +18,13 @@ LONG_ANSWER = "\n".join(f"line {i}: " + "x" * 200 for i in range(6))
 
 
 async def _verdict_count(db) -> int:
-    rows = await db._fetchall("SELECT COUNT(*) AS n FROM verdicts")  # noqa: SLF001
+    rows = await db._fetchall("SELECT COUNT(*) AS n FROM verdicts")
     return rows[0]["n"]
 
 
 # ---------------------------------------------------------------- 1. follow-ups vs cache
 @pytest.mark.parametrize(
-    "text,expected",
+    ("text", "expected"),
     [
         (STRONGEST, False),
         ("why?", False),
@@ -198,9 +198,9 @@ def test_latest_bursts_gap_and_minimum():
     assert latest_bursts([], gap_seconds=1, min_messages=1) == []
 
 
-@pytest.mark.parametrize("text,mode", [("summarize", "ask"), ("", "summary"), ("tldr", "ask")])
+@pytest.mark.parametrize(("text", "mode"), [("summarize", "ask"), ("", "summary"), ("tldr", "ask")])
 async def test_summary_ignores_morning_filler(db, clock, text, mode):
-    msgs, morning = await _seed_with_morning(db)
+    msgs, _morning = await _seed_with_morning(db)
     arb = FakeLLM([answer_reply("📝 GPU: Priya won; LAN: hall booked; Elden Ring: Sol won.")])
     sel = FakeLLM()
     r = await make(db, clock, sel, arb).run(req(text, mode=mode), Rec())
@@ -210,7 +210,7 @@ async def test_summary_ignores_morning_filler(db, clock, text, mode):
 
 
 async def test_selector_summary_intent_uses_latest_conversation(db, clock):
-    msgs, morning = await _seed_with_morning(db)
+    msgs, _morning = await _seed_with_morning(db)
     sel = FakeLLM([_sel(["1", "2"], intent="summary")])
     arb = FakeLLM([answer_reply("GPU, LAN and Elden Ring.")])
     r = await make(db, clock, sel, arb).run(req("what did I miss?"), Rec())
@@ -219,7 +219,7 @@ async def test_selector_summary_intent_uses_latest_conversation(db, clock):
 
 
 async def test_summary_with_topic_searches_full_window(db, clock):
-    msgs, morning = await _seed_with_morning(db)
+    _msgs, morning = await _seed_with_morning(db)
     sel = FakeLLM([_sel(["1", "2", "3"], intent="summary")])  # morning ids are 1..150
     arb = FakeLLM([answer_reply("Commute: all agreed it was bad.")])
     r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="commute"), Rec())

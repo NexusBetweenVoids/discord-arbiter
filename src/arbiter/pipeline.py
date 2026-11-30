@@ -287,7 +287,7 @@ class Pipeline:
             names[uid] = display or username or names.get(uid, "unknown")
         return names
 
-    async def _generate(
+    async def _generate(  # noqa: C901 - stream, header hook, trailer and retry in one loop
         self,
         system: str,
         user: str,
@@ -588,7 +588,7 @@ class Pipeline:
             ev.error(exc.kind)
             return PipelineResult(exc.user_message, "error")
 
-    async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:
+    async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:  # noqa: C901
         ev = telemetry.current()
         watched = await self.db.get_watched(req.channel_id)
         verdicts_enabled = watched.verdicts_enabled if watched else True

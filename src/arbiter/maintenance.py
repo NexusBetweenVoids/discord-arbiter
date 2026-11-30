@@ -235,7 +235,7 @@ async def run_maintenance(
         await db.set_meta(META_LAST, result.to_json())
         if do_fts and result.fts_steps and result.ok:
             await db.set_meta(META_FTS_LAST, f"{now:.0f}")
-    except Exception:  # noqa: BLE001 - recording must not mask the result
+    except Exception:  # recording must not mask the result
         log.exception("could not record maintenance result")
     return result
 

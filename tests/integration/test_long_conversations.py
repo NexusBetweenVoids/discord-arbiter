@@ -281,7 +281,7 @@ def minutes_apart(a: str, b: str) -> int:
 
 
 def matches(pattern: str, text: str) -> bool:
-    return re.search(pattern, text, re.I) is not None
+    return re.search(pattern, text, re.IGNORECASE) is not None
 
 
 # Words only one context's conversation uses (for the rapid-fire grounding check).
@@ -364,7 +364,7 @@ def test_e_recall_first_lan_location(drv, db, long_ctx, record) -> None:
     first = next(
         e
         for e in ctx.events
-        if e.get("tag") == "lan" and re.search(r"garage|hall|basement", e["content"], re.I)
+        if e.get("tag") == "lan" and re.search(r"garage|hall|basement", e["content"], re.IGNORECASE)
     )
     a = ask(drv, db, ctx, "when did someone first suggest a location for the LAN?")
     cited = cited_times(a.r.content)

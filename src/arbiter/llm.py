@@ -436,5 +436,5 @@ def _translate(exc: BaseException) -> LLMError:
     if isinstance(exc, openai.APIStatusError):
         log.warning("LLM API error: status %s", exc.status_code)
         return LLMError(msg.LLM_ERROR, cause=exc)
-    log.exception("Unexpected LLM failure", exc_info=exc)
+    log.exception("Unexpected LLM failure", exc_info=exc)  # noqa: LOG004 - exc_info is explicit
     return LLMError(msg.LLM_UNEXPECTED, cause=exc, kind="llm_unexpected")

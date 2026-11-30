@@ -392,7 +392,7 @@ def test_stale_temp_files_swept_and_cleanup_covers_wal_shm(tmp_path, monkeypatch
     tmp = bdir / ".x.sqlite3.tmp"
     for suffix in ("", "-journal", "-wal", "-shm"):
         (bdir / f".x.sqlite3.tmp{suffix}").write_bytes(b"x")
-    backup._cleanup(tmp)  # noqa: SLF001
+    backup._cleanup(tmp)
     assert not list(bdir.glob(".x.sqlite3.tmp*"))
 
 

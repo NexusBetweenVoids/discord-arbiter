@@ -128,14 +128,18 @@ async def test_recall_respects_token_budget(db, clock, history):
 async def test_recall_end_to_end(db, clock, history):
     sel = FakeLLM(
         [
-            '{"keywords":["pineapple","pizza"],"phrases":[],"date_from":null,'
-            '"date_to":null,"authors":["Bob"]}'
+            (
+                '{"keywords":["pineapple","pizza"],"phrases":[],"date_from":null,'
+                '"date_to":null,"authors":["Bob"]}'
+            )
         ]
     )
     arb = FakeLLM(
         [
-            '{"kind":"answer","winner":null,"ids":[]}\n'
-            "14 Mar 2019 — Bob vs Kim over pineapple pizza; Kim won."
+            (
+                '{"kind":"answer","winner":null,"ids":[]}\n'
+                "14 Mar 2019 — Bob vs Kim over pineapple pizza; Kim won."
+            )
         ]
     )
     rec = Rec()

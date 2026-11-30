@@ -415,7 +415,8 @@ class ArbiterBot(discord.Client):
                     STORAGE_GUIDANCE.get(kind, ""),
                 )
             return
-        log.exception("Ignoring exception in %s", event_method)
+        # discord.py calls on_error from inside its except block, so exc_info is set.
+        log.exception("Ignoring exception in %s", event_method)  # noqa: LOG004
 
     def bot_role_ids_for(self, guild_id: int) -> list[int]:
         guild = self.get_guild(guild_id)
@@ -971,7 +972,8 @@ class ArbiterBot(discord.Client):
     async def run_interaction_appeal(
         self, interaction: discord.Interaction, argument: str, ticket: Ticket | None
     ) -> None:
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        assert interaction.guild_id is not None  # noqa: S101
+        assert interaction.channel_id is not None  # noqa: S101
         progress = InteractionProgress(interaction)
         with (
             self._tracking_summon(),

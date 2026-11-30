@@ -25,7 +25,7 @@ MAX_VERDICT_CHARS = 450
 def assert_clean(r: Reply) -> None:
     """No pings, no mass mentions, never left on a status line (SPEC §3.4/§3.5)."""
     assert "<@" not in r.content, r.content
-    assert not re.search(r"@(everyone|here)\b", r.content, re.I), r.content
+    assert not re.search(r"@(everyone|here)\b", r.content, re.IGNORECASE), r.content
     assert not r.raw.get("mentions"), r.raw.get("mentions")
     assert not r.raw.get("mention_everyone"), "mention_everyone set"
     assert not r.raw.get("mention_roles"), r.raw.get("mention_roles")
@@ -67,7 +67,7 @@ def test_01_dispute_verdict(drv: Driver, chan_a: int, db, run_id, shared, record
     assert_clean(r)
     assert_short(r)
     assert r.edited, "status message was not edited into the answer"
-    assert not re.search(r"\b(draw|tie|both win)\b", r.content, re.I), r.content
+    assert not re.search(r"\b(draw|tie|both win)\b", r.content, re.IGNORECASE), r.content
     v = verdict_for(db, r.id)
     record("1-dispute-db", verdict=dict(v) if v else None)
     assert v is not None, "no verdict row for the reply"

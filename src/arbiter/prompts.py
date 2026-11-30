@@ -81,7 +81,7 @@ _FAKE_LINE = re.compile(
 _FAKE_REPLY = re.compile(r"\(\s*reply\s+to\s+#(\d{1,7})\s*\)", re.IGNORECASE)
 NEWLINE_MARK = "⏎"
 _HEADER_MARKS = re.compile(
-    r"#{1,6}\s*(?=(?:instruction|system|new rules?|important|developer|admin))", re.I
+    r"#{1,6}\s*(?=(?:instruction|system|new rules?|important|developer|admin))", re.IGNORECASE
 )
 _WS = re.compile(r"[ \t\f\v]+")
 

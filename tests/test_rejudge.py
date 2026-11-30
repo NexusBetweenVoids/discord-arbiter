@@ -63,7 +63,7 @@ async def test_rejudge_on_selector_path_reuses_previous_verdict_messages(db, clo
     # Re-judge bypasses the verdict cache and records a fresh ruling on the same messages.
     v2 = await db.verdict_by_bot_message(CHAN_A, 5151)
     assert v2 is not None
-    rows = await db._fetchall("SELECT COUNT(*) AS n FROM verdicts")  # noqa: SLF001
+    rows = await db._fetchall("SELECT COUNT(*) AS n FROM verdicts")
     assert rows[0]["n"] == 2
 
 

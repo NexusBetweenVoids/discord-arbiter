@@ -358,7 +358,7 @@ class ResilientChat:
                     breaker.release()
         raise last if last is not None else self._open_error()
 
-    async def stream(
+    async def stream(  # noqa: C901 - one retry/fallback/breaker state machine
         self,
         messages: ChatMessages,
         *,

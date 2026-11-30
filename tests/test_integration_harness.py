@@ -45,7 +45,7 @@ def collected(tmp_path_factory) -> list[dict]:
     report = tmp_path_factory.mktemp("harness") / "items.json"
     env = {k: v for k, v in os.environ.items() if not k.startswith("ARBITER_TEST_")}
     env[REPORT_ENV] = str(report)
-    proc = subprocess.run(  # noqa: S603 - our own interpreter and test suite
+    proc = subprocess.run(
         [
             sys.executable,
             "-m",
@@ -89,7 +89,7 @@ def test_every_live_test_fixture_exists(collected):
 
 def test_live_suite_skips_cleanly_without_credentials():
     env = {k: v for k, v in os.environ.items() if not k.startswith("ARBITER_TEST_")}
-    proc = subprocess.run(  # noqa: S603
+    proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/integration"],
         cwd=ROOT,
         env=env,

@@ -534,12 +534,16 @@ async def _skip_path_run(db, reply, *, chunk=7, monotonic=None):
     "reply",
     [
         # new format: ids + aliases on the trailing line
-        '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fruit is fine.\n'
-        '{"ids":[1,3],"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}',
+        (
+            '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fruit is fine.\n'
+            '{"ids":[1,3],"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}'
+        ),
         # old format: everything in the header (models vary; still accepted)
-        '{"kind":"verdict","winner":"Kim","ids":[1,3],'
-        '"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}\n'
-        "⚖️ Kim wins — fruit is fine.",
+        (
+            '{"kind":"verdict","winner":"Kim","ids":[1,3],'
+            '"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}\n'
+            "⚖️ Kim wins — fruit is fine."
+        ),
     ],
     ids=["trailer", "old-header"],
 )
@@ -577,7 +581,7 @@ async def test_partials_start_about_a_second_after_the_first_body_token(db):
 
     header = '{"kind":"verdict","winner":"Kim"' + " " * 200 + "}"
     reply = header + "\n⚖️ Kim wins — " + "because reasons " * 30 + '\n{"ids":[1]}'
-    r, rec, arb = await _skip_path_run(db, reply, chunk=5, monotonic=mono)
+    r, rec, _arb = await _skip_path_run(db, reply, chunk=5, monotonic=mono)
     assert r.kind == "verdict"
     assert rec.partials
     # first partial: shortly after the body began, never with header text
@@ -758,7 +762,7 @@ def test_trailer_never_leaks_into_final_or_partials():
             final = split_trailer(prefix)[1]
             assert not _LEAK.search(final), (full, cut, final)
             assert not _LEAK.search(filter_output(final, ANSWER, final=True))
-        trailer, body = split_trailer(full)
+        trailer, _body = split_trailer(full)
         assert trailer is not None and trailer["ids"] == [1, 2], full
 
 

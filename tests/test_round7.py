@@ -284,7 +284,7 @@ def test_maintenance_stop_request_ends_fts_merge(tmp_path):
     try:
         r = maintenance.run_sync(str(path), do_fts=True, wal_threshold=0)
     finally:
-        maintenance._stop.clear()  # noqa: SLF001
+        maintenance._stop.clear()
     assert r.ok and r.optimized and r.fts_steps == 0 and not r.checkpointed
 
 
@@ -468,7 +468,7 @@ async def test_maintenance_does_not_block_writes(tmp_path):
 def test_fts_merge_respects_budget(tmp_path):
     path = tmp_path / "arbiter.sqlite3"
     asyncio.run(seed(path, *[f"m{i}" for i in range(20)]))
-    con = maintenance._connect(str(path))  # noqa: SLF001
+    con = maintenance._connect(str(path))
     try:
         steps, complete = maintenance.fts_merge(con, budget=0, pages=1, pause=0)
     finally:

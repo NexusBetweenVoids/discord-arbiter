@@ -98,15 +98,17 @@ class SummonEvent:
 
     def line(self) -> str:
         """``summon kind=verdict path=selector guild=… … outcome=ok`` (logfmt-style)."""
-        parts = []
+        parts: list[str] = []
         for k, v in self.fields().items():
             if k == "event":
                 continue
             if v is None:
-                v = "-"
+                shown = "-"
             elif isinstance(v, bool):
-                v = "true" if v else "false"
-            parts.append(f"{k}={v}")
+                shown = "true" if v else "false"
+            else:
+                shown = v
+            parts.append(f"{k}={shown}")
         return "summon " + " ".join(parts)
 
 
@@ -199,13 +201,12 @@ def rollup_deltas(ev: SummonEvent) -> dict[str, float]:
     }
     if ev.outcome_class == "error":
         d[f"error.{ev.outcome.split(':', 1)[1]}"] = 1
-    for key, val in (
-        ("prompt_tokens", ev.prompt_tokens),
-        ("completion_tokens", ev.completion_tokens),
-        ("cached_tokens", ev.cached_tokens),
-    ):
-        if val:
-            d[key] = val
+    tokens = {
+        "prompt_tokens": ev.prompt_tokens,
+        "completion_tokens": ev.completion_tokens,
+        "cached_tokens": ev.cached_tokens,
+    }
+    d.update({key: val for key, val in tokens.items() if val})
     if ev.cost:
         d["cost_usd"] = ev.cost
     if ev.fallback:

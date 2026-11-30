@@ -229,7 +229,7 @@ def make_handler(fmt: str = "text") -> logging.Handler:
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(make_formatter(fmt))
     handler.addFilter(RepeatFilter(handler=handler))
-    handler._arbiter = True  # type: ignore[attr-defined]
+    handler._arbiter = True  # type: ignore[attr-defined]  # noqa: SLF001 - our marker
     return handler
 
 

@@ -203,8 +203,10 @@ def alias_ignored_ok(word: str) -> str:
 # ---------------------------------------------------------------- help / version
 HELP = "\n".join(
     (
-        "**Arbiter** settles arguments and answers questions from this channel's chat — "
-        "short answers, always a winner, never pings.",
+        (
+            "**Arbiter** settles arguments and answers questions from this channel's chat — "
+            "short answers, always a winner, never pings."
+        ),
         "• `@Arbiter who's right about pineapple pizza?` — a verdict on the current argument",
         "• `/ask` — the same as a mention; reply to a verdict to follow up",
         "• `/tldr` · `/summarize` — catch up (`-private` versions only you see)",
@@ -221,10 +223,11 @@ def version(version: str, commit: str, model: str, selector: str) -> str:
 
 def catalogue() -> dict[str, str]:
     """Every message with sample arguments — snapshot-tested so wording changes are explicit."""
-    out: dict[str, str] = {}
-    for name, value in sorted(globals().items()):
-        if name.isupper() and isinstance(value, str):
-            out[name] = value
+    out: dict[str, str] = {
+        name: value
+        for name, value in sorted(globals().items())
+        if name.isupper() and isinstance(value, str)
+    }
     samples = {
         "reading": reading(143),
         "re_reading": re_reading(12),

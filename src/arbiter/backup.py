@@ -529,7 +529,8 @@ def restore(
     v = verify_backup(src)
     if not v.ok:
         raise BackupError(f"backup failed verification: {v.integrity}")
-    assert v.schema_version is not None and v.messages is not None  # noqa: S101
+    assert v.schema_version is not None  # noqa: S101
+    assert v.messages is not None  # noqa: S101
     if v.schema_version < 1:
         raise BackupError("backup has no schema version: not an Arbiter database")
     if v.schema_version > max_schema:
@@ -654,7 +655,7 @@ async def run_backup(
         await db.set_meta(META_LAST, result.to_json())
         if result.ok:
             await db.set_meta(META_LAST_OK, result.to_json())
-    except Exception:  # noqa: BLE001 - recording the outcome must not mask the result
+    except Exception:  # recording the outcome must not mask the result
         log.exception("could not record backup result")
     return result
 
@@ -671,7 +672,7 @@ async def _copy_backup(
         log.warning("Could not copy backup to BACKUP_COPY_DIR %s: %s", copy_dir, exc)
     try:
         await db.set_meta(META_COPY_LAST, copy.to_json())
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("could not record backup copy result")
     return copy
 
