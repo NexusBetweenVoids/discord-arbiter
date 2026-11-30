@@ -7,9 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import math
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -18,19 +16,67 @@ from datetime import datetime
 from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import ValidationError
 
 from arbiter import messages as msg
 from arbiter import prompts, telemetry
-from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
+from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
+from arbiter.clarify import (
+    CLARIFY_DEFAULT,
+    CLARIFY_MAX_PENDING,
+    CLARIFY_TTL_SECONDS,
+    ClarifyRegistry,
+    PendingClarify,
+    clarify_question,
+    continue_clarified,
+)
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
-from arbiter.llm import CallInfo, ChatModel, LLMError, http_status
+from arbiter.llm import CallInfo, ChatModel, LLMError
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
+from arbiter.recall import (
+    RecallPlan,
+    build_fts_query,
+    expand_aliases,
+    fallback_keywords,
+    fts_term,
+    keyword_hits,
+    recall_hint,
+    rejudge_hint,
+    resolve_people,
+)
+from arbiter.selector import (
+    MAX_SELECTED_IDS,
+    SelectorError,
+    SelectorOutput,
+    extract_json_object,
+    failure_reason,
+    parse_selector_output,
+    validate_ids,
+)
+from arbiter.trailer import (
+    TRAILER_KEYS,
+    header_state,
+    merge_trailer,
+    parse_header,
+    split_trailer,
+    split_trailer_detail,
+    trailer_id_list,
+    trim_to_sentence,
+    visible_partial,
+)
+from arbiter.window import (
+    BUDGET_STEP_MIN_KEEP,
+    BUDGET_STEP_SECONDS,
+    WINDOW_STEP_SECONDS,
+    latest_bursts,
+    message_tokens,
+    trim_to_budget,
+    trim_to_budget_stable,
+    window_since,
+)
 
 log = logging.getLogger(__name__)
 
-CLARIFY_TTL_SECONDS = 300
-CLARIFY_MAX_PENDING = 1000  # hard bound on open clarifying questions (oldest dropped first)
 # Model budgets. Our output filter enforces the visible length (≤600 chars), so these only need
 # to be generous enough that reasoning tokens / a JSON header never truncate an answer.
 ARBITER_MAX_TOKENS = 1200
@@ -40,7 +86,6 @@ SELECTOR_MAX_TOKENS = 4000
 RECALL_PLANNER_MAX_TOKENS = 800
 RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
-CLARIFY_DEFAULT = msg.CLARIFY_DEFAULT
 ALREADY_RULED = msg.ALREADY_RULED
 
 
@@ -134,80 +179,6 @@ def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
 HEADER_LIMIT_KINDS = ("tldr", "summary")
 
 
-def latest_bursts(
-    window: Sequence[StoredMessage], *, gap_seconds: float, min_messages: int
-) -> list[StoredMessage]:
-    """Chronological ``window`` -> its most recent conversation burst(s): newest messages back
-    to the first gap > ``gap_seconds`` once at least ``min_messages`` are collected."""
-    msgs = list(window)
-    if not msgs:
-        return []
-    start = len(msgs) - 1
-    while start > 0:
-        gap = msgs[start].created_at - msgs[start - 1].created_at
-        if gap > gap_seconds and len(msgs) - start >= min_messages:
-            break
-        start -= 1
-    return msgs[start:]
-
-
-def message_tokens(m: StoredMessage) -> int:
-    return prompts.estimate_tokens(m.content) + 6
-
-
-def trim_to_budget(newest_first: Sequence[StoredMessage], budget: int) -> list[StoredMessage]:
-    """Keep newest messages until the token budget is used; return chronological order."""
-    out: list[StoredMessage] = []
-    used = 0
-    for m in newest_first:
-        t = message_tokens(m)
-        if out and used + t > budget:
-            break
-        out.append(m)
-        used += t
-    out.reverse()
-    return out
-
-
-# Cache-friendly windows (prompt prefix reuse between summons): the window start only moves in
-# coarse steps, so the oldest messages — and with them every short id, which counts from the
-# window start — stay the same between summons a few minutes apart.
-WINDOW_STEP_SECONDS = 1800  # the time cutoff is snapped up to a 30-minute boundary
-BUDGET_STEP_SECONDS = 300  # a token-budget cut is snapped up to a 5-minute boundary …
-BUDGET_STEP_MIN_KEEP = 0.75  # … unless that would drop more than a quarter of the budget
-
-
-def window_since(now: float, hours: float, step: float = WINDOW_STEP_SECONDS) -> float:
-    """Start of the candidate window: ``hours`` back, snapped UP to a ``step`` boundary (the
-    window is never longer than ``hours``)."""
-    return math.ceil((now - hours * 3600) / step) * step
-
-
-def trim_to_budget_stable(
-    newest_first: Sequence[StoredMessage],
-    budget: int,
-    *,
-    step: float = BUDGET_STEP_SECONDS,
-    min_keep: float = BUDGET_STEP_MIN_KEEP,
-) -> list[StoredMessage]:
-    """:func:`trim_to_budget`, but when the budget cuts the window its start is moved up to the
-    next ``step`` boundary, so it doesn't creep forward with every new message. Always a
-    suffix of the exact trim (never over budget); falls back to the exact trim when the
-    snapped window would keep less than ``min_keep`` of its tokens."""
-    kept = trim_to_budget(newest_first, budget)
-    if not kept or len(kept) == len(newest_first):
-        return kept
-    cut = math.ceil(kept[0].created_at / step) * step
-    start = next((i for i, m in enumerate(kept) if m.created_at >= cut), None)
-    if not start:  # None: nothing after the boundary; 0: already on it
-        return kept
-    stable = kept[start:]
-    total = sum(message_tokens(m) for m in kept)
-    if sum(message_tokens(m) for m in stable) < min_keep * total:
-        return kept
-    return stable
-
-
 class EditThrottle:
     """Stream edits only once generation has run ``first_after`` s, then at most every
     ``interval`` s (SPEC §3.4)."""
@@ -229,428 +200,11 @@ class EditThrottle:
         return True
 
 
-class SelectorOutput(BaseModel):
-    intent: Literal["verdict", "question", "tldr", "summary", "recall", "unclear"]
-    topic: str = ""
-    confidence: float = 0.5
-    message_ids: list[str] = Field(default_factory=list, max_length=5000)
-    aliases: AliasFeedback = Field(default_factory=AliasFeedback)
-
-    @field_validator("aliases", mode="before")
-    @classmethod
-    def _aliases(cls, v: Any) -> AliasFeedback:
-        # Alias slips must never cost us the intent or message ids.
-        return v if isinstance(v, AliasFeedback) else parse_alias_feedback(v)
-
-    @field_validator("topic", mode="before")
-    @classmethod
-    def _topic(cls, v: Any) -> str:
-        return str(v or "")[:200]
-
-    @field_validator("confidence", mode="before")
-    @classmethod
-    def _conf(cls, v: Any) -> float:
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            return 0.0
-        return min(1.0, max(0.0, f))
-
-    @field_validator("message_ids", mode="before")
-    @classmethod
-    def _ids(cls, v: Any) -> list[str]:
-        if not isinstance(v, list):
-            raise ValueError("message_ids must be a list")
-        return [str(x).strip().lstrip("#") for x in v if isinstance(x, str | int)]
-
-
-class SelectorError(ValueError):
-    """Unusable selector output. ``reason`` is a short, content-free description for logs."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-
-
-_FENCE_ANY = re.compile(r"```(?:json|JSON)?")
-
-
-def extract_json_object(raw: str) -> dict[str, Any]:
-    """Parse the first JSON object in a model response. Tolerates code fences anywhere,
-    chatter before it and trailing text after it (raw_decode from each '{' in turn)."""
-    s = _FENCE_ANY.sub("", raw).strip()
-    if not s:
-        raise SelectorError("parse: empty response")
-    pos = s.find("{")
-    if pos < 0:
-        raise SelectorError("parse: no JSON object in response")
-    last: json.JSONDecodeError | None = None
-    for _ in range(8):  # a few candidates only; never quadratic on big outputs
-        try:
-            obj, _end = _DECODER.raw_decode(s, pos)
-        except json.JSONDecodeError as exc:
-            last = exc
-            pos = s.find("{", pos + 1)
-            if pos < 0:
-                break
-            continue
-        if isinstance(obj, dict):
-            return obj
-        pos = s.find("{", pos + 1)
-        if pos < 0:
-            break
-    detail = f"{last.msg} at char {last.pos}" if last else "no object"
-    raise SelectorError(f"parse: invalid JSON ({detail})")
-
-
-def _validation_reason(exc: ValidationError) -> str:
-    parts = [
-        f"{'.'.join(str(x) for x in e.get('loc', ())) or '<root>'}: {e.get('type')}"
-        for e in exc.errors()[:5]
-    ]
-    return "validation: " + "; ".join(parts)
-
-
-def parse_selector_output(raw: str) -> SelectorOutput:
-    try:
-        return SelectorOutput.model_validate(extract_json_object(raw))
-    except ValidationError as exc:
-        raise SelectorError(_validation_reason(exc)) from exc
-
-
-def failure_reason(exc: BaseException) -> str:
-    """Short reason for a failed model call or unusable output; never contains chat text."""
-    if isinstance(exc, SelectorError):
-        return exc.reason
-    if isinstance(exc, LLMError):
-        status = http_status(exc)
-        cause = exc.__cause__
-        if status is not None:
-            return f"HTTP {status}"
-        if cause is not None and "Timeout" in type(cause).__name__:
-            return "timeout"
-        return f"llm: {type(cause).__name__ if cause else exc.user_message}"
-    return type(exc).__name__
-
-
-MAX_SELECTED_IDS = 5000
-_ID_RANGE = re.compile(r"^#?\s*(\d{1,7})\s*(?:-|–|—|\.\.)\s*#?\s*(\d{1,7})$")
-
-
-def validate_ids(ids: Iterable[Any], short_to_id: Mapping[str, int]) -> list[int]:
-    """Map short ids back to message ids; ids not in the candidate set are dropped.
-
-    An inclusive range "a-b" (selector output) expands to every candidate id in it. Ranges
-    are clamped to the candidate set's numeric ids, and the whole expansion is capped at
-    ``MAX_SELECTED_IDS``."""
-    out: list[int] = []
-    seen: set[int] = set()
-    numeric = [int(k) for k in short_to_id if k.isdigit()]
-    lo, hi = min(numeric, default=0), max(numeric, default=-1)
-
-    def add(sid: str) -> None:
-        real = short_to_id.get(sid)
-        if real is not None and real not in seen:
-            seen.add(real)
-            out.append(real)
-
-    for raw in ids:
-        if len(out) >= MAX_SELECTED_IDS:
-            break
-        sid = str(raw).strip().lstrip("#").strip()
-        m = _ID_RANGE.match(sid)
-        if m is None:
-            add(sid)
-            continue
-        a, b = sorted((int(m.group(1)), int(m.group(2))))
-        for n in range(max(a, lo), min(b, hi) + 1):
-            if len(out) >= MAX_SELECTED_IDS:
-                break
-            add(str(n))
-    return out
-
-
-def trailer_id_list(raw: Any) -> list[str]:
-    """The model's trailer ``ids`` as a list of id strings: a list (its str/int items), or a
-    single id / range ("3", 3, "3-7"); anything else (float, bool, object) is ignored."""
-    if isinstance(raw, list):
-        return [str(i) for i in raw if isinstance(i, str | int) and not isinstance(i, bool)]
-    if isinstance(raw, str | int) and not isinstance(raw, bool):
-        return [str(raw)]
-    return []
-
-
-_FENCE_OPEN = re.compile(r"^```(?:json)?[ \t]*\n?")
-_DECODER = json.JSONDecoder()
-
-
-def _strip_fence(s: str) -> str:
-    return _FENCE_OPEN.sub("", s, count=1) if s.startswith("```") else s
-
-
-def _drop_jsonish_prefix(text: str) -> str:
-    """Last resort for a broken header: drop leading lines that look like JSON/fences."""
-    lines = text.strip().split("\n")
-    while lines and (not lines[0].strip() or lines[0].strip()[0] in '{}"[]`'):
-        lines.pop(0)
-    return "\n".join(lines).strip()
-
-
-def parse_header(text: str) -> tuple[dict[str, Any] | None, str]:
-    """Split the arbiter's leading JSON header (one line or pretty-printed over several,
-    optionally fenced) from the reply body. A header is never returned as body text."""
-    s = _strip_fence(text.lstrip())
-    if not s.startswith("{"):
-        return None, text.strip()
-    try:
-        header, end = _DECODER.raw_decode(s)
-    except json.JSONDecodeError:
-        return None, _drop_jsonish_prefix(s)
-    rest = re.sub(r"^\s*```[ \t]*", "", s[end:])
-    if not isinstance(header, dict):
-        return None, rest.strip()
-    return header, rest.strip()
-
-
-TRAILER_KEYS = frozenset({"ids", "aliases"})
-# Start of a trailer object anywhere in the text (also pretty-printed: "{\n  \"ids\"").
-_TRAILER_OPEN = re.compile(r'\{\s*"(?:ids|aliases)"')
-_FENCE_LINE = re.compile(r"^[ \t]*```(?:json|JSON)?[ \t]*$")
-_PARTIAL_OPENERS = ('{"ids"', '{"aliases"')
-
-
-def _line_bounds(text: str, start: int, end: int) -> tuple[int, int, bool]:
-    """Widen [start, end) to whole lines when the object stands on lines of its own
-    (third value: whether it does)."""
-    ls = text.rfind("\n", 0, start) + 1
-    le = text.find("\n", end)
-    le = len(text) if le < 0 else le
-    if text[ls:start].strip() or text[end:le].strip():
-        return start, end, False  # shares a line with reply text: cut only the object
-    return ls, min(le + 1, len(text)), True
-
-
-def _is_opening_fence(text: str, line_start: int) -> bool:
-    """The line ending just before ``line_start`` is a fence that OPENS a block (an odd
-    number of fence lines up to and including it)."""
-    prev_end = line_start - 1
-    if prev_end < 0:
-        return False
-    prev_start = text.rfind("\n", 0, prev_end) + 1
-    if not _FENCE_LINE.match(text[prev_start:prev_end]):
-        return False
-    fences = sum(1 for ln in text[:prev_end].split("\n") if _FENCE_LINE.match(ln))
-    return fences % 2 == 1
-
-
-def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
-    """(trailer, body without it, a dangling/cut-off trailer was dropped).
-
-    Every ``{"ids"…`` / ``{"aliases"…`` object is removed wherever it sits (own line, end of
-    a line, mid-body) and its ids/aliases are collected; an undecodable one (cut off by
-    max_tokens) is dropped with everything after it. A fence is removed only when it opened
-    the trailer (and its closing fence right after it).
-
-    ``aliases`` count only from the LAST trailer object (and not at all when a cut-off one
-    follows it): an object earlier in the body may be the model quoting a chat message that
-    forged one, and alias feedback writes to the database."""
-    trailer: dict[str, Any] = {}
-    last_aliases: Any = None
-    out: list[str] = []
-    pos = 0
-    dangling = False
-    while True:
-        m = _TRAILER_OPEN.search(body, pos)
-        if m is None:
-            out.append(body[pos:])
-            break
-        start = m.start()
-        try:
-            obj, end = _DECODER.raw_decode(body, start)
-        except json.JSONDecodeError:
-            obj, end = None, -1
-        if not isinstance(obj, dict):
-            cut = start
-            ls = body.rfind("\n", 0, start) + 1
-            if not body[ls:start].strip() and _is_opening_fence(body, ls):
-                cut = body.rfind("\n", 0, ls - 1) + 1
-            out.append(body[pos:cut])
-            dangling = True
-            break
-        if "ids" in obj:
-            trailer["ids"] = obj["ids"]
-        last_aliases = obj.get("aliases")
-        cut_start, cut_end, own_line = _line_bounds(body, start, end)
-        if own_line and _is_opening_fence(body, cut_start):
-            fence_start = body.rfind("\n", 0, cut_start - 1) + 1
-            nl = body.find("\n", cut_end)
-            closing = body[cut_end : len(body) if nl < 0 else nl]
-            cut_start = fence_start  # the fence opened the trailer
-            if _FENCE_LINE.match(closing):
-                cut_end = len(body) if nl < 0 else nl + 1
-        out.append(body[pos:cut_start])
-        pos = cut_end
-    if last_aliases is not None and not dangling:
-        trailer["aliases"] = last_aliases
-    text = "".join(out)
-    # Cutting one object out can join the text around it into another ('{{"ids":1}"ids":2}'):
-    # such an assembled object is never a real trailer, but it mustn't reach the channel.
-    while _TRAILER_OPEN.search(text):
-        _, text, cut_off = _split_trailer(text)
-        dangling = dangling or cut_off
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return (trailer or None), text, dangling
-
-
-def split_trailer(body: str) -> tuple[dict[str, Any] | None, str]:
-    """Split the arbiter's trailing JSON (``{"ids":[…],"aliases":{…}}``; own line, end of a
-    line, fenced or pretty-printed) from the reply body. Trailer objects anywhere in the body
-    are cut out and a cut-off one is dropped, so none ever reaches the channel."""
-    trailer, text, _ = _split_trailer(body)
-    return trailer, text
-
-
-def visible_partial(body: str) -> str:
-    """Body text safe to show while streaming: no trailer (complete or still arriving)."""
-    text = split_trailer(body)[1]
-    # An object that may become a trailer: the text after the last "{" is (a prefix of)
-    # '{"ids"' / '{"aliases"'.
-    last = text.rfind("{")
-    if last >= 0:
-        tail = re.sub(r"\s+", "", text[last:])
-        if any(o.startswith(tail) or tail.startswith(o) for o in _PARTIAL_OPENERS):
-            text = text[:last]
-    # A pretty-printed or fenced block whose closing "}" hasn't arrived yet.
-    lines = text.split("\n")
-    for idx in range(len(lines) - 1, -1, -1):
-        stripped = lines[idx].strip()
-        if stripped == "{" or stripped.startswith("`"):  # "`" may be a fence still arriving
-            if not any(ln.strip().startswith("}") for ln in lines[idx + 1 :]):
-                text = "\n".join(lines[:idx])
-            break
-    return text.rstrip()
-
-
-def merge_trailer(
-    header: dict[str, Any] | None, trailer: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    """Header fields first; ids/aliases from the trailer (new format) win over the same
-    fields in the header (old single-header format, still accepted)."""
-    if not trailer:
-        return header
-    merged = dict(header or {})
-    merged.update({k: v for k, v in trailer.items() if k in TRAILER_KEYS})
-    return merged
-
-
-def header_state(buf: str) -> str:
-    """'pending' while the stream may still be inside a leading JSON header, 'complete' once
-    the header object has fully arrived, 'none' if the reply has no header."""
-    s = buf.lstrip()
-    if not s:
-        return "pending"
-    if s.startswith("`"):
-        if len(s) < 8 and "\n" not in s:
-            return "pending"
-        s = _strip_fence(s)
-        if not s:
-            return "pending"
-    if not s.startswith("{"):
-        return "none"
-    try:
-        _DECODER.raw_decode(s)
-    except json.JSONDecodeError:
-        return "pending"
-    return "complete"
-
-
-_SENTENCE_END = re.compile(r"[.!?…](?:[\"'”’)\]]*)(?=\s|$)")
-
-
-def trim_to_sentence(text: str) -> str:
-    """Cut a length-truncated reply back to its last complete sentence (never post a
-    fragment). Without any sentence end, mark the cut with an ellipsis instead."""
-    t = text.rstrip()
-    if not t:
-        return t
-    ends = list(_SENTENCE_END.finditer(t))
-    if ends:
-        return t[: ends[-1].end()].rstrip()
-    return t.rstrip(" ,;:—–-") + "…"
-
-
-def clarify_question(text: str) -> str:
-    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep everything up
-    to and including the first '?', or fall back to the fixed question."""
-    t = " ".join(text.split())
-    q = t.find("?")
-    if q < 0:
-        return CLARIFY_DEFAULT
-    question = t[: q + 1].strip()
-    question = re.sub(r"^(?:🤔\ufe0f?\s*)+", "", question).strip()
-    if len(question) < 3 or len(question) > 190:
-        return CLARIFY_DEFAULT
-    return f"🤔 {question}"
-
-
 def mark_already_ruled(text: str) -> str:
     lines = text.split("\n")
     if ALREADY_RULED.strip() not in lines[0]:
         lines[0] = lines[0].rstrip() + ALREADY_RULED
     return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Clarify flow (SPEC §4.5)
-# ---------------------------------------------------------------------------
-@dataclass(slots=True)
-class PendingClarify:
-    channel_id: int
-    user_id: int
-    bot_message_id: int
-    original_text: str
-    expires_at: float
-
-
-class ClarifyRegistry:
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
-        self.clock = clock
-        self._pending: dict[int, PendingClarify] = {}
-
-    def register(self, channel_id: int, user_id: int, bot_message_id: int, text: str) -> None:
-        self._gc()
-        while len(self._pending) >= CLARIFY_MAX_PENDING:
-            self._pending.pop(next(iter(self._pending)))  # insertion order: oldest first
-        self._pending[bot_message_id] = PendingClarify(
-            channel_id, user_id, bot_message_id, text, self.clock() + CLARIFY_TTL_SECONDS
-        )
-
-    def __len__(self) -> int:
-        return len(self._pending)
-
-    def peek(self, channel_id: int, user_id: int, reply_to_id: int | None) -> PendingClarify | None:
-        if reply_to_id is None:
-            return None
-        p = self._pending.get(reply_to_id)
-        if p is None or p.channel_id != channel_id or p.user_id != user_id:
-            return None
-        if self.clock() > p.expires_at:
-            self._pending.pop(reply_to_id, None)
-            return None
-        return p
-
-    def consume(
-        self, channel_id: int, user_id: int, reply_to_id: int | None
-    ) -> PendingClarify | None:
-        p = self.peek(channel_id, user_id, reply_to_id)
-        if p is not None:
-            self._pending.pop(p.bot_message_id, None)
-        return p
-
-    def _gc(self) -> None:
-        now = self.clock()
-        for k in [k for k, v in self._pending.items() if v.expires_at < now]:
-            del self._pending[k]
 
 
 class KeyedLocks:
@@ -678,150 +232,6 @@ class KeyedLocks:
                 del self._locks[key]
             else:
                 self._locks[key] = (lock_now, users_now - 1)
-
-
-def continue_clarified(original: str, reply: str) -> str:
-    original = original.strip()
-    return f"{original} — clarification: {reply.strip()}" if original else reply.strip()
-
-
-# ---------------------------------------------------------------------------
-# Recall (SPEC §4.6)
-# ---------------------------------------------------------------------------
-class RecallPlan(BaseModel):
-    keywords: list[str] = Field(default_factory=list)
-    phrases: list[str] = Field(default_factory=list)
-    date_from: str | None = None
-    date_to: str | None = None
-    authors: list[str] = Field(default_factory=list)
-
-    @field_validator("keywords", "phrases", "authors", mode="before")
-    @classmethod
-    def _strs(cls, v: Any) -> list[str]:
-        if v is None:
-            return []
-        if not isinstance(v, list):
-            raise ValueError("expected a list")
-        return [str(x)[:60] for x in v if isinstance(x, str | int) and str(x).strip()][:16]
-
-    @field_validator("date_from", "date_to", mode="before")
-    @classmethod
-    def _date(cls, v: Any) -> str | None:
-        if v in (None, "", "null"):
-            return None
-        try:
-            datetime.strptime(str(v)[:10], "%Y-%m-%d")
-        except ValueError:
-            return None
-        return str(v)[:10]
-
-
-_FTS_STRIP = re.compile(r"[^\w\s'\-]", re.UNICODE)
-_QUERY_STOP = frozenset(
-    """a an the and or but of in on at to for with about from by is are was were be been did do
-    does what who whom when where why how which that this these those we us our you your they
-    them their he she it his her its i me my first last time ever argue argued argument
-    mention mentioned talk talked say said discuss discussed happen happened someone anyone
-    somebody anybody everyone people suggest suggested""".split()
-)
-
-_RECALL_FIRST = re.compile(
-    r"(?i)\b(?:when\s+(?:did|was|were)\b.{0,40}?\bfirst|who\s+(?:first|was\s+the\s+first)"
-    r"|first\s+(?:time|mention(?:ed)?|brought\s+up|said|suggested))\b"
-)
-_RECALL_LAST = re.compile(
-    r"(?i)\b(?:when\s+was\s+the\s+last\s+time|last\s+time\s+(?:we|someone|anyone|\w+)\b"
-    r"|did\s+(?:anyone|anybody|someone|we|\w+)\s+ever|(?:has|have)\s+(?:anyone|anybody|we)\s+"
-    r"ever|ever\s+(?:said|mentioned|talked|argued))"
-)
-
-
-_REJUDGE = re.compile(
-    r"(?i)\b(?:re-?judge|re-?rule|rule\s+again|judge\s+(?:it|this|that)?\s*again|reconsider"
-    r"|re-?evaluate|who\s+(?:won|wins|is\s+right|was\s+right)|are\s+you\s+sure"
-    r"|(?:that's|thats|that\s+is)\s+wrong|change\s+(?:your|the)\s+(?:verdict|ruling|mind))"
-)
-
-
-def rejudge_hint(text: str) -> bool:
-    """Does a follow-up on a verdict ask for a new ruling (vs. a question about it)?"""
-    return bool(_REJUDGE.search(text))
-
-
-def recall_hint(text: str) -> Literal["first", "last"] | None:
-    """Cheap local hint (no AI) that a question is about the channel's past: "first" for
-    when-did-someone-first / who-first questions, "last" for last-time / did-anyone-ever."""
-    if _RECALL_FIRST.search(text):
-        return "first"
-    if _RECALL_LAST.search(text):
-        return "last"
-    return None
-
-
-def fts_term(term: str, *, prefix: bool) -> str | None:
-    t = _FTS_STRIP.sub(" ", term).strip()
-    t = re.sub(r"\s+", " ", t)
-    if not t or len(t) < 2:
-        return None
-    quoted = '"' + t.replace('"', '""') + '"'
-    return quoted + ("*" if prefix and " " not in t else "")
-
-
-def build_fts_query(keywords: Iterable[str], phrases: Iterable[str] = ()) -> str | None:
-    """Build a safe FTS5 MATCH expression: quoted terms OR-ed together (no user operators)."""
-    terms: list[str] = []
-    for k in keywords:
-        q = fts_term(k, prefix=True)
-        if q and q not in terms:
-            terms.append(q)
-    for p in phrases:
-        q = fts_term(p, prefix=False)
-        if q and q not in terms:
-            terms.append(q)
-    return " OR ".join(terms[:24]) or None
-
-
-def fallback_keywords(query: str) -> list[str]:
-    words = re.findall(r"[\w'\-]{3,}", query.lower())
-    return [w for w in words if w not in _QUERY_STOP and not w.isdigit()][:8]
-
-
-def keyword_hits(content: str, keywords: Iterable[str]) -> int:
-    words = re.findall(r"[\w'\-]+", content.casefold())
-    return sum(1 for k in keywords if any(w.startswith(k.casefold()) for w in words))
-
-
-def resolve_people(
-    names: Iterable[str],
-    members: Mapping[int, tuple[str, str]],
-    aliases: Mapping[int, Iterable[str]],
-) -> set[int]:
-    wanted = {normalize(n) for n in names if n}
-    out: set[int] = set()
-    for uid, (username, display) in members.items():
-        cands = {normalize(username), normalize(display)} | {
-            normalize(a) for a in aliases.get(uid, [])
-        }
-        if wanted & cands:
-            out.add(uid)
-    return out
-
-
-def expand_aliases(
-    keywords: Iterable[str],
-    members: Mapping[int, tuple[str, str]],
-    aliases: Mapping[int, Iterable[str]],
-) -> list[str]:
-    """If a keyword is someone's name or alias, also search their other names."""
-    out = list(dict.fromkeys(keywords))
-    norm_kw = {normalize(k) for k in out}
-    for uid, (username, display) in members.items():
-        names = [display, username, *aliases.get(uid, [])]
-        if norm_kw & {normalize(n) for n in names if n}:
-            for n in names:
-                if n and n not in out:
-                    out.append(n)
-    return out
 
 
 def format_import_count(n: int) -> str:
@@ -969,7 +379,7 @@ class Pipeline:
                 if aclose is not None:
                     await aclose()
             header, body = parse_header(buf)
-            trailer, body, dangling = _split_trailer(body)
+            trailer, body, dangling = split_trailer_detail(body)
             header = merge_trailer(header, trailer)
             if header is not None and not header_done and on_header is not None:
                 early = await on_header(header)  # header incl. trailer aliases, if any
@@ -1811,22 +1221,57 @@ def import_notice(count: int, oldest_at: float | None, tz: ZoneInfo) -> str:
     return msg.imported(format_import_count(count), count, year)
 
 
+# Re-exported: the pipeline's helpers moved to their own modules in round 16; callers and tests
+# still import them from here.
 __all__ = [
+    "BUDGET_STEP_MIN_KEEP",
+    "BUDGET_STEP_SECONDS",
+    "CLARIFY_DEFAULT",
+    "CLARIFY_MAX_PENDING",
+    "CLARIFY_TTL_SECONDS",
+    "MAX_SELECTED_IDS",
+    "TRAILER_KEYS",
+    "WINDOW_STEP_SECONDS",
     "ClarifyRegistry",
     "EditThrottle",
+    "KeyedLocks",
+    "PendingClarify",
     "Pipeline",
     "PipelineConfig",
     "PipelineResult",
     "RecallPlan",
+    "SelectorError",
     "SelectorOutput",
     "SummonRequest",
     "build_fts_query",
     "clarify_question",
+    "continue_clarified",
+    "continue_dispute",
+    "expand_aliases",
+    "extract_json_object",
+    "failure_reason",
+    "fallback_keywords",
+    "format_import_count",
+    "fts_term",
+    "header_state",
     "import_notice",
+    "keyword_hits",
     "keyword_intent",
-    "recall_hint",
+    "latest_bursts",
+    "merge_trailer",
+    "message_tokens",
     "parse_header",
     "parse_selector_output",
+    "recall_hint",
+    "rejudge_hint",
+    "resolve_people",
     "should_skip_selector",
+    "split_trailer",
+    "trailer_id_list",
+    "trim_to_budget",
+    "trim_to_budget_stable",
+    "trim_to_sentence",
     "validate_ids",
+    "visible_partial",
+    "window_since",
 ]
