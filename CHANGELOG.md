@@ -8,6 +8,15 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Claude Fable prices — 2026-11-30
+
+#### Added
+- `LLM_PROVIDER=anthropic` prices `claude-fable-5-2` ($8 / $40 per M tokens, cache reads
+  $0.20, cache writes 1.25x input) and `claude-fable-5-1` ($10 / $50, cache reads $0.25), so
+  `/arbiter status` and the daily metrics show a cost with Fable. Both opt in to the
+  server-side refusal fallback (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`)
+  like Opus/Sonnet 5.5. README has the full price table.
+
 ### Anthropic provider and a less cringe personality — 2026-11-30
 
 #### Added

@@ -204,8 +204,10 @@ def msgs(system: str = SYSTEM, user: str = "data") -> list[dict[str, str]]:
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
-def test_request_opus_and_sonnet_use_server_side_fallback(model):
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]
+)
+def test_request_opus_sonnet_and_fable_use_server_side_fallback(model):
     beta, kw = build_request(model, msgs(), max_tokens=1200, effort="low")
     assert beta is True
     assert kw["betas"] == [FALLBACK_BETA] == ["server-side-fallback-2026-07-01"]
@@ -215,7 +217,10 @@ def test_request_opus_and_sonnet_use_server_side_fallback(model):
     assert kw["max_tokens"] == 1200 + THINKING_HEADROOM
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-some-future-model"])
+# claude-fable-5 checks that whole ids are matched (it is a prefix of the Fable 5.1/5.2 ids).
+@pytest.mark.parametrize(
+    "model", ["claude-haiku-5-5", "claude-some-future-model", "claude-fable-5"]
+)
 def test_request_without_server_side_fallback(model):
     beta, kw = build_request(model, msgs(), max_tokens=400, effort="medium")
     assert beta is False
@@ -223,7 +228,9 @@ def test_request_without_server_side_fallback(model):
     assert kw["output_config"] == {"effort": "medium"}
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+)
 def test_request_never_sends_sampling_thinking_or_prefill(model):
     _, kw = build_request(model, msgs(), max_tokens=400, effort="low")
     for banned in ("temperature", "top_p", "top_k", "thinking", "response_format"):
@@ -399,6 +406,17 @@ async def test_server_side_fallback_model_is_reported_and_priced():
     assert info.cost == pytest.approx((1000 * 4.0 + 1000 * 2.0 + 50 * 10.0) / 1e6)
 
 
+async def test_fable_stream_uses_fallback_beta_and_is_priced():
+    fake = FakeAnthropic([Reply(text="ok", model="claude-fable-5-2")])
+    info = CallInfo()
+    assert [x async for x in client(fake, "claude-fable-5-2").stream(msgs(), info=info)] == ["ok"]
+    call = fake.calls[0]
+    assert call["beta"] is True
+    assert call["betas"] == ["server-side-fallback-2026-07-01"]
+    assert call["fallbacks"] == "default"
+    assert info.cost == pytest.approx((1000 * 8.0 + 50 * 40.0) / 1e6)
+
+
 async def test_hard_deadline():
     fake = FakeAnthropic([Reply(text="slow", hang=True)])
     with pytest.raises(LLMError) as exc:
@@ -555,7 +573,13 @@ async def test_breaker_opens_on_repeated_provider_failures():
 
 # ---------------------------------------------------------------- cost
 def test_price_table():
-    assert set(PRICES) == {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
+    assert set(PRICES) == {
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+    }
     u = SimpleNamespace(
         input_tokens=1_000_000,
         cache_read_input_tokens=1_000_000,
@@ -564,6 +588,9 @@ def test_price_table():
     )
     assert usage_cost("claude-opus-5-5", u) == pytest.approx(4 + 0.20 + 5 + 20)
     assert usage_cost("claude-sonnet-5-5", u) == pytest.approx(2 + 0.10 + 2.5 + 10)
+    # Fable: cache reads 0.025x input, cache writes 1.25x input, no long-context card.
+    assert usage_cost("claude-fable-5-2", u) == pytest.approx(8 + 0.20 + 10 + 40)
+    assert usage_cost("claude-fable-5-1", u) == pytest.approx(10 + 0.25 + 12.5 + 50)
     # 3M prompt tokens: Haiku's long-context card ($0.50 / $2.50, cache reads 0.1x).
     assert usage_cost("claude-haiku-5-5", u) == pytest.approx(0.50 + 0.05 + 0.625 + 2.50)
     small = SimpleNamespace(

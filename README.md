@@ -143,19 +143,33 @@ exit code 2 and the name of the offending setting (never its value).
 `LLM_PROVIDER=anthropic` calls the Anthropic Messages API with the official SDK
 (`AsyncAnthropic`), never through an OpenAI-compatible shim. Recommended models:
 `claude-opus-5-5` (the default), `claude-sonnet-5-5`, `claude-haiku-5-5` (exact ids, no date
-suffix). Every request sets `output_config.effort` explicitly (`LLM_EFFORT` / `SELECTOR_EFFORT`)
+suffix); `claude-fable-5-2` (and the previous `claude-fable-5-1`) are also priced, at a higher
+cost per token (Fable needs 30-day data retention on the account: a ZDR org gets a 400). Every request sets `output_config.effort` explicitly (`LLM_EFFORT` / `SELECTOR_EFFORT`)
 and sends no `temperature`/`top_p`/`top_k` and no `thinking` field: these models think
 adaptively (Opus and Sonnet 5.5 can't turn it off), effort is the control, and only text
 reaches Discord. The stable system prompt
 is sent first with a prompt-cache breakpoint; a server's personality comes after it, so all
 servers share the cached prefix (the summon log line's `cached_tokens` counts cache reads).
-`claude-opus-5-5` and `claude-sonnet-5-5` requests opt in to Anthropic's server-side refusal
-fallback (`fallbacks: "default"`); `claude-haiku-5-5` has none. A refusal that still comes back
+`claude-opus-5-5`, `claude-sonnet-5-5` and Fable (`claude-fable-5-2`, `claude-fable-5-1`)
+requests opt in to Anthropic's server-side refusal fallback (`fallbacks: "default"`); `claude-haiku-5-5` has none. A refusal that still comes back
 is a one-line error in Discord; it is not a provider failure, so it is not retried and never
 goes to `LLM_FALLBACK_MODEL`. With `anthropic`, `SELECTOR_BASE_URL`/`_API_KEY`,
 `LLM_FALLBACK_BASE_URL`/`_API_KEY` and the reasoning settings are ignored (a warning at start
 names any that are set). Cost is computed from the response's token usage with a price
-table for these three models (another model id: cost unknown, nothing breaks). Retries, the
+table (another model id: cost unknown, nothing breaks):
+
+| Model | Input | Output | Cache read | Cache write (5 min) |
+| --- | --- | --- | --- | --- |
+| `claude-opus-5-5` | $4 | $20 | $0.20 | $5 |
+| `claude-sonnet-5-5` | $2 | $10 | $0.10 | $2.50 |
+| `claude-haiku-5-5` (prompt ≤ 100K) | $0.10 | $0.50 | $0.01 | $0.125 |
+| `claude-haiku-5-5` (prompt > 100K) | $0.50 | $2.50 | $0.05 | $0.625 |
+| `claude-fable-5-2` | $8 | $40 | $0.20 | $10 |
+| `claude-fable-5-1` | $10 | $50 | $0.25 | $12.50 |
+
+USD per million tokens. A server-side fallback that lands on a model outside this table
+(e.g. Fable's fallback targets `claude-opus-5` / `claude-opus-4-8`) leaves that call's cost
+unknown. Retries, the
 deadlines, the circuit breaker and `LLM_FALLBACK_MODEL` (another Claude model) work exactly as
 with OpenRouter; the SDK's own retries are off.
 
