@@ -423,7 +423,7 @@ async def test_appeal_only_by_party(db, clock):
     p = make(db, clock, arbiter=FakeLLM([verdict_reply()]))
     await _verdict(db, clock, p)
     r = await p.appeal(GUILD, CHAN_A, 77, "Rando", "I object", Rec())
-    assert r.kind == "info" and "party" in r.text
+    assert r.kind == "info" and r.text == messages.APPEAL_NOT_PARTY
 
 
 async def test_appeal_without_verdict(db, clock):
@@ -447,17 +447,19 @@ async def test_failed_appeal_is_not_consumed(db, clock):
     assert r2.kind == "verdict"
 
 
-async def test_appeal_uses_snapshot_not_edits_and_skips_deleted(db, clock):
+async def test_appeal_refreshes_edits_and_keeps_deleted_marked(db, clock):
+    """Open question 12: edits show their current text, deletes stay (marked)."""
     arb = FakeLLM([verdict_reply(ids=(1, 2, 3)), verdict_reply()])
     p = make(db, clock, arbiter=arb)
     await _verdict(db, clock, p)
     await db.update_message_content(101, "EDITED AFTER VERDICT")
     await db.delete_messages([103])
-    await p.appeal(GUILD, CHAN_A, 1, "Kim", "", Rec())
+    await p.appeal(GUILD, CHAN_A, 2, "Bob", "", Rec())  # Kim won: Bob may appeal
     user = arb.calls[1]["messages"][1]["content"]
-    assert "pineapple on pizza is great" in user  # snapshot text
-    assert "EDITED AFTER VERDICT" not in user
-    assert "fruit is fine" not in user  # deleted messages never reach the AI
+    assert "pineapple on pizza is great" not in user
+    assert "Kim (edited): EDITED AFTER VERDICT" in user
+    assert "Kim (deleted): fruit is fine" in user
+    assert '"markers"' in user
 
 
 async def test_deleted_messages_never_reach_ai(db, clock):

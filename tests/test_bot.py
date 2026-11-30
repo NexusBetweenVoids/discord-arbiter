@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from arbiter import backup
+from arbiter import messages as amsg
 from arbiter.bot import ArbiterBot
 from arbiter.config import Settings
 
@@ -205,11 +206,20 @@ async def test_summon_status_then_answer_and_verdict_link(bot):
     assert stored.is_summon  # summon text kept out of future windows
 
 
-async def test_paused_guild_is_silent(bot):
+async def test_paused_guild_gives_a_throttled_hint(bot):
+    """Open question 18: a mention while paused gets one line (once per member and channel
+    per 10 min, like the not-watched hint) and never reaches the AI."""
     await bot.db.set_paused(GUILD, True)
     m = FakeMessage(f"<@{BOT_ID}> hi")
     await bot.on_message(m)
-    assert m.log == []
+    assert m.log == [("reply", amsg.PAUSED)]
+    again = FakeMessage(f"<@{BOT_ID}> hello?")
+    await bot.on_message(again)
+    assert again.log == []  # throttled
+    other = FakeMessage(f"<@{BOT_ID}> hi", author=5)
+    await bot.on_message(other)
+    assert len(other.log) == 1  # per member
+    assert bot.pipeline.arbiter.calls == []
 
 
 async def test_clarify_reply_is_not_blocked_by_cooldown(bot):

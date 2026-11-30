@@ -69,8 +69,9 @@ async def test_crashing_appeal_answers_one_line(bot):  # noqa: F811
     bot.pipeline.appeal = boom
     it = FakeInteraction()
     await bot.run_interaction_appeal(it, "I was right", None)
-    # Only the appellant sees the error line.
-    assert f"send_message({msg.INTERNAL_ERROR!r}, ephemeral=True)" in it.timeline
+    # A failure is shown where the ruling would have been (public, open question 17):
+    # one generic line under the appellant's statement, nothing stuck "thinking".
+    assert it.edits[-1].endswith(msg.INTERNAL_ERROR) and "I was right" in it.edits[-1]
 
 
 # ======================================================================== history fetching

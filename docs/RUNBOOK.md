@@ -89,7 +89,7 @@ with the stack **stopped**.
    ```sh
    ls -l /opt/discord-arbiter/data/backups/
    docker exec discord-arbiter python -m arbiter.admin verify-backup /data/backups/<file>
-   # → OK: …: integrity ok · schema v7 · 412,345 messages
+   # → OK: …: integrity ok · schema v8 · 412,345 messages
    ```
 
    `arbiter-<stamp>.sqlite3` are nightly backups, `pre-migrate-…` were taken before a schema
@@ -124,6 +124,37 @@ overrides the instance lock.
 Restoring from the second copy: files in `$BACKUP_COPY_DIR/$ARBITER_INSTANCE/` are the same
 verified databases; copy one into `/opt/discord-arbiter/data/backups/` (owned by 10001, mode
 600) and restore it from there.
+
+## Deleted data and retention
+
+What happens when someone deletes a message (owner decision 2026-11-30):
+
+- **Live database:** the row is removed from `messages` and the full-text index at once (the
+  bot mirrors Discord's delete event). `PRAGMA secure_delete=ON` overwrites the freed pages
+  with zeros, so the text doesn't linger in free pages of `arbiter.sqlite3`.
+- **Full-text index:** FTS5 keeps a "deleted" marker in its segments until they are merged.
+  The daily maintenance after the 03:00 UTC backup merges the index incrementally in short
+  steps (2-minute budget; an unfinished merge continues the next day), which drops those
+  markers. No FTS5 `'optimize'` (it would rewrite the whole index under the write lock);
+  `maintenance.last` in the log shows the steps.
+- **Verdict snapshots** keep a deleted message (marked deleted for appeals/follow-ups) unless it
+  was a typo fix the author re-posted within ~2 minutes. `purge-channel` removes them with the
+  channel's verdicts.
+- **Backups are not rewritten.** A deleted message stays in the nightly backups — and in the
+  `BACKUP_COPY_DIR` copy — until those rotate out: **at most `BACKUP_KEEP` days** (default 7).
+  `pre-migrate-…` and `pre-restore-…` copies are never pruned automatically: delete them by
+  hand once you no longer need them for a rollback. A restore brings back messages deleted
+  after that backup was taken.
+
+To remove a whole channel's data now: `python -m arbiter.admin purge-channel <id> --yes`, then
+wait `BACKUP_KEEP` days (or delete older backups by hand) for it to leave the backups too.
+
+### Rolling back below schema v8
+
+`/arbiter verdicts off` run on an image older than schema v8 (after a rollback) does not set
+`verdicts_explicit`. Threads still inherit correctly after rolling forward, but a thread you
+turned on/off *in the thread itself* while rolled back would follow its parent again: re-run
+`/arbiter verdicts` in such threads (and channels) once the v8 image is back.
 
 ## Reading status and logs
 
@@ -255,9 +286,11 @@ to appear; Discord clients may need a restart (Ctrl+R).
 
 ### Arbiter ignores a channel
 
-Run `/watch` there (it says if the channel is already watched). Members need View Channel +
-Read Message History to summon; the bot needs View Channel, Send Messages and Read Message
-History there. Check `⏸️ paused` and `verdicts off`.
+Run `/watch` there (it says if the channel is already watched). Members without Read Message
+History can still summon, but the answers only use their own messages (and the one they replied
+to); the bot needs View Channel, Send Messages and Read Message History there. Check
+`⏸️ paused` (mentions get a throttled one-line hint) and `verdicts off` (threads follow their
+parent channel unless `/arbiter verdicts` was run in the thread).
 
 ## Rotating secrets
 

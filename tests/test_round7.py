@@ -399,7 +399,7 @@ def test_storage_stats_reads_files(tmp_path):
 
 
 # ---------------------------------------------------------------- maintenance
-async def test_maintenance_merges_fts_weekly_and_records(tmp_path):
+async def test_maintenance_merges_fts_daily_and_records(tmp_path):
     path = tmp_path / "arbiter.sqlite3"
     d = await Database.open(str(path))
     try:
@@ -413,10 +413,11 @@ async def test_maintenance_merges_fts_weekly_and_records(tmp_path):
         assert last is not None and last.ok
         assert await d.get_meta(maintenance.META_FTS_LAST) == f"{now:.0f}"
         assert len(await d.search_fts(CHAN_A, "pineapple", limit=50)) == 40
-        r2 = await maintenance.run_maintenance(d, now=now + 86400)
+        # Daily since open question 13 (deleted messages' index entries don't linger).
+        r2 = await maintenance.run_maintenance(d, now=now + 3600)
         assert r2 is not None and r2.ok and r2.fts_steps == 0 and not r2.checkpointed
-        r3 = await maintenance.run_maintenance(d, now=now + 8 * 86400)
-        assert r3 is not None and r3.fts_steps >= 1
+        r3 = await maintenance.run_maintenance(d, now=now + 86401)
+        assert r3 is not None and r3.fts_steps >= 1 and r3.fts_complete
     finally:
         await d.close()
 

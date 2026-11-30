@@ -237,15 +237,16 @@ async def test_unwatch_unknown_channel_says_so(bot):  # noqa: F811
 
 
 # ---------------------------------------------------------------- AI command failures
-async def test_public_command_error_is_private_not_stuck(bot):  # noqa: F811
+async def test_public_command_llm_error_is_public_not_stuck(bot):  # noqa: F811
+    """Open question 17: a provider failure on a public command is shown publicly, in place
+    of the answer everyone would have seen (refusals stay private, see below)."""
     await seed(bot.db)
     bot.pipeline.arbiter.responses.append(LLMError(messages.LLM_TIMEOUT))
     it = FakeInteraction()
     await cmd(bot, "ask").callback(it, question="who's right?")
     assert it.timeline[0] == "defer(ephemeral=False)"
-    assert it.timeline[-2:] == ["delete", "followup"]
-    assert it.followups[-1] == (messages.LLM_TIMEOUT, True)
-    assert messages.LLM_TIMEOUT not in it.edits  # never shown publicly
+    assert "delete" not in it.timeline and it.followups == []
+    assert it.edits[-1] == messages.LLM_TIMEOUT
 
 
 async def test_public_command_info_refusal_is_private(bot):  # noqa: F811
@@ -304,7 +305,7 @@ async def test_reply_private_falls_back_to_edit_when_delete_fails():
 def test_hint_kinds_are_throttled_separately(bot):  # noqa: F811
     assert bot._hint_due("not_watched", CHAN_A, 2)
     assert not bot._hint_due("not_watched", CHAN_A, 2)
-    assert bot._hint_due("no_history", CHAN_A, 2)
+    assert bot._hint_due("paused", CHAN_A, 2)
 
 
 async def test_daily_cap_never_shows_more_than_the_cap(db):

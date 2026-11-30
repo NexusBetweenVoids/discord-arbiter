@@ -42,9 +42,12 @@ def can_manage_server(perms: Any) -> bool:
 
 
 def can_read_history(perms: Any) -> bool:
-    """Everything Arbiter answers is built from the channel's history: the asker must be able
-    to read it (View Channel + Read Message History) — else /tldr-private, /recall or a mention
-    would hand them history Discord hides from them."""
+    """Whether the asker can read the channel's history (View Channel + Read Message History).
+
+    Not required to summon (owner decision 2026-11-30, open question 10): without it the
+    summon still runs, but the model only sees the asker's own messages plus the message they
+    replied to or reacted on — so /tldr-private, /recall or a mention never hand them history
+    Discord hides from them (``SummonRequest.history_restricted``)."""
     return bool(
         getattr(perms, "administrator", False)
         or (getattr(perms, "view_channel", False) and getattr(perms, "read_message_history", False))
@@ -218,18 +221,15 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         exempt: bool = False,
         kind: str = "question",
     ) -> Ticket | None:
-        """Defer first (Discord's 3 s deadline), then watched/history/paused/limit checks.
-        A refusal still gets its summon log line (``kind`` = what was asked for)."""
+        """Defer first (Discord's 3 s deadline), then watched/paused/limit checks. A refusal
+        still gets its summon log line (``kind`` = what was asked for). Read Message History
+        is not checked here: it only narrows what the model sees (``history_restricted``)."""
         await interaction.response.defer(ephemeral=ephemeral, thinking=True)
         gid, cid = interaction.guild_id or 0, interaction.channel_id or 0
         ch = interaction.channel
         if ch is None or not await bot.ingestor.channel_is_recorded(ch):
             bot.note_refusal(kind, gid, cid, "not_watched")
             await reply_private(interaction, msg.NOT_WATCHED, ephemeral=ephemeral)
-            return None
-        if not can_read_history(interaction.permissions):
-            bot.note_refusal(kind, gid, cid, "no_history")
-            await reply_private(interaction, msg.NO_HISTORY, ephemeral=ephemeral)
             return None
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
@@ -246,6 +246,7 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         interaction: discord.Interaction, req: SummonRequest, *, ephemeral: bool
     ) -> None:
         kind = {"tldr": "tldr", "summary": "summary", "recall": "recall"}.get(req.mode, "question")
+        req.history_restricted = not can_read_history(interaction.permissions)
         ticket = await admit(interaction, ephemeral=ephemeral, kind=kind)
         if ticket is not None:
             await bot.run_interaction_summon(interaction, req, ticket, ephemeral=ephemeral)
@@ -281,7 +282,12 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         # Appeals continue a verdict: exempt from cooldowns (still count toward the daily cap).
         ticket = await admit(interaction, ephemeral=False, exempt=True, kind="appeal")
         if ticket is not None:
-            await bot.run_interaction_appeal(interaction, argument or "", ticket)
+            await bot.run_interaction_appeal(
+                interaction,
+                argument or "",
+                ticket,
+                history_restricted=not can_read_history(interaction.permissions),
+            )
 
     for name, mode, eph, desc in (
         ("tldr", "tldr", False, "One-line gist of the current discussion"),

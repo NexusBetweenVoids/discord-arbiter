@@ -41,7 +41,8 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
 - **Catches you up.** `/tldr` (one line) and `/summarize` (≤ 5 lines) cover the latest
   conversation; `/recall` searches the channel's entire history (keywords, dates, authors).
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
-  "(already ruled)". Each party of a verdict may `/appeal` once; the appeal ruling is final.
+  "(already ruled)". Whoever a verdict went against may `/appeal` once (everyone in the
+  dispute when nobody clearly lost); the appeal ruling is final and can't be re-judged.
 - **Has a personality** (per server, `/arbiter personality`): `neutral` (the original terse
   referee), `spicy` (blunt, dry wit), `roast` (spicy + roasts the loser) or `based` (roast +
   may rule on vibes over facts — and says so).
@@ -271,7 +272,7 @@ settings:
 | Command | Options | Who | What |
 |---|---|---|---|
 | `/ask` | `question` | anyone | Same as `@Arbiter …`: an answer or a verdict, 2–3 lines |
-| `/appeal` | `argument` | a party in the last verdict | Re-judge the last verdict once; your argument and the final ruling are posted publicly |
+| `/appeal` | `argument` | whoever the last verdict went against | Re-judge the last verdict once; your argument and the final ruling are posted publicly |
 | `/tldr` | `topic` | anyone | One-line gist of the latest conversation (public) |
 | `/tldr-private` | `topic` | anyone | Same, only you see it |
 | `/summarize` | `topic` | anyone | ≤ 5-line summary of the latest conversation (public) |
@@ -287,7 +288,7 @@ settings:
 | `/arbiter cap` | `value`, `reset` | Manage Server (ephemeral) | View or set this server's daily summon cap (1–`GUILD_DAILY_CAP_MAX`); `reset` returns to `GUILD_DAILY_REQUEST_CAP` |
 | `/arbiter pause` | — | Manage Server (public) | Stop answering in this server (still records) |
 | `/arbiter resume` | — | Manage Server (public) | Resume answering |
-| `/arbiter verdicts` | `mode` | Manage Server (public) | `off`: no winners in this channel (answers and summaries still work); `on` |
+| `/arbiter verdicts` | `mode` | Manage Server (public) | `off`: no winners in this channel (answers and summaries still work); `on`. Threads follow their parent unless set in the thread |
 | `/arbiter ledger` | `mode` | Manage Server (ephemeral) | Turn `/record` + `/leaderboard` `on`/`off` in this server (default `LEDGER_DEFAULT_ENABLED`, off) |
 | `/arbiter personality` | `mode` | Manage Server (view ephemeral, change public) | View the tone, or set it: `neutral`, `spicy`, `roast`, `based` (default `PERSONALITY_DEFAULT`) |
 | `/record` | `user`, `private` | anyone (when the ledger is on) | Wins / losses / appeals won / current streak from stored verdicts |
@@ -330,7 +331,8 @@ change are not re-served as "(already ruled)". `/help` shows the current one.
 (`REACTION_SUMMON_EMOJI`) on a message in a watched channel works like replying to that message
 with a bare `@Arbiter` — the reactor is the summoner, the reacted message is the anchor, and the
 same pause / Read Message History / cooldown / daily-cap rules apply (cooldown and cap refusals
-are posted as a reply; the rest is silent). Only the first ⚖️ on a message triggers (remembered
+are posted as a reply; the rest is silent; without Read Message History the model only sees the
+reactor's own messages and the reacted-on one). Only the first ⚖️ on a message triggers (remembered
 in the `meta` table for 7 days); reactions by bots, on Arbiter's own messages, on messages older
 than 7 days, or in unwatched channels are ignored.
 
@@ -342,8 +344,8 @@ Anything else (no id, a range, an unknown id) means no line. Cached "(already ru
 and appeals have no link.
 
 **Verdict buttons** (on by default; `VERDICT_BUTTONS=false` turns them off) put two buttons
-under each new verdict reply: **Appeal** (the verdict's parties only, once each — same rules as
-`/appeal`, with an optional argument in a pop-up) and **Why?** (a private one-line reason the
+under each new verdict reply: **Appeal** (only those the verdict went against, once each — same
+rules as `/appeal`, with an optional argument in a pop-up) and **Why?** (a private one-line reason the
 arbiter wrote into its hidden header at verdict time; no extra AI call). There is deliberately
 no button to delete, hide or dismiss a verdict; a 🗑 left on a reply posted by an earlier
 version only answers privately "no longer available" and the buttons are re-drawn without it.
@@ -352,17 +354,42 @@ Appeals are public, from the button or `/appeal`: the appeal's message starts wi
 whole channel sees what was argued and what came of it. The argument passes the same filter
 as the arbiter's output (no pings, links, invites, headings, invisible characters or
 trailer JSON; markdown escaped; folded onto one line; at most 500 characters). Refusals —
-not a party, already appealed, already final, cooldown, daily cap, paused, buttons expired or
-off, missing permission — and errors stay private one-liners and never show the argument.
+not on the losing side, already appealed, already final, cooldown, daily cap, paused, buttons
+expired or off — stay private one-liners and never show the argument. An error after the
+appeal was admitted (e.g. the AI provider timed out) is shown publicly under the argument, and
+the appellant keeps their appeal.
 Buttons survive restarts and are removed after `VERDICT_BUTTONS_HOURS`; their state lives in
 the `meta` table. No new permissions or intents.
 
 **Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
 try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
-slash commands only you see them. Every fixed string lives in
+slash commands only you see refusals and permission errors. A failure of the AI provider
+(`⚠️ The AI provider timed out — try again.`) on a public command (`/ask`, `/appeal`, `/tldr`,
+…) is shown publicly, where the answer would have been. An @mention while the server is paused
+gets one line (`⏸️ … an admin can run /arbiter resume`) at most once per member and channel
+every 10 minutes, like the "not watching this channel" hint. Every fixed string lives in
 [src/arbiter/messages.py](src/arbiter/messages.py). `/arbiter …`, `/watch` and `/unwatch` are
 hidden from members without Manage Server / Manage Channels and checked again server-side.
-Summoning in a channel requires View Channel **and** Read Message History there.
+
+**Follow-ups and re-judging.** Reply to a verdict with `@Arbiter why?` to ask about it. The
+verdict's parties and its summoner get one such follow-up per verdict free of the cooldown
+within 30 minutes of the verdict; anyone else, or later, goes through the normal cooldown.
+`@Arbiter judge it again` re-judges a verdict — except an appeal ruling or a verdict that was
+appealed: those are final (`⚖️ That ruling came from an appeal and is final — …`).
+
+**One summon at a time per channel.** Summons (and appeals) in the same channel run one after
+the other; a waiting one shows `⚖️ Waiting for the summon before this one…`. If a verdict on
+the same dispute was posted while it waited, a "who's right?" that replies to one of that
+verdict's messages gets a link to it instead of a second AI call (without such a reply it runs
+normally). A summon that can't start within 60 s gets `⏳ I'm still busy … —
+try again in a minute.`
+
+**Without Read Message History** a member can still summon (and appeal) in a watched channel,
+but the model then only sees that member's own messages plus the message they replied to (or
+reacted on) — never history Discord hides from them.
+
+**Verdicts off** (`/arbiter verdicts off`) is per channel; threads and forum posts follow their
+parent channel unless `/arbiter verdicts` was run in the thread itself.
 
 ## How it works
 
@@ -406,13 +433,22 @@ Design details: [docs/SPEC.md](docs/SPEC.md).
 - **Retention: unlimited.** `/unwatch` stops recording but keeps the data. To delete a channel's
   data use `python -m arbiter.admin purge-channel <channel_id> --yes` (irreversible; nightly
   backups keep it for up to `BACKUP_KEEP` days).
-- **Edits and deletes are mirrored.** Deleted messages are removed from the table and the index
-  and never reach the AI, also not in appeals or follow-ups. Verdict snapshots keep the text as
-  judged.
+- **Edits and deletes are mirrored.** Deleted messages are removed from the message table and
+  the full-text index and never reach the AI in new summons. On disk, SQLite's
+  `secure_delete` overwrites the freed pages with zeros, and the daily maintenance merges the
+  full-text index incrementally, which drops the deleted messages' index entries. **Backups
+  are not rewritten:** a deleted message stays in the nightly backups (and the
+  `BACKUP_COPY_DIR` copy) until they rotate out, i.e. for up to `BACKUP_KEEP` days (default 7);
+  `pre-migrate-…` / `pre-restore-…` copies are never pruned automatically.
+- **Verdict snapshots** keep the messages a verdict was based on. When an appeal or a
+  follow-up uses one, edited messages show their current text (marked "edited" for the AI) and
+  deleted ones are kept, marked "deleted" — except a typo fix (the author re-posted a nearly
+  identical message within ~2 minutes), which is dropped.
 - **What reaches the AI:** nothing outside a summon or command. The selector sees the candidate
   window; the arbiter sees only the selected messages (or the whole small window). OpenRouter
   requests ask for providers that don't keep data (`OPENROUTER_PROVIDER_PREFS`).
-- **Permissions checks:** summoners need View Channel + Read Message History in the channel;
+- **Permissions checks:** a summoner without Read Message History in the channel only gets
+  answers built from their own messages and the one they replied to / reacted on;
   `/watch` checks Manage Channels in the *target* channel and refuses unless the consent
   notice can be posted there; admin commands re-check Manage Server server-side.
 - **Files are owner-only:** the database, its `-wal`/`-shm`, backups and `BACKUP_COPY_DIR`
@@ -500,8 +536,9 @@ backup problems, and `docker inspect` health ([runbook](docs/RUNBOOK.md#reading-
   created by the bot; a failed copy is a WARNING, never a failed backup).
 - **Pre-migration backup** `pre-migrate-v<a>-to-v<b>-<stamp>Z.sqlite3` before any schema
   migration; if it fails the bot refuses to start (exit 5). Never pruned.
-- **Maintenance** after the nightly backup: bounded `PRAGMA optimize`, weekly incremental FTS5
-  merge (2-minute budget), `wal_checkpoint(TRUNCATE)` when the WAL exceeds 64 MB.
+- **Maintenance** after the nightly backup: bounded `PRAGMA optimize`, daily incremental FTS5
+  merge (2-minute budget, short steps), `wal_checkpoint(TRUNCATE)` when the WAL exceeds
+  64 MB.
   `PRAGMA optimize` also runs on clean shutdown.
 - **Admin CLI** (`python -m arbiter.admin`, inside the container):
 

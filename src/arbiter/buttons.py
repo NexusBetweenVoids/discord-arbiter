@@ -1,7 +1,8 @@
 """Buttons under verdict replies (VERDICT_BUTTONS, on by default).
 
-* **Appeal** — only the verdict's parties, once each; the existing appeal logic
-  (``Pipeline.appeal``) decides server-side. Others get a private one-liner.
+* **Appeal** — only the parties the verdict went against (any party when there is no clear
+  loser), once each; the existing appeal logic (``Pipeline.appeal``) decides server-side.
+  Others get a private one-liner.
 * **Why?** — a private one-line reason. Never an AI call: the reason was written by the
   arbiter into its hidden header at verdict time and stored (``verdict_extras``).
 
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from arbiter import allowlist, verdict_extras
+from arbiter import allowlist, parties, verdict_extras
 from arbiter import messages as msg
 from arbiter.commands import can_read_history, reply_private
 from arbiter.limits import Ticket, refusal_reason
@@ -179,7 +180,7 @@ async def appeal_refusal(bot: ArbiterBot, v: Any, user_id: int) -> str | None:
     """Early private answer for a click that can't appeal (the pipeline re-checks all of it)."""
     if v.kind == "appeal" or v.final or await bot.db.has_appeal_ruling(v.id):
         return msg.APPEAL_FINAL
-    if user_id not in v.parties:
+    if not parties.may_appeal(v, user_id):
         return msg.APPEAL_NOT_PARTY_HERE
     if await bot.db.has_appealed(v.id, user_id):
         return msg.APPEAL_ALREADY
@@ -214,9 +215,9 @@ class AppealModal(discord.ui.Modal, title=msg.APPEAL_MODAL_TITLE):
 async def submit_appeal(
     bot: ArbiterBot, interaction: discord.Interaction, verdict_id: int, argument: str
 ) -> None:
-    """Same gate as /appeal (watched, Read Message History, paused, daily cap; cooldown-exempt),
-    then the existing appeal pipeline for this verdict: the argument and the ruling are public,
-    refusals private."""
+    """Same gate as /appeal (watched, paused, daily cap; cooldown-exempt), then the existing
+    appeal pipeline for this verdict: the argument and the ruling are public, refusals private.
+    Without Read Message History the appeal still runs on the appellant's own messages only."""
     await interaction.response.defer(thinking=True)
     ch = interaction.channel
     gid, cid = interaction.guild_id or 0, interaction.channel_id or 0
@@ -227,8 +228,6 @@ async def submit_appeal(
         refusal, reason = msg.VERDICT_GONE, "gone"
     elif not await bot.ingestor.channel_is_recorded(ch):
         refusal, reason = msg.NOT_WATCHED, "not_watched"
-    elif not can_read_history(interaction.permissions):
-        refusal, reason = msg.NO_HISTORY, "no_history"
     else:
         ticket = await bot.gate(gid, cid, interaction.user.id, exempt=True)
         if isinstance(ticket, str):
@@ -238,7 +237,13 @@ async def submit_appeal(
         await reply_private(interaction, refusal, ephemeral=False)
         return
     assert not isinstance(ticket, str)  # noqa: S101 - a str ticket is a refusal (handled above)
-    await bot.run_interaction_appeal(interaction, argument, ticket, verdict_id=verdict_id)
+    await bot.run_interaction_appeal(
+        interaction,
+        argument,
+        ticket,
+        verdict_id=verdict_id,
+        history_restricted=not can_read_history(interaction.permissions),
+    )
 
 
 # ---------------------------------------------------------------------------
