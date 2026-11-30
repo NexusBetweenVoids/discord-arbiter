@@ -101,7 +101,7 @@ def test_permissions_via_channel_overwrites():
     assert cu.missing_permissions(perms(roles, [])) == ["Manage Messages", "Manage Threads"]
     ow = [{"id": "1", "type": 0, "allow": str(cu.MANAGE_MESSAGES | cu.MANAGE_THREADS)}]
     assert cu.missing_permissions(perms(roles, ow)) == []
-    deny_me = ow + [{"id": str(ME), "type": 1, "deny": str(cu.MANAGE_THREADS), "allow": "0"}]
+    deny_me = [*ow, {"id": str(ME), "type": 1, "deny": str(cu.MANAGE_THREADS), "allow": "0"}]
     assert cu.missing_permissions(perms(roles, deny_me)) == ["Manage Threads"]
 
 

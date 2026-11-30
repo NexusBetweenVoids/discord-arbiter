@@ -1,0 +1,83 @@
+"""Clarify flow (SPEC §4.5): the one-line question and the registry of open questions."""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from arbiter import messages as msg
+
+CLARIFY_TTL_SECONDS = 300
+CLARIFY_MAX_PENDING = 1000  # hard bound on open clarifying questions (oldest dropped first)
+CLARIFY_DEFAULT = msg.CLARIFY_DEFAULT
+
+
+def clarify_question(text: str) -> str:
+    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep everything up
+    to and including the first '?', or fall back to the fixed question."""
+    t = " ".join(text.split())
+    q = t.find("?")
+    if q < 0:
+        return CLARIFY_DEFAULT
+    question = t[: q + 1].strip()
+    question = re.sub(r"^(?:🤔\ufe0f?\s*)+", "", question).strip()
+    if len(question) < 3 or len(question) > 190:
+        return CLARIFY_DEFAULT
+    return f"🤔 {question}"
+
+
+@dataclass(slots=True)
+class PendingClarify:
+    channel_id: int
+    user_id: int
+    bot_message_id: int
+    original_text: str
+    expires_at: float
+
+
+class ClarifyRegistry:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock = clock
+        self._pending: dict[int, PendingClarify] = {}
+
+    def register(self, channel_id: int, user_id: int, bot_message_id: int, text: str) -> None:
+        self._gc()
+        while len(self._pending) >= CLARIFY_MAX_PENDING:
+            self._pending.pop(next(iter(self._pending)))  # insertion order: oldest first
+        self._pending[bot_message_id] = PendingClarify(
+            channel_id, user_id, bot_message_id, text, self.clock() + CLARIFY_TTL_SECONDS
+        )
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def peek(self, channel_id: int, user_id: int, reply_to_id: int | None) -> PendingClarify | None:
+        if reply_to_id is None:
+            return None
+        p = self._pending.get(reply_to_id)
+        if p is None or p.channel_id != channel_id or p.user_id != user_id:
+            return None
+        if self.clock() > p.expires_at:
+            self._pending.pop(reply_to_id, None)
+            return None
+        return p
+
+    def consume(
+        self, channel_id: int, user_id: int, reply_to_id: int | None
+    ) -> PendingClarify | None:
+        p = self.peek(channel_id, user_id, reply_to_id)
+        if p is not None:
+            self._pending.pop(p.bot_message_id, None)
+        return p
+
+    def _gc(self) -> None:
+        now = self.clock()
+        for k in [k for k, v in self._pending.items() if v.expires_at < now]:
+            del self._pending[k]
+
+
+def continue_clarified(original: str, reply: str) -> str:
+    original = original.strip()
+    return f"{original} — clarification: {reply.strip()}" if original else reply.strip()

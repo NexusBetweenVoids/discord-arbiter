@@ -19,7 +19,7 @@ from .test_pipeline import Rec, make, req, seed_dispute, verdict_reply
 
 async def _settle(b):
     for _ in range(5):
-        await asyncio.gather(*list(b._tasks), return_exceptions=True)  # noqa: SLF001
+        await asyncio.gather(*list(b._tasks), return_exceptions=True)
         await asyncio.sleep(0)
 
 
@@ -48,7 +48,7 @@ async def test_rewatch_reactivates_the_parents_threads(bot):  # noqa: F811
     await bot.db.mark_gone(gone, "deleted")
     await bot.db.unwatch_channel(CHAN_A)
     assert not await bot.db.is_watched(THREAD_A)
-    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    bot._fetch_after = lambda cid, after: _empty()
     assert await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
     await _settle(bot)
     assert await bot.db.is_watched(THREAD_A)
@@ -108,7 +108,7 @@ async def test_import_notice_waits_for_thread_enumeration(bot, monkeypatch, with
 
     bot.importer.fetch_page = fetch_page
     await bot.db.watch_channel(CHAN_B, GUILD)
-    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))  # noqa: SLF001
+    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))
 
     async def root_job():
         return await bot.db.get_import_job(CHAN_B) is not None
@@ -285,9 +285,9 @@ async def test_network_error_on_delivery_releases_the_ticket(bot):  # noqa: F811
     bot.pipeline.arbiter.responses.append(verdict())
     m = BrokenReplyMessage(f"<@{BOT_ID}> who's right?")
     await bot.on_message(m)  # must not raise out of the event handler
-    assert bot.limiter._inflight[GUILD] == 0  # noqa: SLF001
+    assert bot.limiter._inflight[GUILD] == 0
     assert await bot.db.usage_today(GUILD) == 0
-    assert (GUILD, 2) not in bot.limiter._user_last  # noqa: SLF001 - cooldown handed back
+    assert (GUILD, 2) not in bot.limiter._user_last
 
 
 # ---------------------------------------------------------------- 9. limiter on DB errors
@@ -300,8 +300,8 @@ async def test_limiter_db_error_does_not_leak_cooldown_or_inflight(db, monkeypat
     monkeypatch.setattr(db, "get_guild_settings", busy)
     with pytest.raises(RuntimeError):
         await lim.acquire(GUILD, CHAN_A, 2)
-    assert lim._inflight[GUILD] == 0  # noqa: SLF001
-    assert lim._user_last == {} and lim._channel_last == {}  # noqa: SLF001
+    assert lim._inflight[GUILD] == 0
+    assert lim._user_last == {} and lim._channel_last == {}
 
 
 # ---------------------------------------------------------------- 10. CLI set-cap validation
@@ -337,7 +337,7 @@ async def test_thread_optout_survives_parent_rewatch(bot):  # noqa: F811
     await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
     await bot.db.unwatch_channel(THREAD_A)  # mods opt this thread out
     await bot.db.unwatch_channel(CHAN_A)  # later the whole channel
-    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    bot._fetch_after = lambda cid, after: _empty()
     assert await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
     await _settle(bot)
     assert not await bot.db.is_watched(THREAD_A), "opted-out thread revived"
@@ -366,7 +366,7 @@ async def test_import_notice_posted_when_job_creation_fails(bot, monkeypatch):  
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(bot.db, "set_threads_synced_at", boom)
-    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))  # noqa: SLF001
+    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))
 
     async def root_job():
         return await bot.db.get_import_job(CHAN_B) is not None
@@ -389,7 +389,7 @@ async def test_unannounced_finished_import_is_announced_at_startup(bot, monkeypa
     )
     await bot.db.checkpoint_import(CHAN_B, 5001, 2, 1_764_000_000.0)
     await bot.db.finish_import(CHAN_B)
-    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    bot._fetch_after = lambda cid, after: _empty()
     await bot.startup_sync()
     assert target.sent == ["📥 Imported 2 messages back to 2025."]
     await bot.startup_sync()  # announced once only
@@ -405,7 +405,7 @@ async def test_enqueue_cancelled_does_not_announce(bot, monkeypatch):  # noqa: F
 
     bot.importer.fetch_page = fetch_page
     await bot.db.watch_channel(CHAN_B, GUILD)
-    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))  # noqa: SLF001
+    enq = asyncio.create_task(bot._enqueue_imports(target, CHAN_B))
 
     async def root_job():
         return await bot.db.get_import_job(CHAN_B) is not None

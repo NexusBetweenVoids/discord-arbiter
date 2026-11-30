@@ -23,7 +23,7 @@ def test_allowed_mentions_none():
 
 
 @pytest.mark.parametrize(
-    "raw,expected",
+    ("raw", "expected"),
     [
         ("@everyone Dex wins", "everyone Dex wins"),
         ("@here look", "here look"),
@@ -72,7 +72,7 @@ def test_line_and_char_caps():
 
 
 def test_zero_width_tricks_removed():
-    assert filter_output("@​everyone", VERDICT) == "everyone"
+    assert filter_output("@\u200beveryone", VERDICT) == "everyone"
 
 
 # ---------------------------------------------------------------- internal ids / status emoji
@@ -80,7 +80,7 @@ IDS = {"1", "2", "3", "4", "12"}
 
 
 @pytest.mark.parametrize(
-    "raw,expected",
+    ("raw", "expected"),
     [
         ("⚖️ Kim wins — she cited a source (#2).", "⚖️ Kim wins — she cited a source."),
         ("⚖️ Kim wins: Bob in #2 and #4 conceded.", "⚖️ Kim wins: Bob conceded."),
@@ -99,7 +99,7 @@ def test_internal_ids_untouched_without_ids():
 
 
 @pytest.mark.parametrize(
-    "raw,expected",
+    ("raw", "expected"),
     [
         ("🔍 Kim wins — better source.", "Kim wins — better source."),
         ("🔎 It's 42.", "It's 42."),

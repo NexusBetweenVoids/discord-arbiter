@@ -296,9 +296,9 @@ async def test_reply_private_falls_back_to_edit_when_delete_fails():
 
 # ---------------------------------------------------------------- mention path
 def test_hint_kinds_are_throttled_separately(bot):  # noqa: F811
-    assert bot._hint_due("not_watched", CHAN_A, 2)  # noqa: SLF001
-    assert not bot._hint_due("not_watched", CHAN_A, 2)  # noqa: SLF001
-    assert bot._hint_due("no_history", CHAN_A, 2)  # noqa: SLF001
+    assert bot._hint_due("not_watched", CHAN_A, 2)
+    assert not bot._hint_due("not_watched", CHAN_A, 2)
+    assert bot._hint_due("no_history", CHAN_A, 2)
 
 
 async def test_daily_cap_never_shows_more_than_the_cap(db):

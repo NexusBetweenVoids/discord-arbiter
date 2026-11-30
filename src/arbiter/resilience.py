@@ -221,7 +221,6 @@ class CircuitBreaker:
 class FallbackUse:
     count: int = 0
     last_at: float | None = None
-    last_reason: str = ""
 
 
 class ResilientChat:
@@ -285,7 +284,6 @@ class ResilientChat:
     def _note_fallback(self, reason: str) -> None:
         self.fallback_use.count += 1
         self.fallback_use.last_at = self.wall()
-        self.fallback_use.last_reason = reason
         telemetry.note_fallback(getattr(self.fallback, "model", "?"))
         log.warning(
             "LLM %s: answered by fallback model %s (primary %s: %s)",
@@ -358,7 +356,7 @@ class ResilientChat:
                     breaker.release()
         raise last if last is not None else self._open_error()
 
-    async def stream(
+    async def stream(  # noqa: C901 - one retry/fallback/breaker state machine
         self,
         messages: ChatMessages,
         *,

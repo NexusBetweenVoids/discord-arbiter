@@ -44,7 +44,7 @@ class FakeLLM:
             raise AssertionError("FakeLLM: no scripted response left")
         if isinstance(r, BaseException):
             raise r
-        out = r(messages) if callable(r) else r
+        out: Any = r(messages) if callable(r) else r
         finish, reasoning = "stop", None
         if isinstance(out, Resp):
             out, finish, reasoning = out.text, out.finish_reason, out.reasoning_tokens

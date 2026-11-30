@@ -15,8 +15,9 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
+from aiosqlite import Row
 from pydantic import BaseModel, Field
 
 from arbiter import messages as msg
@@ -55,8 +56,7 @@ _VOCATIVE_END = re.compile(
 
 def normalize(alias: str) -> str:
     a = unicodedata.normalize("NFKC", alias)
-    a = _SPACES.sub(" ", a).strip().casefold()
-    return a
+    return _SPACES.sub(" ", a).strip().casefold()
 
 
 def validate_alias(alias: str, ignored: Iterable[str] = ()) -> str | None:
@@ -169,7 +169,7 @@ def extract_candidates(
         out.append(Candidate(token, target, message_id, author_id))
     # De-duplicate
     seen: set[str] = set()
-    uniq = []
+    uniq: list[Candidate] = []
     for c in out:
         if normalize(c.alias) not in seen:
             seen.add(normalize(c.alias))
@@ -197,7 +197,9 @@ class AliasStore:
                 guild_id, norm, cand.alias, cand.user_id, "candidate", source
             )
 
-    async def candidates_for(self, guild_id: int, user_ids: Iterable[int], limit: int = 20) -> list:
+    async def candidates_for(
+        self, guild_id: int, user_ids: Iterable[int], limit: int = 20
+    ) -> list[Row]:
         rows = await self.db.list_aliases(guild_id, ["candidate"], user_ids)
         return list(rows)[:limit]
 
@@ -209,16 +211,8 @@ class AliasStore:
                 out[r["user_id"]].append(r["alias"])
         return dict(out)
 
-    async def all_injectable(self, guild_id: int) -> dict[int, list[str]]:
-        ignored = await self.db.ignored_words(guild_id)
-        out: dict[int, list[str]] = defaultdict(list)
-        for r in await self.db.list_aliases(guild_id, INJECTABLE):
-            if r["alias_norm"] not in ignored:
-                out[r["user_id"]].append(r["alias"])
-        return dict(out)
-
     # ------------------------------------------------------------ AI validation (piggybacked)
-    async def apply_ai(
+    async def apply_ai(  # noqa: C901 - one pass over the feedback kinds
         self,
         guild_id: int,
         result: AliasFeedback,
@@ -366,10 +360,10 @@ class AliasAbuse(AliasRef):
 
 
 class AliasFeedback(BaseModel):
-    confirm: list[AliasRef] = Field(default_factory=list)
-    reject: list[AliasRef] = Field(default_factory=list)
-    new: list[AliasNew] = Field(default_factory=list)
-    abuse: list[AliasAbuse] = Field(default_factory=list)
+    confirm: list[AliasRef] = Field(default_factory=list[AliasRef])
+    reject: list[AliasRef] = Field(default_factory=list[AliasRef])
+    new: list[AliasNew] = Field(default_factory=list[AliasNew])
+    abuse: list[AliasAbuse] = Field(default_factory=list[AliasAbuse])
 
 
 MAX_FEEDBACK_ITEMS = 50
@@ -389,14 +383,16 @@ def parse_alias_feedback(raw: Any) -> AliasFeedback:
     strings, long values truncated, malformed items dropped, null/garbage -> empty."""
     if not isinstance(raw, dict):
         return AliasFeedback()
+    feedback = cast("dict[str, Any]", raw)
     out: dict[str, list[Any]] = {"confirm": [], "reject": [], "new": [], "abuse": []}
-    for key in out:
-        items = raw.get(key)
+    for key, bucket in out.items():
+        items = feedback.get(key)
         if not isinstance(items, list):
             continue
-        for it in items[:MAX_FEEDBACK_ITEMS]:
-            if not isinstance(it, dict):
+        for item in cast("list[Any]", items)[:MAX_FEEDBACK_ITEMS]:
+            if not isinstance(item, dict):
                 continue
+            it = cast("dict[str, Any]", item)
             alias, user = _s(it.get("alias"), 64), _s(it.get("user"), 16)
             if not alias or not user:
                 continue
@@ -404,17 +400,17 @@ def parse_alias_feedback(raw: Any) -> AliasFeedback:
                 mid = _s(it.get("message_id"), 16)
                 if not mid:
                     continue
-                out[key].append(AliasNew(alias=alias, user=user, message_id=mid))
+                bucket.append(AliasNew(alias=alias, user=user, message_id=mid))
             elif key == "abuse":
                 reason = _s(it.get("reason"), 40) or "other"
-                out[key].append(AliasAbuse(alias=alias, user=user, reason=reason))
+                bucket.append(AliasAbuse(alias=alias, user=user, reason=reason))
             else:
-                out[key].append(AliasRef(alias=alias, user=user))
+                bucket.append(AliasRef(alias=alias, user=user))
     return AliasFeedback(**out)
 
 
 def format_alias_list(
-    rows: Iterable,
+    rows: Iterable[Row],
     names: Mapping[int, str],
     *,
     max_lines: int = 15,
@@ -429,13 +425,13 @@ def format_alias_list(
         grouped[r["user_id"]].append(f"{r['alias']}{mark}")
     if not grouped:
         return msg.NO_ALIASES
-    lines = []
+    lines: list[str] = []
     items = sorted(grouped.items(), key=lambda kv: names.get(kv[0], "").casefold())
     footer = "✎ = set manually"
     budget = max_chars - len(footer) - 40  # room for the footer and a "…and N more" line
     shown = 0
-    for uid, al in items[:max_lines]:
-        al = sorted(al)
+    for uid, unsorted in items[:max_lines]:
+        al = sorted(unsorted)
         extra = f" (+{len(al) - per_member} more)" if len(al) > per_member else ""
         line = f"**{names.get(uid, 'unknown member')}**: {', '.join(al[:per_member])}{extra}"
         if sum(len(x) + 1 for x in lines) + len(line) > budget:

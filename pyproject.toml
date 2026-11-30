@@ -10,6 +10,7 @@ dependencies = [
     "discord.py>=2.4,<3",
     "openai>=1.50",
     "aiosqlite>=0.20",
+    "pydantic>=2.7",  # imported directly (models, validators), not only via pydantic-settings
     "pydantic-settings>=2.4",
     "tzdata>=2026.6",
 ]
@@ -21,11 +22,12 @@ arbiter = "arbiter.__main__:main"
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
-    "ruff>=0.6",
+    "ruff>=0.17",  # the lint config uses recent rules (RUF059, ISC004, PLC0206)
     "pip-audit>=2.7",
     "pytest-cov>=7.1.0",
     "hypothesis>=6.170.24",
     "pytest-xdist>=3.8.0",
+    "pyright[nodejs]>=1.1.400",
 ]
 
 [build-system]
@@ -44,11 +46,54 @@ target-version = "py312"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "S"]
-ignore = ["SIM905"]  # word lists read better as split strings
+select = [
+    "E", "F", "W", "I",  # pycodestyle, pyflakes, isort
+    "A",                 # builtin shadowing
+    "ASYNC",             # blocking calls in async code
+    "B",                 # bugbear
+    "BLE",               # blind except (each one carries a reason)
+    "C4",                # comprehensions
+    "C90",               # complexity (see max-complexity)
+    "FURB",              # refurb
+    "G", "LOG",          # logging calls
+    "ISC",               # implicit string concatenation
+    "PERF",              # performance anti-patterns
+    "PIE",
+    "PL",                # pylint (minus the size/magic-number rules below)
+    "PT",                # pytest style
+    "RET",               # return statements
+    "RUF",               # ruff-specific (incl. unused noqa)
+    "S",                 # bandit
+    "SIM",               # simplify
+    "SLF",               # private member access (src only)
+    "TRY",               # exception handling (partial, see ignores)
+    "UP",                # pyupgrade
+]
+ignore = [
+    "SIM905",   # word lists read better as split strings
+    "RUF001", "RUF002", "RUF003",  # the bot's text is deliberately full of emoji, dashes and quotes
+    "PLR2004",  # magic values: limits are named where they matter; small literals read better
+    "PLR0904", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917",  # size: C901 covers it
+    "PLC0415",  # local imports break import cycles (commands <-> bot) and keep startup light
+    "TRY003",   # short messages in exception constructors are fine
+    "TRY004",   # pydantic validators must raise ValueError (a TypeError escapes validation)
+    "TRY301",   # raising inside try to reach the one shared handler is intended
+    "TRY400",   # log.error in a handler is deliberate: one line, no traceback (and no chat text)
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = [
+    "S101",     # asserts are the point
+    "SLF001",   # tests poke at internals
+    "PT018",    # composite assertions read fine in tests
+    "S105", "S106", "S108",  # fake tokens and paths
+    "PT011", "PT012", "PT017",  # existing exception tests are precise enough via their setup
+    "BLE001", "PLW0108", "PERF401",  # test helpers favour clarity
+    "PLE2502",  # injection tests embed bidi control characters on purpose
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -85,3 +130,17 @@ pytest_add_cli_args_test_selection = [
     "tests/test_round12.py",
     "tests/test_injection.py",
 ]
+
+[tool.pyright]
+# src is checked in strict mode; tests in basic mode, minus the rules that only flag their
+# deliberately duck-typed fakes (SimpleNamespace messages, fake LLMs/drivers) and results the
+# tests narrow by asserting on them. The `strict` list re-enables every rule for src.
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+strict = ["src"]
+reportArgumentType = false
+reportAttributeAccessIssue = false
+reportOptionalMemberAccess = false
+reportOptionalSubscript = false
+reportOperatorIssue = false

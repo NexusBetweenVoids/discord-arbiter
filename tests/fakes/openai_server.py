@@ -69,8 +69,8 @@ class FakeOpenAIServer:
         await self._runner.setup()
         site = web.TCPSite(self._runner, host, port)
         await site.start()
-        server = site._server  # noqa: SLF001
-        assert server is not None and server.sockets  # noqa: S101
+        server = site._server
+        assert server is not None and server.sockets
         self.port = server.sockets[0].getsockname()[1]
         return f"http://{host}:{self.port}/v1"
 
@@ -139,7 +139,7 @@ class FakeOpenAIServer:
         drop_after = rule.get("drop_after")
         for n, i in enumerate(range(0, len(content), chunk_size)):
             if drop_after is not None and n >= int(drop_after):
-                assert request.transport is not None  # noqa: S101
+                assert request.transport is not None
                 request.transport.abort()  # connection reset mid-stream
                 return resp
             piece = content[i : i + chunk_size]

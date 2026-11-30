@@ -60,10 +60,10 @@ async def test_stream(server):
 
 async def test_persistent_client_reused(server):
     c = client(server.url)
-    first = c._client  # noqa: SLF001
+    first = c._client
     await c.complete([{"role": "user", "content": "a"}])
     await c.complete([{"role": "user", "content": "b"}])
-    assert c._client is first  # noqa: SLF001
+    assert c._client is first
     await c.aclose()
 
 
@@ -145,7 +145,7 @@ async def test_pipeline_end_to_end_over_http(db, clock):
 
 # ---------------------------------------------------------------- reasoning control / usage
 @pytest.mark.parametrize(
-    "value,expected",
+    ("value", "expected"),
     [
         ("off", {"effort": "none"}),
         ("", {"effort": "none"}),

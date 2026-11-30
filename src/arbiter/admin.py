@@ -129,7 +129,7 @@ def backup_keep_from_env() -> int:
         return DEFAULT_BACKUP_KEEP
 
 
-def parse_cap(raw: str) -> int | None | bool:
+def parse_cap(raw: str) -> int | bool | None:
     """set-cap value: a positive integer, or 'default' (None). False if invalid — a cap of 0
     or below would silently refuse every summon in the guild."""
     if raw.strip().lower() == "default":

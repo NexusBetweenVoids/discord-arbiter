@@ -156,7 +156,7 @@ async def bot(db, monkeypatch, tmp_path):
     await db.watch_channel(CHAN_A, GUILD)
     b.ingestor.synced.add(CHAN_A)
     yield b
-    for t in list(b._tasks):  # noqa: SLF001
+    for t in list(b._tasks):
         t.cancel()
     await b.selector_llm.aclose()
     await b.arbiter_llm.aclose()
@@ -336,7 +336,7 @@ async def test_watch_posts_notice_in_target_channel(bot):
     assert target.sent and "logging this channel" in target.sent[0]
     assert here.sent == []
     assert await bot.db.is_watched(CHAN_B)
-    await asyncio.gather(*list(bot._tasks), return_exceptions=True)  # noqa: SLF001
+    await asyncio.gather(*list(bot._tasks), return_exceptions=True)
     job = await bot.db.get_import_job(CHAN_B)
     assert job is not None and job.notice_channel_id == CHAN_B
 
@@ -375,7 +375,7 @@ async def test_startup_sync_gap_fills_from_high_water(bot):
         for i in (200, 300, 500):
             yield _msg(i, cid)
 
-    bot._fetch_after = fetch_after  # noqa: SLF001
+    bot._fetch_after = fetch_after
     await bot.startup_sync()
     assert calls == [(CHAN_A, 100)]
     assert await bot.db.count_messages(CHAN_A) == 4
@@ -392,16 +392,16 @@ async def test_rewatch_catches_up_from_newest_stored(bot):
         calls.append((cid, after))
         yield _msg(250, cid)
 
-    bot._fetch_after = fetch_after  # noqa: SLF001
+    bot._fetch_after = fetch_after
     assert await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
-    await asyncio.gather(*list(bot._tasks), return_exceptions=True)  # noqa: SLF001
+    await asyncio.gather(*list(bot._tasks), return_exceptions=True)
     assert calls == [(CHAN_A, 100)]
     assert await bot.db.get_message(CHAN_A, 250) is not None
 
 
 async def test_raw_thread_update_unarchives(bot):
     await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A, archived=True)
-    bot._fetch_after = lambda cid, after: _empty()  # noqa: SLF001
+    bot._fetch_after = lambda cid, after: _empty()
     payload = SimpleNamespace(
         thread_id=THREAD_A, data={"thread_metadata": {"archived": False}}, thread=None
     )
@@ -437,7 +437,7 @@ async def test_background_task_errors_are_logged(bot, caplog):
     t = bot.spawn(boom(), "boom")
     await asyncio.gather(t, return_exceptions=True)
     await asyncio.sleep(0)
-    assert "background task boom failed" in caplog.text and t not in bot._tasks  # noqa: SLF001
+    assert "background task boom failed" in caplog.text and t not in bot._tasks
 
 
 def test_admin_purge_channel(tmp_path):
@@ -495,7 +495,7 @@ async def test_gap_fill_404_marks_thread_deleted(bot, caplog):
 
     await bot.db.watch_channel(THREAD_A, GUILD, kind="thread", parent_id=CHAN_A)
     await bot.db.advance_high_water(THREAD_A, 1)
-    bot._fetch_after = _raising(ChannelGoneError(str(THREAD_A)))  # noqa: SLF001
+    bot._fetch_after = _raising(ChannelGoneError(str(THREAD_A)))
     await bot.startup_sync()
     assert (await bot.db.get_watched(THREAD_A)).gone == "deleted"
     assert not [r for r in caplog.records if r.levelname == "WARNING"]
@@ -516,7 +516,7 @@ async def test_gap_fill_403_warns_once_then_retried_on_watch(bot, caplog):
         return
         yield  # pragma: no cover
 
-    bot._fetch_after = forbidden  # noqa: SLF001
+    bot._fetch_after = forbidden
     await bot.startup_sync()
     await bot.startup_sync()  # second restart: skipped silently
     warns = [r for r in caplog.records if "No access" in r.getMessage()]
@@ -525,7 +525,7 @@ async def test_gap_fill_403_warns_once_then_retried_on_watch(bot, caplog):
     assert w.gone == "inaccessible" and w.active
     # /watch on the parent (already watched) retries the thread
     assert not await bot.watch(FakeChannel(CHAN_A), 1, notice_channel_id=CHAN_A)
-    await asyncio.gather(*list(bot._tasks), return_exceptions=True)  # noqa: SLF001
+    await asyncio.gather(*list(bot._tasks), return_exceptions=True)
     assert calls.count(THREAD_A) == 2
 
 
@@ -550,10 +550,10 @@ async def test_resolve_channel_maps_404_and_403(bot, monkeypatch):
     monkeypatch.setattr(bot, "get_channel", lambda cid: None)
     monkeypatch.setattr(bot, "fetch_channel", raiser(discord.NotFound, 404))
     with pytest.raises(ChannelGoneError):
-        await bot._resolve_channel(THREAD_A)  # noqa: SLF001
+        await bot._resolve_channel(THREAD_A)
     monkeypatch.setattr(bot, "fetch_channel", raiser(discord.Forbidden, 403))
     with pytest.raises(PermissionError) as e:
-        await bot._resolve_channel(THREAD_A)  # noqa: SLF001
+        await bot._resolve_channel(THREAD_A)
     assert not isinstance(e.value, ChannelGoneError)
 
 

@@ -37,7 +37,7 @@ def cands(text, *, author=2, target=1, ignored=()):
 
 
 @pytest.mark.parametrize(
-    "text,expected",
+    ("text", "expected"),
     [
         ("Al, you're wrong", ["Al"]),
         ("hey Al, no", ["Al"]),

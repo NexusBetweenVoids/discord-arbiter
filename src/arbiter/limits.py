@@ -14,6 +14,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from arbiter import messages as msg
 from arbiter.db import Database
@@ -108,9 +109,8 @@ class Limiter:
         if size < PRUNE_AT or (size < self._prune_at and now < self._prune_after):
             return
         keep = 2 * max(self.cfg.user_cooldown, self.cfg.channel_cooldown, 1)
-        for d in (self._user_last, self._channel_last):
-            for k in [k for k, t in d.items() if now - t > keep]:
-                del d[k]
+        _drop_expired(self._user_last, now, keep)
+        _drop_expired(self._channel_last, now, keep)
         # Mostly live stamps (a burst of many users): scan again once the maps doubled or the
         # surviving stamps can have expired — not on every claim (each one O(n) during a burst).
         self._prune_at = 2 * (len(self._user_last) + len(self._channel_last))
@@ -171,7 +171,12 @@ class Limiter:
         return None
 
 
-def _restore(d: dict, key: object, prev: float | None) -> None:
+def _drop_expired(d: dict[Any, float], now: float, keep: float) -> None:
+    for k in [k for k, t in d.items() if now - t > keep]:
+        del d[k]
+
+
+def _restore(d: dict[Any, float], key: object, prev: float | None) -> None:
     if prev is None:
         d.pop(key, None)
     else:

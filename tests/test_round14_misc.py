@@ -75,7 +75,7 @@ def test_repeated_status_emoji_never_starts_a_final_answer():
 
 
 def test_invisible_character_shielded_by_another_is_still_stripped():
-    zw = "​"
+    zw = "\u200b"
     # A ZWJ between two zero-width spaces was kept (its neighbours weren't ASCII) and then
     # ended up between ASCII letters once they were removed.
     assert prompts.strip_invisible(f"un{zw}‍{zw}trusted") == "untrusted"
@@ -388,19 +388,19 @@ async def test_root_import_without_jobs_is_not_finished(db):
 
 # ======================================================================== commands
 def job(**kw):
-    base = dict(
-        channel_id=1,
-        guild_id=GUILD,
-        root_id=1,
-        before_id=None,
-        imported=1234,
-        oldest_at=None,
-        status="running",
-        stop_before=None,
-        failures=0,
-        next_attempt_at=None,
-        notice_channel_id=None,
-    )
+    base = {
+        "channel_id": 1,
+        "guild_id": GUILD,
+        "root_id": 1,
+        "before_id": None,
+        "imported": 1234,
+        "oldest_at": None,
+        "status": "running",
+        "stop_before": None,
+        "failures": 0,
+        "next_attempt_at": None,
+        "notice_channel_id": None,
+    }
     base.update(kw)
     return ImportJob(**{k: v for k, v in base.items() if k in ImportJob.__dataclass_fields__})
 

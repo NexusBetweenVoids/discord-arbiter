@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from arbiter.db import _MSG_COLS, MIGRATIONS, _row_to_message
+from arbiter.db import MIGRATIONS, MSG_COLS, row_to_message
 
 from .conftest import CHAN_A, CHAN_B, GUILD, NOW, msg
 
@@ -29,14 +29,14 @@ async def _old_search_fts(
         inner += f" AND author_id IN ({','.join('?' * len(author_ids))})"
         params.extend(author_ids)
     sql = (
-        f"SELECT {_MSG_COLS} FROM ("  # noqa: S608
+        f"SELECT {MSG_COLS} FROM ("  # noqa: S608
         "SELECT rowid AS rid, bm25(messages_fts) AS score FROM messages_fts "
         f"WHERE messages_fts MATCH ? AND rowid IN ({inner}) ORDER BY score LIMIT ?"
         ") hits JOIN messages m ON m.id = hits.rid AND m.channel_id = ? "
         "ORDER BY hits.score, m.created_at DESC"
     )
     async with db.conn.execute(sql, [match, *params, limit, channel_id]) as cur:
-        return [_row_to_message(r) for r in await cur.fetchall()]
+        return [row_to_message(r) for r in await cur.fetchall()]
 
 
 async def _seed_fts(db):
@@ -121,7 +121,7 @@ async def test_context_around_with_identical_timestamps(db):
 
 async def test_context_queries_seek_the_index(db):
     sql = (
-        f"SELECT {_MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
+        f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.is_summon=0 AND "  # noqa: S608
         "(m.created_at, m.id) < (?, ?) ORDER BY m.created_at DESC, m.id DESC LIMIT ?"
     )
     async with db.conn.execute("EXPLAIN QUERY PLAN " + sql, (1, 1.0, 1, 3)) as cur:
@@ -534,12 +534,16 @@ async def _skip_path_run(db, reply, *, chunk=7, monotonic=None):
     "reply",
     [
         # new format: ids + aliases on the trailing line
-        '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fruit is fine.\n'
-        '{"ids":[1,3],"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}',
+        (
+            '{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — fruit is fine.\n'
+            '{"ids":[1,3],"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}'
+        ),
         # old format: everything in the header (models vary; still accepted)
-        '{"kind":"verdict","winner":"Kim","ids":[1,3],'
-        '"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}\n'
-        "⚖️ Kim wins — fruit is fine.",
+        (
+            '{"kind":"verdict","winner":"Kim","ids":[1,3],'
+            '"aliases":{"new":[{"alias":"Al","user":"u2","message_id":"2"}]}}\n'
+            "⚖️ Kim wins — fruit is fine."
+        ),
     ],
     ids=["trailer", "old-header"],
 )
@@ -577,7 +581,7 @@ async def test_partials_start_about_a_second_after_the_first_body_token(db):
 
     header = '{"kind":"verdict","winner":"Kim"' + " " * 200 + "}"
     reply = header + "\n⚖️ Kim wins — " + "because reasons " * 30 + '\n{"ids":[1]}'
-    r, rec, arb = await _skip_path_run(db, reply, chunk=5, monotonic=mono)
+    r, rec, _arb = await _skip_path_run(db, reply, chunk=5, monotonic=mono)
     assert r.kind == "verdict"
     assert rec.partials
     # first partial: shortly after the body began, never with header text
@@ -758,7 +762,7 @@ def test_trailer_never_leaks_into_final_or_partials():
             final = split_trailer(prefix)[1]
             assert not _LEAK.search(final), (full, cut, final)
             assert not _LEAK.search(filter_output(final, ANSWER, final=True))
-        trailer, body = split_trailer(full)
+        trailer, _body = split_trailer(full)
         assert trailer is not None and trailer["ids"] == [1, 2], full
 
 

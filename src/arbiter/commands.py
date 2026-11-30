@@ -7,7 +7,7 @@ import contextlib
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 from zoneinfo import ZoneInfo
 
 import discord
@@ -27,11 +27,8 @@ log = logging.getLogger(__name__)
 
 AUTOCOMPLETE_TIMEOUT = 2.0
 
-# Kept for callers/tests that import them from here; the wording lives in arbiter.messages.
+# Kept for tests that import it from here; the wording lives in arbiter.messages.
 WATCH_NOTICE = msg.WATCH_NOTICE
-UNWATCH_NOTICE = msg.UNWATCH_NOTICE
-NOT_WATCHED_HINT = msg.NOT_WATCHED
-NO_HISTORY_HINT = msg.NO_HISTORY
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +272,7 @@ def mark_answered(interaction: Any) -> None:
 
 def was_answered(interaction: Any) -> bool:
     extras = getattr(interaction, "extras", None)
-    return isinstance(extras, dict) and bool(extras.get(ANSWERED))
+    return isinstance(extras, dict) and bool(cast("dict[str, Any]", extras).get(ANSWERED))
 
 
 async def reply_private(interaction: discord.Interaction, text: str, *, ephemeral: bool) -> None:
@@ -348,7 +345,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             bot.note_refusal(kind, gid, cid, "no_history")
             await reply_private(interaction, msg.NO_HISTORY, ephemeral=ephemeral)
             return None
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        assert interaction.guild_id is not None  # noqa: S101
+        assert interaction.channel_id is not None  # noqa: S101
         ticket = await bot.gate(
             interaction.guild_id, interaction.channel_id, interaction.user.id, exempt=exempt
         )
@@ -367,7 +365,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             await bot.run_interaction_summon(interaction, req, ticket, ephemeral=ephemeral)
 
     def base_req(interaction: discord.Interaction, text: str, mode: Any, topic: str | None):
-        assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
+        assert interaction.guild_id is not None  # noqa: S101
+        assert interaction.channel_id is not None  # noqa: S101
         return SummonRequest(
             guild_id=interaction.guild_id,
             channel_id=interaction.channel_id,
@@ -524,7 +523,9 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             await answer(interaction, msg.CANT_WATCH_HERE)
             return
         # Permission is checked in the *target* channel, not where the command was run.
-        if not can_manage_channels(target.permissions_for(interaction.user)):
+        # guild_only: the invoker is a Member
+        member = cast("discord.Member", interaction.user)
+        if not can_manage_channels(target.permissions_for(member)):
             await answer(interaction, msg.need_manage_channels(channel_label(target)))
             return
         w = await bot.db.get_watched(target.id)
@@ -552,7 +553,9 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if target is None:
             await answer(interaction, msg.CANT_WATCH_HERE)
             return
-        if not can_manage_channels(target.permissions_for(interaction.user)):
+        # guild_only: the invoker is a Member
+        member = cast("discord.Member", interaction.user)
+        if not can_manage_channels(target.permissions_for(member)):
             await answer(interaction, msg.need_manage_channels(channel_label(target)))
             return
         ok = await bot.db.unwatch_channel(target.id)
@@ -562,7 +565,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         bot.unwatch_local(target.id)
         if hasattr(target, "send"):
             with contextlib.suppress(discord.HTTPException):
-                await target.send(msg.UNWATCH_NOTICE, allowed_mentions=NO_MENTIONS)
+                messageable = cast("discord.abc.Messageable", target)
+                await messageable.send(msg.UNWATCH_NOTICE, allowed_mentions=NO_MENTIONS)
         await answer(interaction, msg.unwatched(channel_label(target)))
 
     # ---------------------------------------------------------------- admin

@@ -33,7 +33,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from arbiter.db import Database
@@ -102,7 +102,7 @@ def pre_restore_name(now: float | None = None) -> str:
 # ---------------------------------------------------------------------------
 # Low-level, synchronous (run in a worker thread)
 # ---------------------------------------------------------------------------
-def _query_ro(path: str | Path, *sql: str) -> list[list[tuple]]:
+def _query_ro(path: str | Path, *sql: str) -> list[list[tuple[Any, ...]]]:
     """Run queries on a read-only connection. Falls back to ``immutable=1`` for WAL-mode
     copies (older backups) in a directory we cannot create a ``-shm`` file in."""
     last: sqlite3.Error | None = None
@@ -366,7 +366,7 @@ def existing_pre_migrate(backup_dir: Path, from_v: int, to_v: int) -> Path | Non
 
 def prune_pre_migrate_pair(backup_dir: Path, from_v: int, to_v: int, keep: Path) -> list[Path]:
     """Keep only ``keep`` among the pre-migrate copies for this from/to pair."""
-    removed = []
+    removed: list[Path] = []
     for p in Path(backup_dir).glob(f"{PRE_MIGRATE_PREFIX}v{from_v}-to-v{to_v}-*.sqlite3"):
         if p != keep:
             with contextlib.suppress(OSError):
@@ -529,7 +529,8 @@ def restore(
     v = verify_backup(src)
     if not v.ok:
         raise BackupError(f"backup failed verification: {v.integrity}")
-    assert v.schema_version is not None and v.messages is not None  # noqa: S101
+    assert v.schema_version is not None  # noqa: S101
+    assert v.messages is not None  # noqa: S101
     if v.schema_version < 1:
         raise BackupError("backup has no schema version: not an Arbiter database")
     if v.schema_version > max_schema:
@@ -654,7 +655,7 @@ async def run_backup(
         await db.set_meta(META_LAST, result.to_json())
         if result.ok:
             await db.set_meta(META_LAST_OK, result.to_json())
-    except Exception:  # noqa: BLE001 - recording the outcome must not mask the result
+    except Exception:  # recording the outcome must not mask the result
         log.exception("could not record backup result")
     return result
 
@@ -671,7 +672,7 @@ async def _copy_backup(
         log.warning("Could not copy backup to BACKUP_COPY_DIR %s: %s", copy_dir, exc)
     try:
         await db.set_meta(META_COPY_LAST, copy.to_json())
-    except Exception:  # noqa: BLE001
+    except Exception:
         log.exception("could not record backup copy result")
     return copy
 
