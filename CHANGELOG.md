@@ -193,9 +193,32 @@ Owner decision 2026-11-30 (see `docs/OPEN_QUESTIONS.md` #28). No schema change.
 - A trailer object could be re-formed from the text around a removed one and get posted.
 - Limiter pruning rescanned its maps on every claim during bursts.
 
-## Round 13 — prompt & token efficiency + offline evals — open (#24)
+## Round 13 — prompt & token efficiency + offline evals — (#24)
 
-Not merged yet; see [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md) item 27.
+Rebased onto the Anthropic provider, personalities and bounded question context (#29–#33).
+Live eval still outstanding: see [docs/OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md) item 27.
+
+### Added
+- `evals/`: 27 labelled cases on the real pipeline and the real provider clients
+  (`--provider openrouter|anthropic`, `--personality`), offline by default (scripted model on
+  an in-process SDK stand-in, simulated prompt caching) and `--live` opt-in; format checks,
+  token inventory, cache-stability check, latency, cost. Runs in CI for both providers
+  (`tests/test_evals.py`).
+
+### Changed
+- System prompts are prefix-stable: every one starts with the same security block, all
+  arbiter modes share one core, judging modes also share the verdict rules; only the task,
+  limit and trailer request differ at the end (the personality fragment stays last, after the
+  Anthropic cache breakpoint).
+- Arbiter fact-check rule: a side's factually wrong key claim counts against them and the
+  verdict says so briefly with the correct fact. `based` names it as relaxed along with the
+  "judge substance" rule (vibes rulings still need the wink).
+- Shorter selector / planner / arbiter / alias wording (system prompts −8.6 % tokens over
+  the eval run); trailer ids may be ranges (`3-9`); tl;dr/summary on the selector-skip path
+  no longer ask for trailer ids (alias-only trailer instead).
+- Output budgets sized from the caps (arbiter 600, summary 800, selector 2000, planner 500)
+  plus 1000 tokens when an OpenRouter client's reasoning is on (primary or fallback model);
+  Anthropic keeps its own 2048-token thinking headroom on top.
 
 ## Round 12 — resilience — 2026-11-30 (#23)
 

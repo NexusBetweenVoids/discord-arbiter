@@ -557,8 +557,8 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 uv sync
 cp .env.example .env              # DISCORD_TOKEN, LLM_API_KEY; DB_PATH=./data/arbiter.sqlite3 locally
 uv run python -m arbiter
-uv run ruff check src tests && uv run ruff format --check src tests
-uv run pyright                    # strict for src/, basic for tests/
+uv run ruff check src tests evals && uv run ruff format --check src tests evals
+uv run pyright                    # strict for src/, basic for tests/ and evals/
 uv run pytest -n auto             # unit suite, mocked LLM; integration tests skip themselves
 uvx pre-commit install            # optional: gitleaks + ruff hooks
 ```
@@ -584,8 +584,32 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `TRUSTED_BOT_IDS`, and cleans up its threads and messages afterwards
   (`python -m tests.integration.cleanup [--dry-run] [--all]`). How to run it on the Docker
   host: [docs/RUNBOOK.md](docs/RUNBOOK.md#live-integration-run).
-- **Offline evals** (labelled cases scored for correctness and format, fake or live model) are
-  proposed in PR #24 (round 13) and not on `main` yet.
+- **Offline evals** ([evals/](evals/)): 27 labelled cases built from the chat fixtures
+  (verdict winners, planted factual errors, factual Q&A, clarify, single-person judgements,
+  injection attempts, recall, tl;dr/summary coverage, follow-ups, appeal). They run the real
+  pipeline (prompts, rendering, output filter, personality) on a temporary database, through
+  the bot's real client for `--provider openrouter|anthropic`, and score correctness, raw
+  format compliance (header, trailer, line/char caps, no ids), output tokens, latency, the
+  input-token inventory and prompt caching (the cacheable system block must be byte-stable;
+  blocks under Anthropic's 512-token minimum are flagged). Offline (the default) a scripted
+  model answers through an in-process SDK stand-in, no network or key; CI runs that for both
+  providers (`tests/test_evals.py`). `--live` is opt-in and reads keys from the environment
+  only:
+
+  ```sh
+  uv run python -m evals.run --provider anthropic         # offline, scripted answers
+  uv run python -m evals.run --personality based          # neutral (default) / spicy / roast / based
+  ANTHROPIC_API_KEY=… uv run python -m evals.run --provider anthropic --live --json evals-live.json
+  LLM_API_KEY=… LLM_MODEL=deepseek/deepseek-v4.1-flash-1017 \
+    uv run python -m evals.run --provider openrouter --live --json evals-live.json
+  uv run --with tiktoken python -m evals.run --inventory  # o200k token counts instead of len/4
+  ```
+
+  `-k <regex>` picks cases by id/category (e.g. `-k planted`), `--repeat N` reruns them. Live
+  anthropic also reads `LLM_MODEL` (default `claude-opus-5-5`), `LLM_EFFORT` (default `low`),
+  `SELECTOR_MODEL` / `SELECTOR_EFFORT`; live openrouter `LLM_BASE_URL`, `LLM_REASONING` and
+  `OPENROUTER_PROVIDER_PREFS`. Under `based`, a verdict that admits a vibes ruling ("factually
+  wrong, spiritually correct") passes the winner checks.
 
 Images are built by the `Publish image` workflow: multi-arch, cosign keyless-signed, with SBOM
 and SLSA provenance. Verify with cosign v3+:

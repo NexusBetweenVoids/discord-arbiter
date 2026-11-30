@@ -38,7 +38,7 @@ from arbiter.clarify import (
     continue_clarified,
 )
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
-from arbiter.llm import CallInfo, ChatModel, LLMError
+from arbiter.llm import REASONING_OFF, CallInfo, ChatModel, LLMError
 from arbiter.output import LIMITS_BY_KIND, extract_urls, filter_output
 from arbiter.recall import (
     RecallPlan,
@@ -86,13 +86,17 @@ from arbiter.window import (
 
 log = logging.getLogger(__name__)
 
-# Model budgets. Our output filter enforces the visible length (≤600 chars), so these only need
-# to be generous enough that reasoning tokens / a JSON header never truncate an answer.
-ARBITER_MAX_TOKENS = 1200
-SUMMARY_MAX_TOKENS = 1600
+# Model output budgets (max_tokens), sized from what each call may visibly produce: a ≤450-char
+# reply is ~150 tokens and a ≤600-char summary ~200, plus the JSON header; the skip path adds
+# the trailer (ids as ranges, aliases). Reasoning tokens also count against max_tokens, so a
+# client whose reasoning isn't off gets REASONING_ALLOWANCE on top (see output_budget). An
+# empty or length-truncated reply is still retried once with reasoning off and twice the budget.
+ARBITER_MAX_TOKENS = 600
+SUMMARY_MAX_TOKENS = 800
 ALIAS_HEADER_TOKENS = 300
-SELECTOR_MAX_TOKENS = 4000
-RECALL_PLANNER_MAX_TOKENS = 800
+SELECTOR_MAX_TOKENS = 2000
+RECALL_PLANNER_MAX_TOKENS = 500
+REASONING_ALLOWANCE = 1000
 RETRY_BUDGET_FACTOR = 2
 LOW_CONFIDENCE = 0.5
 ALREADY_RULED = msg.ALREADY_RULED
@@ -167,6 +171,24 @@ class Progress(Protocol):
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
+def reasoning_on(model: ChatModel) -> bool:
+    """Whether a call on ``model`` may spend reasoning tokens. A ResilientChat (round 12) is
+    checked through its primary and fallback clients: either one may answer the call."""
+    targets: list[Any] = (
+        [getattr(model, "primary", None), getattr(model, "fallback", None)]
+        if hasattr(model, "primary")
+        else [model]
+    )
+    return any(
+        t is not None and getattr(t, "reasoning", REASONING_OFF) != REASONING_OFF for t in targets
+    )
+
+
+def output_budget(model: ChatModel, visible: int) -> int:
+    """``visible`` output tokens, plus room for reasoning unless the client has it off."""
+    return visible + REASONING_ALLOWANCE if reasoning_on(model) else visible
+
+
 def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) -> bool:
     """SPEC §4.2: skip call 1 only when the window is small by messages AND by tokens.
 
@@ -408,6 +430,7 @@ class Pipeline:
                     return header, "", early, info, dangling
             return header, body, None, info, dangling
 
+        max_tokens = output_budget(self.arbiter, max_tokens)
         header, body, early, info, dangling = await attempt(max_tokens, False)
         if early is not None:
             return header, "", early
@@ -580,13 +603,16 @@ class Pipeline:
         ]
         out: SelectorOutput | None = None
         raw = ""
+        # The retry (reasoning off) gets twice the first attempt's effective budget, as the
+        # arbiter's does: never less than the attempt that just failed.
+        budget = output_budget(self.selector, SELECTOR_MAX_TOKENS)
         for attempt in (1, 2):
             info = CallInfo()
             try:
                 raw = await self.selector.complete(
                     messages,
                     json_mode=True,
-                    max_tokens=SELECTOR_MAX_TOKENS,
+                    max_tokens=budget if attempt == 1 else budget * RETRY_BUDGET_FACTOR,
                     reasoning_off=attempt > 1,
                     info=info,
                 )
@@ -882,11 +908,15 @@ class Pipeline:
                 "candidate_aliases": cand_aliases,
             }
 
-        # Trailer ids are only used on the skip path (verdict basis); with the selector the
-        # selection is the basis, so the model needn't spend output tokens on them.
-        system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled, want_ids=skip)
-        if skip:
-            system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
+        # Trailer ids are only used on the skip path, as the basis of a verdict; with the
+        # selector the selection is the basis, and tldr/summary never become verdicts, so the
+        # model needn't spend output tokens on them (a 100-message tldr would list 100 ids).
+        system = prompts.arbiter_system(
+            mode,
+            verdicts_enabled=verdicts_enabled,
+            want_ids=skip and mode in ("auto", "verdict"),
+            alias_duties=skip,
+        )
         if self.cfg.evidence_links and verdicts_enabled and mode in ("auto", "verdict"):
             system += "\n\n" + evidence.KEY_PROMPT
         if self.cfg.verdict_reason and verdicts_enabled and mode in ("auto", "verdict"):
@@ -1198,7 +1228,9 @@ class Pipeline:
         ]
         try:
             raw = await self.selector.complete(
-                messages, json_mode=True, max_tokens=RECALL_PLANNER_MAX_TOKENS
+                messages,
+                json_mode=True,
+                max_tokens=output_budget(self.selector, RECALL_PLANNER_MAX_TOKENS),
             )
             return RecallPlan.model_validate(extract_json_object(raw))
         except (SelectorError, ValidationError, LLMError) as exc:

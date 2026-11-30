@@ -814,7 +814,7 @@ async def test_ids_trailer_only_requested_on_the_skip_path(db):
     from .fakes.llm import FakeLLM
 
     _, _, arb = await _skip_path_run(db, '{"kind":"answer","winner":null}\nok')
-    assert '{"ids":[<short ids>]}' in arb.calls[0]["messages"][0]["content"]
+    assert '{"ids":[' in arb.calls[0]["messages"][0]["content"]
     await db.insert_messages([msg(f"f{i}", id=900 + i, t=NOW - 200 + i) for i in range(150)])
     sel = FakeLLM([json.dumps({"intent": "verdict", "confidence": 0.9, "message_ids": ["1-3"]})])
     arb2 = FakeLLM(['{"kind":"verdict","winner":"Kim"}\n⚖️ Kim wins — reasons.'])

@@ -116,11 +116,12 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
 
 ## Open — pending work
 
-27. **Round 13 (PR #24, open): prompt & token efficiency + offline eval harness.** Owner
-    action: run the live eval on `main` and on the branch
-    (`uv run python -m evals.run --live --json evals-live.json` with the production model) and
-    compare the `planted_error` category and `format_ok` counts before merging. It may need a
-    rebase onto rounds 14–17.
+27. **Round 13 (PR #24, open): prompt & token efficiency + offline eval harness.** Rebased
+    onto #29–#33; the offline eval passes for both providers in CI. Owner action: run the
+    live eval on `main` and on the branch with the production provider (e.g.
+    `ANTHROPIC_API_KEY=… uv run python -m evals.run --provider anthropic --live --json
+    evals-live.json`, plus `--personality based` if that is the server default) and compare
+    the `planted_error` category and `format_ok` counts before merging.
 28. **Opt-in feature PRs** (no schema change). *Resolved — owner decision 2026-11-30:* all
     five merged.
     - #13 Ledger: approved as-is — off by default (`LEDGER_DEFAULT_ENABLED=false`,
