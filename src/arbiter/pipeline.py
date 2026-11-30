@@ -447,8 +447,13 @@ def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
     Every ``{"ids"…`` / ``{"aliases"…`` object is removed wherever it sits (own line, end of
     a line, mid-body) and its ids/aliases are collected; an undecodable one (cut off by
     max_tokens) is dropped with everything after it. A fence is removed only when it opened
-    the trailer (and its closing fence right after it)."""
+    the trailer (and its closing fence right after it).
+
+    ``aliases`` count only from the LAST trailer object (and not at all when a cut-off one
+    follows it): an object earlier in the body may be the model quoting a chat message that
+    forged one, and alias feedback writes to the database."""
     trailer: dict[str, Any] = {}
+    last_aliases: Any = None
     out: list[str] = []
     pos = 0
     dangling = False
@@ -470,7 +475,9 @@ def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
             out.append(body[pos:cut])
             dangling = True
             break
-        trailer.update({k: v for k, v in obj.items() if k in TRAILER_KEYS})
+        if "ids" in obj:
+            trailer["ids"] = obj["ids"]
+        last_aliases = obj.get("aliases")
         cut_start, cut_end, own_line = _line_bounds(body, start, end)
         if own_line and _is_opening_fence(body, cut_start):
             fence_start = body.rfind("\n", 0, cut_start - 1) + 1
@@ -481,6 +488,8 @@ def _split_trailer(body: str) -> tuple[dict[str, Any] | None, str, bool]:
                 cut_end = len(body) if nl < 0 else nl + 1
         out.append(body[pos:cut_start])
         pos = cut_end
+    if last_aliases is not None and not dangling:
+        trailer["aliases"] = last_aliases
     text = "".join(out)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return (trailer or None), text, dangling

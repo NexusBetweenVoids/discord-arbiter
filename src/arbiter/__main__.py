@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import sys
 from typing import Any
@@ -20,6 +21,24 @@ EXIT_CONFIG = 2
 EXIT_AUTH = 3
 EXIT_INTENTS = 4
 EXIT_STORAGE = 5
+
+
+# Third-party loggers that log request bodies / SQL parameters (i.e. chat content) or gateway
+# payloads at DEBUG: never below INFO, even with LOG_LEVEL=DEBUG.
+QUIET_LOGGERS = ("discord", "openai", "httpx", "httpcore", "aiosqlite")
+
+
+def harden_process() -> None:
+    """Files we create (database, -wal/-shm, backups, copies) are owner-only: they hold
+    private chat history and sit on a host bind mount / NAS."""
+    os.umask(0o077)
+
+
+def apply_log_level(level: str) -> None:
+    root = logging.getLogger()
+    root.setLevel(level.upper())
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(max(logging.INFO, root.level))
 
 
 def load_settings() -> Settings | None:
@@ -135,6 +154,7 @@ async def _run_locked(settings: Settings) -> int:
 
 
 def main() -> int:
+    harden_process()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -142,9 +162,7 @@ def main() -> int:
     settings = load_settings()
     if settings is None:
         return EXIT_CONFIG
-    logging.getLogger().setLevel(settings.log_level.upper())
-    # discord.py is chatty at DEBUG; keep it at INFO unless explicitly asked.
-    logging.getLogger("discord").setLevel(max(logging.INFO, logging.getLogger().level))
+    apply_log_level(settings.log_level)
     log.info("Arbiter %s (%s) starting; model %s", version, commit, settings.llm_model)
     try:
         return asyncio.run(run_bot(settings))

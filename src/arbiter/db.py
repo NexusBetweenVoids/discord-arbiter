@@ -22,6 +22,7 @@ import aiosqlite
 from arbiter.backup import (
     BackupError,
     existing_pre_migrate,
+    make_private,
     pre_migrate_name,
     prune_pre_migrate_pair,
     snapshot,
@@ -344,6 +345,10 @@ class Database:
             await conn.execute("PRAGMA synchronous=NORMAL")
             await conn.execute("PRAGMA foreign_keys=ON")
             await conn.execute("PRAGMA busy_timeout=5000")
+            if path != ":memory:":
+                # Private chat history: owner-only, also for files an older version created
+                # under a 022 umask (SQLite gives new -wal/-shm files the database's mode).
+                make_private(path, sidecars=True)
             db = cls(conn, path)
             if backup_dir is None and path != ":memory:":
                 backup_dir = default_backup_dir(path)

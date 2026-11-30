@@ -186,6 +186,7 @@ async def _run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)  # backups / restored databases hold private chat history
     p = argparse.ArgumentParser(prog="python -m arbiter.admin")
     p.add_argument("--db", help="SQLite path (default: $DB_PATH)")
     sub = p.add_subparsers(dest="cmd", required=True)

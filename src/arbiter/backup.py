@@ -146,6 +146,23 @@ def _fsync_path(path: Path, *, directory: bool = False) -> None:
         os.close(fd)
 
 
+# Databases and backups hold private chat history: owner-only, whatever the umask
+# (also on a shared BACKUP_COPY_DIR / NAS and the host's bind mount).
+PRIVATE_MODE = 0o600
+
+
+def make_private(path: str | Path, *, sidecars: bool = False) -> None:
+    """chmod 600 ``path`` (and its -wal/-shm/-journal with ``sidecars``); best effort: a
+    file we don't own (e.g. an operator's copy) is left alone."""
+    parts = [Path(path)]
+    if sidecars:
+        parts += [Path(f"{path}{s}") for s in ("-wal", "-shm", "-journal")]
+    for p in parts:
+        with contextlib.suppress(OSError):
+            if p.exists() and (p.stat().st_mode & 0o777) != PRIVATE_MODE:
+                os.chmod(p, PRIVATE_MODE)
+
+
 TEMP_SUFFIXES = ("", "-journal", "-wal", "-shm")
 STALE_TEMP_SECONDS = 3600
 
@@ -198,6 +215,7 @@ def snapshot(src: str, dest: Path) -> int:
         result = integrity_check(tmp)
         if result != "ok":
             raise BackupError(f"integrity_check failed on the copy: {result}")
+        os.chmod(tmp, PRIVATE_MODE)
         _fsync_path(tmp)
         os.replace(tmp, dest)
         _fsync_path(dest.parent, directory=True)
@@ -344,6 +362,7 @@ def copy_to_dir(
         result = integrity_check(tmp)
         if result != "ok":
             raise BackupError(f"integrity_check failed on the copy: {result}")
+        os.chmod(tmp, PRIVATE_MODE)
         _fsync_path(tmp)
         os.replace(tmp, dest)
         _fsync_path(copy_dir, directory=True)
@@ -378,6 +397,7 @@ def _raw_copy(db: Path, dest: Path) -> None:
         part = Path(f"{db}{suffix}")
         if part.exists():
             shutil.copyfile(part, Path(f"{dest}{suffix}"))
+            make_private(Path(f"{dest}{suffix}"))
 
 
 def restore(
@@ -448,6 +468,7 @@ def restore(
                 Path(f"{tmp}{suffix}").unlink()
         if result != "ok":
             raise BackupError(f"integrity_check failed on the copied file: {result}")
+        os.chmod(tmp, PRIVATE_MODE)
         if db.exists() and os.geteuid() == 0:  # pragma: no cover - keep the bot's ownership
             st = db.stat()
             os.chown(tmp, st.st_uid, st.st_gid)

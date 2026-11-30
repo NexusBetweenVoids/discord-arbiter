@@ -8,6 +8,8 @@ from dataclasses import dataclass
 
 import discord
 
+from arbiter.prompts import INVISIBLE
+
 # Nothing the bot sends may ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
 
@@ -21,7 +23,11 @@ _SLASH_MENTION = re.compile(r"</([\w -]{1,64}):\d{5,25}>")
 _MASS = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
 _AT_NAME = re.compile(r"(?<![\w<])@(?=[A-Za-z0-9_])")
 _HEADING = re.compile(r"(?m)^\s*(?:#{1,3}|-#)\s+")
-_ZERO_WIDTH = re.compile(r"[​-‏⁠﻿]")
+# Discord turns these into invite embeds even without a scheme.
+_INVITE = re.compile(
+    r"(?i)\b(?:discord(?:app)?\.com/invite|discord\.(?:gg|me|io|li)|dsc\.gg)/[\w-]+"
+)
+_SCHEME = re.compile(r"(?i)^(?:https?://)?(?:www\.)?")
 
 TRAILING_PUNCT = ".,;:!?'\")]}"
 
@@ -69,6 +75,8 @@ def extract_urls(texts: Iterable[str]) -> set[str]:
     for t in texts:
         for m in _URL.finditer(t):
             urls.add(_norm_url(m.group(0)))
+        for m in _INVITE.finditer(t):
+            urls.add(_norm_url(m.group(0)))
     return urls
 
 
@@ -91,7 +99,10 @@ def filter_output(
     are removed. ``final`` marks a final answer, which never starts with a status emoji."""
     allowed = {_norm_url(u) for u in allowed_urls}
     names = names or {}
-    t = _ZERO_WIDTH.sub("", text).replace("\r", "")
+    t = INVISIBLE.sub("", text).replace("\r", "")
+    # Mentions become display names FIRST, so a name (attacker-chosen) passes every filter
+    # below like model text does: a name can't smuggle a link, invite, ping or heading.
+    t = _USER_MENTION.sub(lambda m: INVISIBLE.sub("", names.get(int(m.group(1)), "someone")), t)
 
     # Masked links: keep only the label unless the target is an allowed source URL.
     def _masked(m: re.Match[str]) -> str:
@@ -110,7 +121,16 @@ def filter_output(
         return (core if _norm_url(core) in allowed else "[link removed]") + tail
 
     t = _URL.sub(_url, t)
-    t = _USER_MENTION.sub(lambda m: names.get(int(m.group(1)), "someone"), t)
+    bare_allowed = {_SCHEME.sub("", u) for u in allowed}
+    t = _INVITE.sub(
+        lambda m: (
+            m.group(0)
+            if _SCHEME.sub("", _norm_url(m.group(0))) in bare_allowed
+            else "[link removed]"
+        ),
+        t,
+    )
+    t = _USER_MENTION.sub("someone", t)  # a name that itself contained a mention
     t = _ROLE_MENTION.sub("a role", t)
     t = _CHANNEL_MENTION.sub("a channel", t)
     t = _SLASH_MENTION.sub(lambda m: f"/{m.group(1)}", t)

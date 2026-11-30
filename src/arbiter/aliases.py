@@ -22,6 +22,8 @@ from pydantic import BaseModel, Field
 from arbiter.db import Database
 
 MAX_ALIAS_LEN = 32
+# Manual aliases one member can carry (keeps prompts and /aliases list bounded).
+MAX_MANUAL_ALIASES = 10
 
 INJECTABLE = ("confirmed", "manual")
 
@@ -301,6 +303,15 @@ class AliasStore:
         err = validate_alias(alias, ignored)
         if err:
             return err
+        norm = normalize(alias)
+        # Another member's real name is never an alias (no claiming "Bob" for yourself: the
+        # model and /recall would mix the two people up). Same rule as for AI observations.
+        for uid, names in (await self.db.get_members(guild_id)).items():
+            if uid != user_id and norm in {normalize(n) for n in names if n}:
+                return "That's another member's name, so it can't be an alias."
+        manual = await self.db.list_aliases(guild_id, ["manual"], [user_id])
+        if len(manual) >= MAX_MANUAL_ALIASES and norm not in {r["alias_norm"] for r in manual}:
+            return f"A member can have at most {MAX_MANUAL_ALIASES} manual aliases."
         await self.db.upsert_alias(
             guild_id, normalize(alias), clean_alias(alias), user_id, "manual", "manual"
         )
@@ -390,8 +401,16 @@ def parse_alias_feedback(raw: Any) -> AliasFeedback:
     return AliasFeedback(**out)
 
 
-def format_alias_list(rows: Iterable, names: Mapping[int, str], *, max_lines: int = 15) -> str:
-    """Compact `/aliases list` output, grouped by member, capped."""
+def format_alias_list(
+    rows: Iterable,
+    names: Mapping[int, str],
+    *,
+    max_lines: int = 15,
+    per_member: int = 8,
+    max_chars: int = 1900,
+) -> str:
+    """Compact `/aliases list` output, grouped by member, capped (lines, aliases per member
+    and characters: it must always fit in one Discord message)."""
     grouped: dict[int, list[str]] = defaultdict(list)
     for r in rows:
         mark = "" if r["status"] == "confirmed" else " ✎"
@@ -400,9 +419,18 @@ def format_alias_list(rows: Iterable, names: Mapping[int, str], *, max_lines: in
         return "No known aliases yet."
     lines = []
     items = sorted(grouped.items(), key=lambda kv: names.get(kv[0], "").casefold())
+    footer = "✎ = set manually"
+    budget = max_chars - len(footer) - 40  # room for the footer and a "…and N more" line
+    shown = 0
     for uid, al in items[:max_lines]:
-        lines.append(f"**{names.get(uid, 'unknown member')}**: {', '.join(sorted(al))}")
-    if len(items) > max_lines:
-        lines.append(f"…and {len(items) - max_lines} more members.")
-    lines.append("✎ = set manually")
+        al = sorted(al)
+        extra = f" (+{len(al) - per_member} more)" if len(al) > per_member else ""
+        line = f"**{names.get(uid, 'unknown member')}**: {', '.join(al[:per_member])}{extra}"
+        if sum(len(x) + 1 for x in lines) + len(line) > budget:
+            break
+        lines.append(line)
+        shown += 1
+    if len(items) > shown:
+        lines.append(f"…and {len(items) - shown} more members.")
+    lines.append(footer)
     return "\n".join(lines)

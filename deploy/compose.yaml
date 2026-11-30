@@ -69,6 +69,9 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
+    # Runs as uid 10001 and needs no Linux capabilities at all.
+    cap_drop:
+      - ALL
     healthcheck:
       # Healthy while the bot touches /data/heartbeat (every 30 s while connected).
       test: ["CMD", "python", "-m", "arbiter.healthcheck"]

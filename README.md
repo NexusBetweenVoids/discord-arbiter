@@ -50,9 +50,14 @@ Full design: [docs/SPEC.md](docs/SPEC.md).
 - **Safety**: chat data is sent as delimited, escaped JSON marked untrusted; selector output is
   schema-validated and ids are checked against the candidate set; every reply goes through an
   output filter (line/char caps, mentions stripped, links only if they appeared in the source
-  messages) and is sent with `allowed_mentions=none`.
+  messages) and is sent with `allowed_mentions=none`. Invisible Unicode (zero-width, bidi,
+  tag characters) is stripped both ways. Only members who can read the channel's history
+  (View Channel + Read Message History) can summon Arbiter there.
 - **Usage limits**: per-user (20 s) and per-channel (5 s) cooldowns, per-guild daily cap (200,
-  overridable per guild via the admin CLI), all switchable with `LIMITS_ENABLED`.
+  overridable per guild via the admin CLI), all switchable with `LIMITS_ENABLED`. A follow-up
+  reply to a verdict skips the cooldowns once per member and verdict.
+- **Private files**: the database, its `-wal`/`-shm` and every backup / `BACKUP_COPY_DIR` copy
+  are created owner-only (mode 600; umask 077).
 - Status reply within a second (`🔍 Reading 143 messages…` → `⚖️ Deliberating…`), edited into
   the answer; streaming edits only after ~2 s and at most every 1.5 s.
 

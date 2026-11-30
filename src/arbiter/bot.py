@@ -7,6 +7,7 @@ import contextlib
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Coroutine, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -41,6 +42,7 @@ COUNT_CACHE_TTL = 300.0
 # Progress edits are spaced at least this far apart: with the final edit that keeps a summon
 # within Discord's ~5 edits / 5 s per channel, so discord.py never sits out a 429.
 EDIT_MIN_INTERVAL = 1.25
+FOLLOW_UP_MEMORY = 10_000
 
 
 def make_intents() -> discord.Intents:
@@ -245,6 +247,8 @@ class ArbiterBot(discord.Client):
         )
         self._tasks: set[asyncio.Task[Any]] = set()
         self._count_cache: dict[int, tuple[float, int]] = {}
+        # (verdict id, user id) pairs that already used their cooldown-free follow-up.
+        self._follow_ups: OrderedDict[tuple[int, int], None] = OrderedDict()
         # Roots of a /watch whose thread import jobs are still being created.
         self._enumerating: set[int] = set()
         commands.register(self)
@@ -525,11 +529,22 @@ class ArbiterBot(discord.Client):
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
             return  # paused: record, but stay silent
-        follow_up = reply_to_id is not None and (
-            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id) is not None
+        if not self.member_can_read_history(message):
+            with contextlib.suppress(discord.HTTPException):
+                await message.reply(
+                    commands.NO_HISTORY_HINT, mention_author=False, allowed_mentions=NO_MENTIONS
+                )
+            return
+        prev = (
+            await self.db.verdict_by_bot_message(message.channel.id, reply_to_id)
+            if reply_to_id is not None
+            else None
         )
         # Clarify replies and follow-ups on a verdict continue an earlier summon: no cooldown
-        # (they still count toward the daily cap).
+        # (they still count toward the daily cap). A follow-up is exempt once per user and
+        # verdict — otherwise replying to an old verdict again and again would be a way around
+        # every cooldown. (No await between this check and the cooldown claim below.)
+        follow_up = prev is not None and self._claim_follow_up(prev.id, message.author.id)
         ticket = await self.limiter.acquire(
             message.guild.id,
             message.channel.id,
@@ -554,6 +569,25 @@ class ArbiterBot(discord.Client):
             clarified=decision.clarify is not None,
         )
         await self.run_summon(req, MessageProgress(message), ticket, typing_channel=message.channel)
+
+    @staticmethod
+    def member_can_read_history(message: Any) -> bool:
+        """The summoner can read this channel's history (see commands.can_read_history)."""
+        try:
+            perms = message.channel.permissions_for(message.author)
+        except Exception:  # noqa: BLE001 - e.g. author not a guild member: no answer
+            return False
+        return commands.can_read_history(perms)
+
+    def _claim_follow_up(self, verdict_id: int, user_id: int) -> bool:
+        """True the first time ``user_id`` follows up on ``verdict_id`` (synchronous)."""
+        key = (verdict_id, user_id)
+        if key in self._follow_ups:
+            return False
+        self._follow_ups[key] = None
+        while len(self._follow_ups) > FOLLOW_UP_MEMORY:
+            self._follow_ups.popitem(last=False)
+        return True
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         await self.ingestor.on_raw_edit(payload.message_id, dict(payload.data))
