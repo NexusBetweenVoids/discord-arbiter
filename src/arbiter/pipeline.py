@@ -25,8 +25,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
+from arbiter import evidence, prompts, telemetry
 from arbiter import messages as msg
-from arbiter import prompts, telemetry
 from arbiter.aliases import AliasFeedback, AliasStore, parse_alias_feedback
 from arbiter.clarify import (
     CLARIFY_DEFAULT,
@@ -114,6 +114,9 @@ class PipelineConfig:
     # interval (SPEC §3.4); the progress editor additionally spaces Discord edits.
     stream_after_seconds: float = 1.0
     stream_interval_seconds: float = 1.5
+    # EVIDENCE_LINKS: the arbiter names the deciding message (short id, hidden header) and a
+    # code-built jump link to it is appended to the verdict (arbiter.evidence).
+    evidence_links: bool = False
 
 
 Mode = Literal["ask", "tldr", "summary", "recall"]
@@ -792,6 +795,8 @@ class Pipeline:
         system = prompts.arbiter_system(mode, verdicts_enabled=verdicts_enabled, want_ids=skip)
         if skip:
             system += "\n\n" + prompts.ARBITER_ALIAS_DUTIES
+        if self.cfg.evidence_links and verdicts_enabled and mode in ("auto", "verdict"):
+            system += "\n\n" + evidence.KEY_PROMPT
         user = prompts.data_block(payload) + "\nReply now, following the OUTPUT FORMAT."
         allowed_urls = extract_urls(m.content for m in selected)
         if replied is not None:
@@ -902,6 +907,21 @@ class Pipeline:
                     created_at=self.clock(),
                     cache_key=message_set_key(cache_ids),
                 )
+            )
+        if self.cfg.evidence_links:
+            # Only the reply gets the link; the stored answer (cache, follow-ups, appeals) not.
+            body = evidence.append_link(
+                body,
+                evidence.resolve(
+                    header,
+                    sel_rendered.short_to_id,
+                    selected,
+                    guild_id=req.guild_id,
+                    channel_id=req.channel_id,
+                ),
+                guild_id=req.guild_id,
+                channel_id=req.channel_id,
+                allowed_urls=allowed_urls,
             )
         return PipelineResult(
             body, "verdict", verdict_id=verdict_id, selected_ids=based_ids, selector_skipped=skip

@@ -154,6 +154,7 @@ name of the offending setting (never its value).
 | `SELECTOR_SKIP_MESSAGES` | `100` | The selector runs when the window has more messages than this **or** … |
 | `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
+| `EVIDENCE_LINKS` | `false` | Proposal: append a jump link to the one deciding message under each new verdict ([details](#commands)) |
 | `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
 | `REACTION_SUMMON` | `false` | Reacting with `REACTION_SUMMON_EMOJI` on a message in a watched channel summons a judgement anchored there ([details](#commands)); adds the non-privileged Guild Message Reactions intent |
 | `REACTION_SUMMON_EMOJI` | `⚖️` | The summon emoji; a custom emoji may be given as `<:name:id>`, `name:id`, its id or name. Empty = `⚖️` |
@@ -248,6 +249,13 @@ same pause / Read Message History / cooldown / daily-cap rules apply (cooldown a
 are posted as a reply; the rest is silent). Only the first ⚖️ on a message triggers (remembered
 in the `meta` table for 7 days); reactions by bots, on Arbiter's own messages, on messages older
 than 7 days, or in unwatched channels are ignored.
+
+**Evidence links** (proposal, off; `EVIDENCE_LINKS=true`) append one line under each new
+verdict: `🔗 Deciding message: <https://discord.com/channels/…>` (no embed). The arbiter only
+names the deciding message by its hidden short id; the bot maps it to the real message and
+builds the link itself, and only for a message of this channel that the arbiter was shown.
+Anything else (no id, a range, an unknown id) means no line. Cached "(already ruled)" replies
+and appeals have no link.
 
 **Replies and refusals** are one line saying what happened and what to do next (`⏳ Cooldown:
 try again in 12s.`, `🛑 Daily limit reached (200/200) — resets 00:00 UTC (in 3h 12m).`); on
