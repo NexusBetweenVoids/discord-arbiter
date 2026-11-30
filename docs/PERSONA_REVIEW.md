@@ -1,5 +1,9 @@
 # Arbiter — Persona Review & Pre-Build Decisions
 
+> **Historical document (2026-11-28, before the build).** It reviews draft v0.1 of the spec;
+> several settings and behaviours it discusses were changed or never built. For current
+> behaviour see the [README](../README.md) and [SPEC](SPEC.md).
+
 > Companion to `SPEC.md` (draft v0.1). Date: 2026-11-28.
 > Method: 10 personas walked through the spec as written. Each section lists what works, friction, failure modes/abuse vectors, and suggestions. Findings are consolidated in §3 and turned into decisions in §4.
 

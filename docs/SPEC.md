@@ -1,8 +1,13 @@
-# Discord Arbiter Bot — Specification (v0.3)
+# Discord Arbiter Bot — Specification (v1.0)
 
-> Status: **v0.3 — approved by owner 2026-11-29.**
+> Status: **v1.0 — describes the behaviour implemented on `main` after round 17 (2026-11-30).**
+> v0.3 (approved by the owner 2026-11-29, incorporating the "Pre-build Decisions" in
+> [PERSONA_REVIEW.md](PERSONA_REVIEW.md)) was refined by rounds 4–16; see §16 History.
 > Bot name: **Arbiter**. Repo: `NexusBetweenVoids/discord-arbiter` (public, AGPL-3.0).
-> Updated: 2026-11-29 — incorporates the owner's decisions from the "Arbiter — Pre-build Decisions" doc.
+>
+> Where this spec and the code disagree, the code wins and this file is the bug. Operator
+> reference (every setting, command, status field, exit code): [README](../README.md);
+> procedures: [RUNBOOK](RUNBOOK.md); undecided points: [OPEN_QUESTIONS](OPEN_QUESTIONS.md).
 
 ## 1. Purpose
 
@@ -48,6 +53,9 @@ Not intended for public distribution.
 - Summons in non-watched channels → one-line hint to use `/watch` (ephemeral where possible; for @mentions at most once per member and channel every 10 min).
 
 ### 3.3 Commands (v1)
+The README's command table (with options) is checked against the registered command tree by
+`tests/test_docs.py`. There are no context-menu commands.
+
 | Command | Who | Behaviour |
 |---|---|---|
 | `@Arbiter …` / `/ask` | anyone | Answer or verdict, 2–3 lines max |
@@ -144,47 +152,33 @@ Two AI calls in total; still channel-isolated.
 
 ## 5. Configuration (`.env`)
 
-| Key | Purpose | Default |
-|---|---|---|
-| `DISCORD_TOKEN` | Bot token | — (required) |
-| `DEV_GUILD_ID` | Instant command sync to the test guild | empty |
-| `LLM_BASE_URL` | OpenAI-compatible endpoint | `https://openrouter.ai/api/v1` |
-| `LLM_API_KEY` | Key | — (required) |
-| `LLM_MODEL` | Arbiter model | exact DeepSeek "flash" id, pinned and verified on OpenRouter at build time |
-| `SELECTOR_BASE_URL` / `SELECTOR_API_KEY` / `SELECTOR_MODEL` | Selector; falls back to `LLM_*` | = `LLM_*` |
-| `OPENROUTER_PROVIDER_PREFS` | Provider routing, e.g. `data_collection: deny` | deny data collection |
-| `LLM_TIMEOUT_SECONDS` | Per-call idle (read) timeout | 30 |
-| `LLM_DEADLINE_SECONDS` | Hard total time per LLM call (keep-alives don't extend it); empty/0 = auto: 60 s reasoning off, 180 s on (+1 s per 40 tokens above 1600) | auto |
-| `LLM_FALLBACK_MODEL` / `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` | Arbiter-call fallback on provider-side failures (not 400/401/403); URL/key default to `LLM_*` | off |
-| `LLM_BREAKER_THRESHOLD` / `LLM_BREAKER_WINDOW_SECONDS` / `LLM_BREAKER_COOLDOWN_SECONDS` | Circuit breaker: N consecutive provider failures within the window → fail fast for the cool-off (0 disables) | 5 / 120 / 60 |
-| `LLM_FALLBACK_REASONING` | Fallback's reasoning control; empty = inherit `LLM_REASONING` on `LLM_BASE_URL`/OpenRouter URLs, none elsewhere | empty |
-| `FORCE_COMMAND_SYNC` | Re-register slash commands on every start (else only when commands, app id or build changed, or daily) | false |
-| `DB_STARTUP_CHECK` | `quick` (`PRAGMA quick_check`), `full` (`integrity_check`) or `off`; a damaged DB refuses to start (exit 6) | quick |
-| `SELECTOR_TIMEOUT_SECONDS` | Selector / recall-planner timeout; no HTTP retries (the pipeline retries once, then falls back to the recent window / a keyword search) | 10 |
-| `LLM_REASONING` | OpenRouter `reasoning` control for both calls: `off`, an effort (`minimal`…`high`), a token cap, or `default` | off |
-| `CONTEXT_WINDOW_HOURS` | How far back a summon looks | 24 |
-| `IMPORT_FULL_HISTORY` | Import whole history on `/watch` | true |
-| `RECALL_MAX_TOKENS` | Cap on recall context | 15000 |
-| `MAX_CONTEXT_TOKENS` | Cap on candidate window | 30000 |
-| `SELECTOR_SKIP_MESSAGES` / `SELECTOR_SKIP_TOKENS` | Run call 1 when the window exceeds **either**; skip it only when at or below both | 100 / 10000 |
-| `VERDICT_CACHE_MINUTES` | Re-ask returns cached verdict | 10 |
-| `SUMMARY_GAP_MINUTES` | tldr/summary cover the latest conversation: back to the first quiet gap longer than this (min. last 30 messages) | 45 |
-| `LIMITS_ENABLED` | Toggle all usage limits | true |
-| `USER_COOLDOWN_SECONDS` | Per-user cooldown | 20 |
-| `CHANNEL_COOLDOWN_SECONDS` | Per-channel cooldown | 5 |
-| `GUILD_DAILY_REQUEST_CAP` | Per-guild daily summons (overridable per guild via `/arbiter cap`) | 200 |
-| `DB_PATH` | SQLite file | `/data/arbiter.sqlite3` |
-| `LOG_LEVEL` | Logging | INFO |
-| `LOG_FORMAT` | `text` or `json` (one object per line) | text |
+All settings come from the environment or a `.env` file (`.env.example` committed, `.env`
+git-ignored); only `DISCORD_TOKEN` and `LLM_API_KEY` are required. The authoritative list with
+defaults is the README's [Configuration](../README.md#configuration) section, generated from and
+tested against `src/arbiter/config.py`. Groups:
 
-`.env.example` committed; `.env` git-ignored.
+- **Discord and provider:** token, dev guild, arbiter and selector endpoint/key/model (the
+  selector falls back to `LLM_*`), OpenRouter provider preferences (default: deny data
+  collection), reasoning control.
+- **Resilience (round 12):** idle timeouts, hard deadline, fallback model, circuit breaker,
+  command-sync forcing, startup database check.
+- **Context and pipeline:** window hours, token caps, selector skip thresholds (the selector runs
+  when the window exceeds **either** 100 messages or 10k tokens), verdict cache minutes, summary
+  gap, recall budget, history import, display timezone.
+- **Usage limits:** master switch, user/channel cooldowns, guild daily cap and its upper bound.
+- **Storage and logging:** DB path, heartbeat path, backup retention, second backup copy and
+  instance folder, log level and format, trusted bot ids (integration tester only).
+
+Invalid values stop the bot at start (exit 2), naming the setting but never its value.
 
 ## 6. Data & privacy
-- Local **SQLite** (WAL) on a Docker volume: watched channels/threads, messages, aliases, verdicts (+ snapshots, appeals), usage counters, guild settings.
+- Local **SQLite** (WAL) on a host bind mount (`/data`): watched channels/threads, messages, members, aliases, verdicts (+ snapshots, appeals), usage counters, guild settings, import checkpoints, `meta` (backup/maintenance state, command-sync hash, crash history) and daily metrics rollups (no content). Schema v7, append-only migrations.
 - **Retention: unlimited.** Messages are kept forever (the group likes looking back years). `/unwatch` stops recording but keeps data; a manual purge is an admin-only maintenance action (CLI script), not a slash command.
 - Deletes and edits seen by the bot are mirrored.
 - What goes to the AI on a summon: the **selector sees the whole candidate window** (up to `MAX_CONTEXT_TOKENS`); the arbiter sees only the selected messages (or the whole window when the selector is skipped). OpenRouter routing restricted to providers that don't keep data.
-- No message content in logs at INFO level.
+- No message content, member names or channel names in logs at any level; HTTP/SQL/gateway libraries are kept at INFO even with `LOG_LEVEL=DEBUG`.
+- All files (DB, `-wal`/`-shm`, backups, copies, lock) are owner-only (mode 600; umask 077).
+- Summoning requires View Channel + Read Message History in the channel; `/watch` requires Manage Channels in the target and a successfully posted consent notice; admin commands re-check Manage Server server-side.
 - Nightly SQLite backup (online `.backup` to `/data/backups`, keep last `BACKUP_KEEP`=7) since data is now long-lived. Every backup is verified (`integrity_check` on the copy) and written atomically (temp file + fsync + rename).
 
 ## 7. Indexing for long-lived data
@@ -198,14 +192,16 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - Target: first visible feedback < 1 s; final answer typically < 5–8 s (model-dependent).
 
 ## 9. Tech stack
-**Python 3.12**, `discord.py` 2.x, `openai` SDK, `aiosqlite`, `pydantic-settings`, `pytest` + `pytest-asyncio`, `ruff`. Multi-stage Docker image, non-root user.
+**Python 3.12** managed with `uv`, `discord.py` 2.x, `openai` SDK, `aiosqlite`, `pydantic-settings`; dev: `pytest` (+ `pytest-asyncio`, `pytest-xdist`, Hypothesis), `ruff`, `pyright` (strict for `src/`). Multi-stage Docker image (digest-pinned bases), non-root uid 10001, read-only root filesystem.
 
 ## 10. Deployment
 - Docker host: `joey@docker` (SSH).
 - Image built by GitHub Actions and pushed to **GHCR** (`ghcr.io/nexusbetweenvoids/discord-arbiter`), tagged by version + commit; `/version` reports both.
 - A `docker compose` stack on the host, manageable in **Dockhand**, pulling a pinned tag; `.env` and `/data` volume on the host. Restart `unless-stopped`; healthcheck.
-- **Ops — backups:** startup catches up a missed nightly backup (newest regular backup > 24 h or none recorded). Before migrating an existing DB, a verified `pre-migrate-v<a>-to-v<b>-<UTC>Z.sqlite3` snapshot is written; if that fails, startup aborts and nothing is migrated. Pre-migrate snapshots are never auto-pruned by age; one per from/to pair is kept and reused if the migration is retried (no copy per restart). Last backup time/file/size/result is kept in the `meta` table (schema v4) and shown in `/arbiter status`, with a warning (and log WARNING) if the last success is > 36 h old; the healthcheck ignores backups (no restart loops). Admin: `backup`, `verify-backup <file>`, `restore <file> [--force]`: refuses while the bot holds its lifetime `flock` on `arbiter.lock` next to the DB (never overridable) or the heartbeat is < 2 min old (`--force` skips only this hint; SIGTERM shutdown removes it), verifies the backup (integrity, schema version not newer than the code), snapshots the current DB to `pre-restore-<UTC>Z.sqlite3` (never pruned), copies the backup into place atomically and removes `-wal`/`-shm`; run with the stack stopped via `docker compose run --rm` (README).
+- **Ops — backups:** startup catches up a missed nightly backup (newest regular backup > 24 h or none recorded). Before migrating an existing DB, a verified `pre-migrate-v<a>-to-v<b>-<UTC>Z.sqlite3` snapshot is written; if that fails, startup aborts and nothing is migrated. Pre-migrate snapshots are never auto-pruned by age; one per from/to pair is kept and reused if the migration is retried (no copy per restart). Last backup time/file/size/result is kept in the `meta` table (schema v4) and shown in `/arbiter status`, with a warning (and log WARNING) if the last success is > 36 h old; the healthcheck ignores backups (no restart loops). Admin: `backup`, `verify-backup <file>`, `restore <file> [--force]`: refuses while the bot holds its lifetime `flock` on `arbiter.lock` next to the DB (never overridable) or the heartbeat is < 2 min old (`--force` skips only this hint; SIGTERM shutdown removes it), verifies the backup (integrity, schema version not newer than the code), snapshots the current DB to `pre-restore-<UTC>Z.sqlite3` (never pruned), copies the backup into place atomically and removes `-wal`/`-shm`; run with the stack stopped via `docker compose run --rm` ([RUNBOOK](RUNBOOK.md#restore-from-a-backup)).
 - **Ops — second copy:** optional `BACKUP_COPY_DIR` (a second bind mount): every successful regular backup is copied to `<dir>/<ARBITER_INSTANCE>/` atomically and verified, same retention (only that subfolder is pruned); failures are WARNING + shown in status, never fail the backup. No shell-command hooks from env.
+- **Ops — resilience (round 12):** every LLM call has an idle timeout and a hard deadline; transient failures are retried once before any output; optional fallback model; circuit breaker; SQLite writes roll back on failure and retry on `database is locked`; storage errors are surfaced in status without crashing; supervised background loops; a crash-loop guard delays Discord login after 3 unclean exits in 15 min. Exit codes: 0 clean, 1 crash, 2 config, 3 token, 4 intents, 5 storage, 6 damaged DB.
+- **Ops — observability (round 15):** one `summon` log line per summon (no content), optional JSON logs, rolling 24 h metrics and persisted daily rollups shown in `/arbiter status`.
 - **Ops — maintenance:** daily after the nightly backup, on a private connection in a worker thread: bounded `PRAGMA optimize`, weekly incremental FTS5 merge (short transactions, time budget), `wal_checkpoint(TRUNCATE)` when the WAL > 64 MB; result + duration in `meta` (`maintenance.last`) and the log. `PRAGMA optimize` on clean shutdown.
 
 ## 11. Repository & security
@@ -213,17 +209,19 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 - No secrets in repo: `.gitignore` for `.env`, `data/`; pre-commit gitleaks hook.
 - **Dependabot** version updates (pip, docker, github-actions), weekly + security updates on.
 - **Secret scanning + push protection** on. CodeQL default setup on.
-- **Weekly scheduled CI** (plus push/PR): ruff, pytest, `pip-audit`, gitleaks full-history scan.
-- README: setup, `.env.example`, Discord bot setup guide, Dockhand deployment.
+- **Weekly scheduled CI** (plus push/PR): ruff, pyright, pytest (parallel, coverage floor), `pip-audit`, gitleaks full-history scan. Actions pinned to commit SHAs.
+- Images multi-arch, cosign keyless-signed, with SBOM and SLSA provenance.
+- Docs: README (setup, configuration, commands, operations), [RUNBOOK](RUNBOOK.md), [SECURITY](../SECURITY.md), [CONTRIBUTING](../CONTRIBUTING.md), [CHANGELOG](../CHANGELOG.md).
 
 ## 12. Testing
 - **Unit:** storage, alias heuristics + AI alias validation parsing, candidate window, selector skip thresholds, prompt rendering, selector JSON validation, output filter, verdict cache, appeal limits, clarify flow, reply-summon rules, limits/cooldowns, thread isolation, history import (resume, rate limits), recall planner + FTS search, **channel isolation** (explicit no-leak tests), **prompt-injection corpus**. LLM mocked.
+- **Robustness:** fault injection for the LLM (429/5xx with `Retry-After`, keep-alive-only streams, garbage, resets) and SQLite (locked, disk full), Hypothesis property tests for the output filter, prompts and trailer parsing, a no-network guard, mutation spot checks, and `tests/test_docs.py` keeping the README in sync with the code.
 - **Integration on the test server** (guild `100008860726620160`): the tester bot posts scripted conversations and @mentions Arbiter, asserting on replies. Fake OpenAI-compatible server for deterministic runs + an optional smoke run against the real model.
 
 ## 13. Discord application setup (owner)
 1. Developer Portal → Arbiter application → Bot → token.
-2. Privileged intents: **Message Content** and **Server Members** — *owner unsure these are on; verify before integration tests.*
-3. Invite with scopes `bot` + `applications.commands`; permissions: View Channels, Read Message History, Send Messages, Send Messages in Threads, Embed Links.
+2. Privileged intents: **Message Content** and **Server Members** (enabled; without them the bot exits with code 4).
+3. Invite with scopes `bot` + `applications.commands`; permissions: View Channels, Read Message History, Send Messages, Send Messages in Threads, Embed Links (integer 274877991936; + Manage Threads to import private archived threads).
 4. Tester bot: created and invited to the test server ✅.
 5. Tokens only in `.env` on the Docker host.
 
@@ -231,4 +229,25 @@ SQLite indexes on `(channel_id, created_at)` and `(guild_id, author_id)`; FTS5 t
 Images/attachments/vision, voice, cross-channel/guild context, public distribution, web dashboard, non-English output, per-user opt-out.
 
 ## 15. Open questions
-None. Spec ready for sign-off.
+Collected in [OPEN_QUESTIONS.md](OPEN_QUESTIONS.md) (owner questions from the round 9–13 PRs and round 17), each with the current behaviour and whether a later round resolved it.
+
+## 16. History
+| Round | PR | Date | Summary |
+|---|---|---|---|
+| 1–3 | #1–#6 | 2026-11-29 | Core bot per v0.3; live integration harness with a tester bot; long-conversation scenarios and their fixes (reasoning budget, multi-topic summaries, recall routing, one-line clarify) |
+| 4 | #7, #8 | 2026-11-29 | No cached verdict on follow-ups; deleted/inaccessible threads (schema v3); timed recall answers; tldr/summary cover the latest conversation (`SUMMARY_GAP_MINUTES`) |
+| 5 | #9, #10 | 2026-11-29 | Selector runs when **either** threshold is exceeded; signed multi-arch images with SBOM/provenance |
+| 6 | #11 | 2026-11-29 | Verified atomic backups, pre-migration snapshot, catch-up, backup status (schema v4) |
+| 7 | #12 | 2026-11-29 | `admin restore` + instance lock, `BACKUP_COPY_DIR`, storage status, nightly maintenance, `/arbiter cap`, SIGTERM handling |
+| 8 | #16 | 2026-11-29 | Performance: FTS/query plans (schema v5), non-blocking progress, selector id ranges, cache-stable prompt prefixes |
+| 9 | #19, #20 | 2026-11-29/30 | Correctness sweep (12 bugs, schema v6); re-judge/follow-up reuses the verdict's messages |
+| 10 | #21 | 2026-11-30 | Security & privacy sweep (13 findings): invisible-Unicode injection, Read Message History check, owner-only files, alias and output-filter hardening |
+| 11 | #22 | 2026-11-30 | UX consistency: message catalogue, defer/ephemeral rules, `/help`, autocomplete |
+| 12 | #23 | 2026-11-30 | Resilience: LLM deadline/retry/fallback/breaker, DB rollback/busy/full/corrupt (exit 6), supervised loops, crash-loop guard |
+| 13 | #24 | open | Prompt & token efficiency + offline eval harness (not merged) |
+| 14 | #26 | 2026-11-30 | Test quality: property tests, coverage 92→96 %, mutation check, 6 bugs fixed |
+| 15 | #25 | 2026-11-30 | Observability: summon log line, rolling metrics + daily rollups (schema v7), `LOG_FORMAT=json`, compact status |
+| 16 | #27 | 2026-11-30 | Code health: pyright strict, broader ruff, module split, dead code removed |
+| 17 | — | 2026-11-30 | Documentation sweep: README restructure, runbook, open questions, changelog, docs-drift tests |
+
+Details per round: [CHANGELOG.md](../CHANGELOG.md).
