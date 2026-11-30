@@ -94,6 +94,13 @@ class Settings(BaseSettings):
     # window is within both limits (<= 100 messages AND <= 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
+    # Question context caps (pipeline / window.question_scope). A question that refers to the
+    # conversation gets at most the newest QUESTION_MAX_MSGS messages / QUESTION_MAX_TOKENS
+    # tokens (also the cap when the selector classifies a mention as a question); a standalone
+    # question ("what's the capital of France?") only the newest QUESTION_TONE_MSGS (0 = none).
+    question_max_msgs: int = 100
+    question_max_tokens: int = 8000
+    question_tone_msgs: int = 10
     verdict_cache_minutes: int = 10
     # Proposal (off by default): append a jump link to the single deciding message (picked by
     # the model by short id, built and validated by code) under each verdict.
@@ -178,7 +185,13 @@ class Settings(BaseSettings):
             return cls.model_fields[info.field_name].default
         return v
 
-    @field_validator("llm_deadline_seconds", "llm_breaker_threshold")
+    @field_validator(
+        "llm_deadline_seconds",
+        "llm_breaker_threshold",
+        "question_max_msgs",
+        "question_max_tokens",
+        "question_tone_msgs",
+    )
     @classmethod
     def _non_negative(cls, v: float) -> float:
         if v < 0:

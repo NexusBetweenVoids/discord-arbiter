@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Iterable, Sequence
+from typing import Literal
 
 from arbiter import prompts
 from arbiter.db import StoredMessage
+from arbiter.recall import recall_hint, rejudge_hint
 
 
 def latest_bursts(
@@ -81,3 +84,77 @@ def trim_to_budget_stable(
     if sum(message_tokens(m) for m in stable) < min_keep * total:
         return kept
     return stable
+
+
+def recent_slice(
+    window: Sequence[StoredMessage], *, max_msgs: int, max_tokens: int
+) -> list[StoredMessage]:
+    """The newest messages of a chronological ``window``: at most ``max_msgs`` messages and
+    ``max_tokens`` tokens (cache-friendly cut, see :func:`trim_to_budget_stable`)."""
+    if max_msgs <= 0 or max_tokens <= 0 or not window:
+        return []
+    newest_first = list(reversed(window))[:max_msgs]
+    return trim_to_budget_stable(newest_first, max_tokens)
+
+
+# ---------------------------------------------------------------------------- question scope
+# Cheap, deterministic check (no AI) of what a mention needs from the chat (SPEC §4.1):
+#   "general": a standalone question ("what's the capital of France?") -> a tiny tone slice;
+#   "chat":    a question that refers to the conversation -> a bounded recent slice;
+#   None:      anything else (verdicts, vague or bare summons) -> the normal selector path.
+# It errs towards "chat"/None: a false "general" would answer without the context it needed.
+Scope = Literal["general", "chat"]
+
+_WORD = re.compile(r"[a-z0-9]+")
+_QUESTION_STARTS = frozenset(
+    """what who whom whose when where why how which is are am was were do does did can could
+    should would will shall may might has have had explain define tell give name list
+    translate calculate convert describe""".split()
+)
+# Words that ask for a ruling or a comparison: the selector/arbiter must see the dispute.
+_VERDICT_WORDS = frozenset(
+    """right wrong correct incorrect judge judging judgement judgment rule ruling rules settle
+    verdict won win wins winner winning lose loses lost loser argument arguing argue argued
+    debate debating fight fighting dispute side sides fault agree agrees disagree disagrees
+    better worse best worst vs versus""".split()
+)
+# Catch-up questions ("what did I miss?", "what's going on?") are summaries in disguise.
+_CATCHUP_WORDS = frozenset("miss missed happen happened happening going catch news".split())
+# Words that point into the conversation (people, earlier messages, "this", "we" …).
+_CHAT_WORDS = frozenset(
+    """this that these those it its they them their theirs he him his she her hers above
+    earlier before previous previously recent recently last said say says saying mean meant
+    means chat conversation convo thread discussion discussing discussed talking talked talk
+    here we us our ours guys everyone anyone someone somebody anybody everybody people yall
+    think thoughts opinion lol message messages""".split()
+)
+_DISCORD_REF = re.compile(r"<[@#][!&]?\d+>")
+_MIN_GENERAL_WORDS = 3
+
+
+def question_scope(
+    text: str, *, people: Iterable[Iterable[str]] = (), replying: bool = False
+) -> Scope | None:
+    """Classify a summon's text: "general", "chat" or None (see the comment above).
+    ``people``: the names (display name, username …) of each person in the chat."""
+    t = text.strip().replace("’", "'").casefold()
+    words = _WORD.findall(t)
+    if len(words) < _MIN_GENERAL_WORDS:
+        return None
+    if _VERDICT_WORDS.intersection(words) or _CATCHUP_WORDS.intersection(words):
+        return None
+    if rejudge_hint(t) or recall_hint(t) is not None:
+        return None
+    if not (t.endswith("?") or words[0] in _QUESTION_STARTS):
+        return None
+    named = sum(1 for names in people if any(_names_in(t, n) for n in names))
+    if named >= 2:
+        return None  # "Kim or Bob?": two people side by side reads as a dispute
+    if replying or named or _DISCORD_REF.search(text) or _CHAT_WORDS.intersection(words):
+        return "chat"
+    return "general"
+
+
+def _names_in(text: str, name: str) -> bool:
+    n = name.strip().casefold()
+    return len(n) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", text) is not None

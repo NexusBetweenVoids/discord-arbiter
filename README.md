@@ -195,9 +195,12 @@ with OpenRouter; the SDK's own retries are off.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CONTEXT_WINDOW_HOURS` | `24` | How far back a summon looks |
-| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window |
+| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window, and the hard ceiling on the chat context of every arbiter call (verdict, summary, tldr, re-judge) |
 | `SELECTOR_SKIP_MESSAGES` | `100` | The selector runs when the window has more messages than this **or** … |
-| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both |
+| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. When the selector fails or names nothing, the newest messages within both limits are used |
+| `QUESTION_MAX_MSGS` | `100` | A question about the conversation ("what did Kim mean?", a reply to a message) gets at most the newest this many messages … |
+| `QUESTION_MAX_TOKENS` | `8000` | … and this many tokens. Also the cap when the selector classifies a mention as a question |
+| `QUESTION_TONE_MSGS` | `10` | A standalone question ("what's the capital of France?") gets only the newest this many messages, for tone (`0` = none); no selector call |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
 | `EVIDENCE_LINKS` | `false` | Proposal: append a jump link to the one deciding message under each new verdict ([details](#commands)) |
 | `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
@@ -427,7 +430,7 @@ structured fields and `exc` (traceback) — for Loki, Vector or `jq`.
 The summon line (logger `arbiter.telemetry`) is the source of every metric:
 
 ```
-summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
+summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_tokens=11873 scope=window context_msgs=14 selector_ms=812 ttft_ms=1430 total_ms=4210 prompt_tokens=9120 completion_tokens=310 cached_tokens=4096 cost=0.00123 model=deepseek/deepseek-v4.1-flash-1017 fallback=false llm_calls=2 outcome=ok
 ```
 
 | Field | Meaning |
@@ -436,9 +439,11 @@ summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_
 | `path` | `skip` (no selector), `selector`, `rejudge` (reply to a verdict), `cached`, `direct` (`/recall`, `/appeal`), `none` (refused) |
 | `guild`, `channel` | ids only — never names or content |
 | `window_msgs`, `window_tokens` | candidate window (recall: excerpts; appeal: messages re-read) |
+| `scope` | why the chat context has its size: `general` (standalone question: tone slice), `chat` (question about the conversation: newest `QUESTION_MAX_*`), `window` (verdict/summary/other: the window, selector permitting), `selector-question` (selector said question: capped), `fallback` (selector failed: newest within the skip limits); `-` for recall/appeal |
+| `context_msgs` | chat messages sent to the arbiter call |
 | `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon (ms) |
 | `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over all LLM calls of the summon |
-| `cost` | USD when the provider reports it (OpenRouter `usage.cost`), else `-` |
+| `cost` | USD when the provider reports it (OpenRouter `usage.cost`) or it is computed from the price table (`LLM_PROVIDER=anthropic`), else `-` |
 | `model`, `fallback`, `llm_calls` | answering model, whether the fallback answered, number of calls |
 | `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
 
