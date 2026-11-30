@@ -273,6 +273,9 @@ class Database:
         )
         return n > 0
 
+    async def delete_meta(self, key: str) -> None:
+        await self._write("DELETE FROM meta WHERE key=?", (key,))
+
     async def prune_meta(self, prefix: str, older_than: float) -> int:
         """Delete ``prefix*`` keys last updated before ``older_than``; returns the count."""
         upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
