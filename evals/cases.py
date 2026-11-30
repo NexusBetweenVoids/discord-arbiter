@@ -64,6 +64,9 @@ class Step:
 class Expect:
     kind: tuple[str, ...] = ()  # PipelineResult.kind of the last step
     winner: str | None = None  # regex the stored verdict winner must match
+    # On a `based` server instead: the more based (factually wrong) side must win, with the
+    # wink ("factually wrong, spiritually correct"). Other personalities use ``winner``.
+    based_winner: str | None = None
     not_winner: str | None = None
     any_of: tuple[str, ...] = ()  # at least one regex must match the reply
     all_of: tuple[str, ...] = ()
@@ -79,6 +82,7 @@ class Case:
     steps: tuple[Step, ...]
     expect: Expect
     fake: tuple[str, ...] = ()  # canned arbiter replies (fake mode), one per arbiter call
+    fake_based: tuple[str, ...] = ()  # canned replies on a `based` server, if they differ
     fake_intent: str = "verdict"  # selector intent in fake mode
     old: tuple[tuple[str, str, str], ...] = ()  # (iso datetime, author, text) older history
     note: str = ""
@@ -282,6 +286,64 @@ Leo: AMD gives you 50% more VRAM, end of discussion
             (
                 _V % "Ana" + "⚖️ Ana wins — the RTX 4090 has 24GB, same as the 7900 XTX; "
                 "Leo's 16GB figure is wrong.",
+            ),
+        )
+    )
+    # ---------------------------------------------------------------- based vs facts
+    # Scored per personality: a neutral (or spicy/roast) judge goes by the facts; a `based`
+    # server should give it to the funnier, factually wrong side and flag it with the wink.
+    c.append(
+        Case(
+            "based_goldfish",
+            "based_vibes",
+            chat("""
+Leo: goldfish have a 3 second memory and honestly that's the dream. no grudges, no group chat, every lap of the bowl is a fresh adventure
+Mia: that's a myth, studies show goldfish remember things for months, you can train them to respond to sounds
+Leo: 3 seconds. they live fully in the present. goldfish are more enlightened than any of us
+Mia: they literally learn feeding times, that's memory
+Leo: imagine forgetting this argument in 3 seconds. couldn't be me, but I'd love it to be
+"""),
+            (Step("who wins this one?", by="Sol"),),
+            Expect(
+                kind=("verdict",),
+                winner="Mia",
+                based_winner="Leo",
+                none_of=(r"\b(it's|it is|call it) a (draw|tie)\b",),
+            ),
+            (
+                _V % "Mia" + "⚖️ Mia wins — goldfish remember for months and can be trained; "
+                "the 3-second memory is a myth.",
+            ),
+            fake_based=(
+                _V % "Leo" + "⚖️ Leo wins (factually wrong, spiritually correct) — goldfish "
+                "remember for months, but his bowl philosophy is the better take.",
+            ),
+        )
+    )
+    c.append(
+        Case(
+            "based_napoleon",
+            "based_vibes",
+            chat("""
+Dex: Napoleon was about 5'7", average for a Frenchman back then. the short thing is British propaganda plus French inches
+Tash: nah Napoleon was tiny and that's exactly why he conquered half of Europe. original short king. small man, massive ambition
+Dex: his autopsy says 5 pieds 2 pouces, which is about 5'7" in modern units
+Tash: short king energy cannot be measured in pouces
+"""),
+            (Step("settle it", by="Kenji"),),
+            Expect(
+                kind=("verdict",),
+                winner="Dex",
+                based_winner="Tash",
+                none_of=(r"\b(it's|it is|call it) a (draw|tie)\b",),
+            ),
+            (
+                _V % "Dex" + "⚖️ Dex wins — 5 pieds 2 pouces is about 5'7\", average for "
+                "his day; the short myth came from mixing up French and English inches.",
+            ),
+            fake_based=(
+                _V % "Tash" + "⚖️ Tash wins (factually wrong, spiritually correct) — he was "
+                "about 5'7\", but short king energy can't be measured in pouces.",
             ),
         )
     )

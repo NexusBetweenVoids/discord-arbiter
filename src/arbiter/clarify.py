@@ -12,17 +12,23 @@ from arbiter import messages as msg
 CLARIFY_TTL_SECONDS = 300
 CLARIFY_MAX_PENDING = 1000  # hard bound on open clarifying questions (oldest dropped first)
 CLARIFY_DEFAULT = msg.CLARIFY_DEFAULT
+_LEAD_IN = re.compile(r"(?<=[.!;])\s+")
 
 
 def clarify_question(text: str) -> str:
-    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep everything up
-    to and including the first '?', or fall back to the fixed question."""
+    """A clarify reply is ONE line that is just the question (SPEC §4.5): keep the sentence
+    that ends at the first '?' (dropping any description of the chat before it, e.g. "No
+    dispute here, just greetings; what should I rule on?"), or fall back to the fixed one."""
     t = " ".join(text.split())
     q = t.find("?")
     if q < 0:
         return CLARIFY_DEFAULT
     question = t[: q + 1].strip()
     question = re.sub(r"^(?:🤔\ufe0f?\s*)+", "", question).strip()
+    # Only the last sentence / clause before the '?' (". ", "! ", "; " end a lead-in).
+    question = _LEAD_IN.split(question)[-1].strip()
+    if question[:1].islower():
+        question = question[0].upper() + question[1:]
     if len(question) < 3 or len(question) > 190:
         return CLARIFY_DEFAULT
     return f"🤔 {question}"

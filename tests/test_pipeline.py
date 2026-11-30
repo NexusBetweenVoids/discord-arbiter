@@ -550,8 +550,9 @@ def test_prompt_header_format_is_one_line():
     from arbiter import prompts
 
     s = prompts.arbiter_system("verdict")
-    line = next(ln for ln in s.splitlines() if ln.startswith('{"kind"'))
-    assert line.endswith('"}') and '"ids"' not in line  # header: kind + winner only
+    line = next(ln for ln in s.splitlines() if '{"kind":"verdict"' in ln)
+    header = line[line.index("{") : line.index("}") + 1]
+    assert json.loads(header) == {"kind": "verdict", "winner": "Kim", "losers": ["Bob"]}
     trailer = next(ln for ln in s.splitlines() if ln.startswith('{"ids"'))
     assert trailer.endswith("]}")  # ids go on the trailing line
 

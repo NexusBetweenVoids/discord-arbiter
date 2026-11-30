@@ -347,4 +347,4 @@ async def test_arbiter_clarify_is_just_the_question(db, clock):
     arb = FakeLLM([answer_reply(live, kind="clarify")])
     r = await make(db, clock, arbiter=arb).run(req(""), Rec())
     assert r.kind == "clarify" and r.text == "🤔 What should I rule on?"
-    assert "NOTHING after it" in arb.calls[0]["messages"][0]["content"]
+    assert "describe the chat" in arb.calls[0]["messages"][0]["content"]
