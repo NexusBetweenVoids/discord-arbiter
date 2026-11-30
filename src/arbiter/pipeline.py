@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from arbiter import messages as msg
-from arbiter import prompts
+from arbiter import prompts, telemetry
 from arbiter.aliases import AliasFeedback, AliasStore, normalize, parse_alias_feedback
 from arbiter.db import Database, StoredMessage, VerdictRecord, message_set_key
 from arbiter.llm import CallInfo, ChatModel, LLMError, http_status
@@ -978,7 +978,7 @@ class Pipeline:
         if info.truncated and dangling and finish(body, header):
             # Cut off inside the trailer: the reply itself is complete; only ids/aliases
             # were lost. No retry, no sentence trimming.
-            log.info("arbiter reply cut off in its trailer; keeping the complete body")
+            log.debug("arbiter reply cut off in its trailer; keeping the complete body")
             return header, finish(body, header), None
         if info.truncated or not finish(body, header):
             log.warning(
@@ -1082,7 +1082,7 @@ class Pipeline:
                 known_names=known,
             )
             if any(stats.values()):
-                log.info("alias feedback applied: %s", stats)
+                log.debug("alias feedback applied: %s", stats)
         except Exception:  # alias bookkeeping must never break a summon
             log.exception("failed to apply alias feedback")
 
@@ -1147,7 +1147,8 @@ class Pipeline:
                     reason += " (finish_reason=length)"
                 log.warning("selector attempt %d/2 failed: %s", attempt, reason)
                 if isinstance(exc, SelectorError):
-                    log.debug("selector raw output (first 200 chars): %r", raw[:200])
+                    # Shape only: the raw output quotes chat content (never logged).
+                    log.debug("selector raw output: %d chars", len(raw))
                 if attempt == 2:
                     raise
         assert out is not None  # noqa: S101 - loop either breaks with output or raises
@@ -1159,14 +1160,21 @@ class Pipeline:
 
     # ----------------------------------------------------------------- main entry
     async def run(self, req: SummonRequest, progress: Progress) -> PipelineResult:
+        ev = telemetry.current()
+        ev.kind = {"tldr": "tldr", "summary": "summary", "recall": "recall"}.get(
+            req.mode, "question"
+        )
         try:
             if req.mode == "recall":
+                ev.path = "direct"
                 return await self.recall(req, progress, query=req.text)
             return await self._run(req, progress)
         except LLMError as exc:
+            ev.error(exc.kind)
             return PipelineResult(exc.user_message, "error")
 
     async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:
+        ev = telemetry.current()
         watched = await self.db.get_watched(req.channel_id)
         verdicts_enabled = watched.verdicts_enabled if watched else True
         window = await self.load_window(req.channel_id)
@@ -1196,6 +1204,7 @@ class Pipeline:
 
         if not window and prev_verdict is None and req.mode in ("tldr", "summary"):
             hours = int(self.cfg.window_hours)
+            ev.refuse("empty_window")
             return PipelineResult(msg.nothing_to_summarise(hours), "info")
 
         await progress.status(msg.reading(len(window)))
@@ -1203,6 +1212,7 @@ class Pipeline:
         names.setdefault(req.user_id, req.user_name)
         rendered = prompts.render_messages(window, names, self.cfg.tz)
         skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
+        ev.window_msgs, ev.window_tokens = len(window), rendered.tokens
 
         mode = "auto" if req.mode == "ask" else req.mode
         # Explicit "tldr"/"summarize" wording picks the mode (and so its caps) without AI;
@@ -1220,6 +1230,7 @@ class Pipeline:
         topic = req.topic
         if mode in ("tldr", "summary") and not req.topic:
             selected = self.latest_conversation(window)
+        ev.path = "skip" if skip else "selector"
         if skip and mode == "auto" and await self.should_recall(req, window):
             return await self.recall(req, progress, query=req.text)
         # A re-judge of / follow-up on a verdict is about THAT dispute. The selector can't see
@@ -1231,7 +1242,9 @@ class Pipeline:
             assert prev_verdict is not None  # noqa: S101 - prev_msgs implies prev_verdict
             selected = continue_dispute(prev_msgs, window, after=prev_verdict.created_at)
             mode = "question" if follow_up_question else "verdict"
+            ev.path = "rejudge"
             if mode == "verdict" and not verdicts_enabled:
+                ev.refuse("verdicts_off")
                 return PipelineResult(msg.VERDICTS_OFF, "info")
             # Messages older than the window: names, and short ids that don't clash with it.
             extra = [m for m in selected if m.id not in short_ids]
@@ -1240,11 +1253,13 @@ class Pipeline:
             for i, m in enumerate(extra, start=len(window) + 1):
                 short_ids[m.id] = str(i)
         if not skip and not pinned:
+            t_sel = self.monotonic()
             try:
                 sel, ids = await self.run_selector(
                     req, window, rendered, names, replied, prev=prev_verdict
                 )
             except (LLMError, SelectorError) as exc:
+                ev.selector_ms = round((self.monotonic() - t_sel) * 1000)
                 log.warning(
                     "selector failed after retry (%s); falling back to recent window",
                     failure_reason(exc),
@@ -1255,6 +1270,8 @@ class Pipeline:
                     mode = kw_mode
                 elif req.mode == "ask" and await self.should_recall(req, window):
                     return await self.recall(req, progress, query=req.text)
+            else:
+                ev.selector_ms = round((self.monotonic() - t_sel) * 1000)
             if sel is not None:
                 topic = topic or sel.topic or None
                 if ids:
@@ -1281,6 +1298,7 @@ class Pipeline:
                         # every topic of the latest conversation, not just one
                         selected, topic = self.latest_conversation(window), None
                     if mode == "verdict" and not verdicts_enabled:
+                        ev.refuse("verdicts_off")
                         return PipelineResult(msg.VERDICTS_OFF, "info")
                     if mode == "verdict" and not no_cache:
                         cached = await self.find_cached_verdict(
@@ -1297,6 +1315,11 @@ class Pipeline:
 
         if follow_up_question and mode in ("auto", "verdict"):
             mode = "question"
+        ev.kind = (
+            "follow-up"
+            if follow_up_question
+            else {"auto": "question", "question": "question"}.get(mode, mode)
+        )
 
         # Previous verdict (summon replying to an Arbiter verdict): include it + its messages.
         prev_payload = None
@@ -1414,6 +1437,7 @@ class Pipeline:
             else:
                 return PipelineResult(clarify_question(body), "clarify", selector_skipped=skip)
         if not body:
+            ev.error("no_answer")
             return PipelineResult(msg.NO_ANSWER, "error")
 
         if (
@@ -1480,6 +1504,8 @@ class Pipeline:
     ) -> PipelineResult:
         # One appeal at a time per channel: the first ruling is final, so a concurrent appeal
         # by the other party must see it instead of producing a second, contradicting one.
+        ev = telemetry.current()
+        ev.kind, ev.path = "appeal", "direct"
         async with self._appeal_locks.hold(channel_id):
             return await self._appeal(guild_id, channel_id, user_id, user_name, argument, progress)
 
@@ -1492,19 +1518,25 @@ class Pipeline:
         argument: str,
         progress: Progress,
     ) -> PipelineResult:
+        ev = telemetry.current()
         watched = await self.db.get_watched(channel_id)
         if watched is not None and not watched.verdicts_enabled:
+            ev.refuse("verdicts_off")
             return PipelineResult(msg.VERDICTS_OFF, "info")
         # The newest original verdict (an appeal ruling written later must not hide a verdict
         # made while that appeal was being judged).
         last = await self.db.last_verdict(channel_id, kind="verdict")
         if last is None:
+            ev.refuse("no_verdict")
             return PipelineResult(msg.APPEAL_NO_VERDICT, "info")
         if last.final or await self.db.has_appeal_ruling(last.id):
+            ev.refuse("appeal_final")
             return PipelineResult(msg.APPEAL_FINAL, "info")
         if user_id not in last.parties:
+            ev.refuse("not_party")
             return PipelineResult(msg.APPEAL_NOT_PARTY, "info")
         if not await self.db.record_appeal(last.id, user_id):
+            ev.refuse("already_appealed")
             return PipelineResult(msg.APPEAL_ALREADY, "info")
         try:
             return await self._judge_appeal(
@@ -1530,6 +1562,7 @@ class Pipeline:
                 m.id for m in await self.db.get_messages_by_ids(channel_id, last.message_ids)
             }
             snap = [s for s in last.snapshot if s["id"] in existing]  # deleted msgs never reach AI
+            telemetry.current().window_msgs = len(snap)
             await progress.status(msg.re_reading(len(snap)))
             payload = {
                 "appellant": prompts.escape_name(user_name),
@@ -1550,9 +1583,11 @@ class Pipeline:
             )
         except LLMError as exc:
             await self.db.release_appeal(last.id, user_id)
+            telemetry.current().error(exc.kind)
             return PipelineResult(exc.user_message, "error")
         if not body:
             await self.db.release_appeal(last.id, user_id)
+            telemetry.current().error("no_answer")
             return PipelineResult(msg.NO_RULING, "error")
         if "final" not in body.split("\n")[0].lower():
             body = "⚖️ Final ruling: " + body.removeprefix("⚖️").lstrip()
@@ -1684,12 +1719,16 @@ class Pipeline:
         return sorted(collected.values(), key=lambda m: (m.created_at, m.id))
 
     async def recall(self, req: SummonRequest, progress: Progress, *, query: str) -> PipelineResult:
+        ev = telemetry.current()
+        ev.kind = "recall"
         await progress.status(msg.SEARCHING_HISTORY)
         members, aliases = await self.channel_people(req.guild_id, req.channel_id)
         plan = await self.plan_recall(query, members, aliases)
         found = await self.recall_search(
             req.channel_id, req.guild_id, plan, people=(members, aliases)
         )
+        ev.window_msgs = len(found)
+        ev.window_tokens = sum(message_tokens(m) for m in found)
         if not found:
             return PipelineResult(msg.RECALL_NOTHING, "answer")
         await progress.status(msg.reading_old(len(found)))
@@ -1715,6 +1754,7 @@ class Pipeline:
             internal_ids=rendered.short_to_id.keys(),
         )
         if not body:
+            ev.error("no_answer")
             return PipelineResult(msg.NO_ANSWER, "error")
         return PipelineResult(body, "answer", selected_ids=[m.id for m in found])
 

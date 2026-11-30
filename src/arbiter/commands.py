@@ -16,7 +16,7 @@ from discord import app_commands
 from arbiter import messages as msg
 from arbiter.aliases import format_alias_list
 from arbiter.db import ImportJob, WatchedChannel
-from arbiter.limits import Ticket
+from arbiter.limits import Ticket, refusal_reason
 from arbiter.output import NO_MENTIONS, one_line
 from arbiter.pipeline import SummonRequest, format_import_count
 
@@ -83,6 +83,101 @@ def import_progress(job: ImportJob | None, tz: ZoneInfo) -> str:
     return f" · importing ({format_import_count(job.imported)} so far{back}){retry}"
 
 
+def format_count(n: float) -> str:
+    """12, 950, 1.2k, 34k, 1.5M."""
+    n = float(n or 0)
+    if n < 1000:
+        return f"{n:.0f}"
+    if n < 1_000_000:
+        v = n / 1000
+        return f"{v:.1f}k" if v < 10 else f"{v:.0f}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def format_ms(ms: float | None) -> str:
+    if ms is None:
+        return "—"
+    return f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.1f} s"
+
+
+def format_cost(usd: float | None) -> str:
+    if not usd:
+        return ""
+    return f"${usd:.4f}" if usd < 0.01 else f"${usd:.2f}"
+
+
+def format_duration(seconds: float) -> str:
+    """Uptime: 45 s, 12 min, 3 h 05 min, 2 d 4 h."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    return f"{s // 86400} d {s % 86400 // 3600} h"
+
+
+def usage_text(totals: Mapping[str, float]) -> str:
+    """``120k in (33% cached) / 8.1k out · $0.031`` from rollup counters."""
+    pin = totals.get("prompt_tokens", 0.0)
+    cached = totals.get("cached_tokens", 0.0)
+    out = totals.get("completion_tokens", 0.0)
+    text = f"{format_count(pin)} in"
+    if cached and pin:
+        text += f" ({100 * cached / pin:.0f}% cached)"
+    text += f" / {format_count(out)} out"
+    cost = format_cost(totals.get("cost_usd"))
+    return f"{text} · {cost}" if cost else text
+
+
+def metrics_lines(snap: Any, today: Mapping[str, float], week: Mapping[str, float]) -> list[str]:
+    """Summons, latency and token lines of /arbiter status (``snap``: telemetry.Snapshot)."""
+    lines: list[str] = []
+    if snap.summons:
+        kinds = ", ".join(f"{k} {n}" for k, n in snap.by_kind.most_common(4))
+        parts = [f"Summons 24 h: {snap.summons} ({kinds})", f"{snap.by_outcome.get('ok', 0)} ok"]
+        errors = snap.by_outcome.get("error", 0)
+        if errors:
+            top = ", ".join(f"{k} {n}" for k, n in snap.errors.most_common(2))
+            parts.append(f"⚠️ {errors} failed ({top})")
+        refused = snap.by_outcome.get("refused", 0)
+        if refused:
+            parts.append(f"{refused} refused")
+        if snap.fallbacks:
+            parts.append(f"{snap.fallbacks} via fallback")
+        if snap.cache_eligible:
+            parts.append(f"verdict cache {snap.cache_hits}/{snap.cache_eligible}")
+        lines.append(" · ".join(parts))
+        if snap.p50_ms is not None:
+            lines.append(
+                f"Latency p50/p95: {format_ms(snap.p50_ms)} / {format_ms(snap.p95_ms)}"
+                f" · first token {format_ms(snap.ttft_p50_ms)} / {format_ms(snap.ttft_p95_ms)}"
+            )
+    else:
+        lines.append("Summons 24 h: none")
+    lines.append(f"Tokens today: {usage_text(today)} · 7 d: {usage_text(week)}")
+    return lines
+
+
+def can_view_channel(channel: Any, viewer: Any) -> bool:
+    """May ``viewer`` (the admin running /arbiter status) see this channel's name? Unknown
+    channels and failed permission checks count as no (round 10: names of channels an admin
+    can't view stay hidden). ``viewer`` None: internal caller, names shown."""
+    if viewer is None:
+        return True
+    if channel is None:
+        return bool(getattr(getattr(viewer, "guild_permissions", None), "administrator", False))
+    try:
+        perms = channel.permissions_for(viewer)
+    except Exception:  # noqa: BLE001 - e.g. a thread whose parent isn't cached
+        return False
+    return bool(getattr(perms, "administrator", False) or getattr(perms, "view_channel", False))
+
+
+HIDDEN_CHANNEL = "🔒 (a channel you can't view)"
+
+
 def status_text(
     *,
     paused: bool,
@@ -97,16 +192,33 @@ def status_text(
     backup_line: str = "",
     storage_line: str = "",
     health_lines: Sequence[str] = (),
+    version_line: str = "",
+    overview_line: str = "",
+    metrics: Sequence[str] = (),
+    llm_line: str = "",
+    db_line: str = "",
+    maintenance_line: str = "",
 ) -> str:
+    """/arbiter status: a compact block (≈ 15 lines). Optional parts are left out when empty:
+    header (+ version/uptime), usage/model, degraded-mode warnings, overview (gateway, watched,
+    this channel), summons/latency/tokens, LLM, DB, backup (+ maintenance), storage, channels."""
     lines = [
         f"**Arbiter status** · {'⏸️ paused' if paused else '▶️ active'} · "
-        f"limits {'on' if limits_enabled else 'off'}",
+        f"limits {'on' if limits_enabled else 'off'}"
+        + (f" · {version_line}" if version_line else ""),
         f"Usage today: {usage}/{cap} · model `{model}`"
         + ("" if selector_model == model else f" · selector `{selector_model}`"),
     ]
     lines.extend(h for h in health_lines if h)
-    if backup_line:
-        lines.append(backup_line)
+    if overview_line:
+        lines.append(overview_line)
+    lines.extend(m for m in metrics if m)
+    if llm_line:
+        lines.append(llm_line)
+    if db_line:
+        lines.append(db_line)
+    if backup_line or maintenance_line:
+        lines.append(" · ".join(x for x in (backup_line, maintenance_line) if x))
     if storage_line:
         lines.append(storage_line)
     tops = [c for c in channels if c[0].parent_id is None]
@@ -217,15 +329,23 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
     tree = bot.tree
 
     async def admit(
-        interaction: discord.Interaction, *, ephemeral: bool, exempt: bool = False
+        interaction: discord.Interaction,
+        *,
+        ephemeral: bool,
+        exempt: bool = False,
+        kind: str = "question",
     ) -> Ticket | None:
-        """Defer first (Discord's 3 s deadline), then watched/history/paused/limit checks."""
+        """Defer first (Discord's 3 s deadline), then watched/history/paused/limit checks.
+        A refusal still gets its summon log line (``kind`` = what was asked for)."""
         await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+        gid, cid = interaction.guild_id or 0, interaction.channel_id or 0
         ch = interaction.channel
         if ch is None or not await bot.ingestor.channel_is_recorded(ch):
+            bot.note_refusal(kind, gid, cid, "not_watched")
             await reply_private(interaction, msg.NOT_WATCHED, ephemeral=ephemeral)
             return None
         if not can_read_history(interaction.permissions):
+            bot.note_refusal(kind, gid, cid, "no_history")
             await reply_private(interaction, msg.NO_HISTORY, ephemeral=ephemeral)
             return None
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
@@ -233,6 +353,7 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             interaction.guild_id, interaction.channel_id, interaction.user.id, exempt=exempt
         )
         if isinstance(ticket, str):
+            bot.note_refusal(kind, gid, cid, refusal_reason(ticket))
             await reply_private(interaction, ticket, ephemeral=ephemeral)
             return None
         return ticket
@@ -240,7 +361,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
     async def run_ai_command(
         interaction: discord.Interaction, req: SummonRequest, *, ephemeral: bool
     ) -> None:
-        ticket = await admit(interaction, ephemeral=ephemeral)
+        kind = {"tldr": "tldr", "summary": "summary", "recall": "recall"}.get(req.mode, "question")
+        ticket = await admit(interaction, ephemeral=ephemeral, kind=kind)
         if ticket is not None:
             await bot.run_interaction_summon(interaction, req, ticket, ephemeral=ephemeral)
 
@@ -272,7 +394,7 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         interaction: discord.Interaction, argument: app_commands.Range[str, 0, 500] | None = None
     ):
         # Appeals continue a verdict: exempt from cooldowns (still count toward the daily cap).
-        ticket = await admit(interaction, ephemeral=False, exempt=True)
+        ticket = await admit(interaction, ephemeral=False, exempt=True, kind="appeal")
         if ticket is not None:
             await bot.run_interaction_appeal(interaction, argument or "", ticket)
 
@@ -467,7 +589,10 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if not await admin_deferred(interaction):
             return
         assert interaction.guild is not None  # noqa: S101
-        await answer(interaction, await bot.status_text(interaction.guild))
+        text = await bot.status_text(
+            interaction.guild, viewer=interaction.user, here=interaction.channel_id
+        )
+        await answer(interaction, text)
 
     @admin.command(name="pause", description="Stop answering in this server (still records)")
     async def pause(interaction: discord.Interaction):

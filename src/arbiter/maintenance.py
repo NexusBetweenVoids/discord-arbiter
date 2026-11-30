@@ -25,6 +25,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -82,6 +83,16 @@ class MaintenanceResult:
             return cls(**json.loads(raw))
         except (ValueError, TypeError):
             return None
+
+
+def status_part(result: MaintenanceResult | None) -> str:
+    """``maintenance 03:01 UTC ✓`` for the /arbiter status backup line ("" if none yet)."""
+    if result is None:
+        return ""
+    when = datetime.fromtimestamp(result.at, UTC).strftime("%m-%d %H:%M UTC")
+    if result.ok:
+        return f"maintenance {when} ✓"
+    return f"maintenance {when} ⚠ failed: {result.error[:80]}"
 
 
 def wal_size(db_path: str | Path) -> int:

@@ -87,6 +87,9 @@ class Settings(BaseSettings):
 
     db_path: str = "/data/arbiter.sqlite3"
     log_level: str = "INFO"
+    # text (default): "ts LEVEL logger: message"; json: one object per line with ts, level,
+    # logger, msg and structured fields (README "Operations").
+    log_format: str = "text"
 
     # --- additions beyond SPEC §5 (all optional) ---
     # Timezone used when rendering HH:MM timestamps for the model and in answers.
@@ -163,6 +166,14 @@ class Settings(BaseSettings):
         v = "quick" if v is None or not str(v).strip() else str(v).strip().lower()
         if v not in ("quick", "full", "off"):
             raise ValueError("DB_STARTUP_CHECK must be quick, full or off")
+        return v
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _valid_log_format(cls, v: Any) -> Any:
+        v = "text" if v is None or not str(v).strip() else str(v).strip().lower()
+        if v not in ("text", "json"):
+            raise ValueError("LOG_FORMAT must be text or json")
         return v
 
     @field_validator("backup_keep", mode="before")
@@ -257,6 +268,8 @@ class Settings(BaseSettings):
             "provider_prefs": self.provider_prefs if native else {},
             "reasoning": reasoning,
             "reasoning_control": native or reasoning_override is not None,
+            # OpenRouter usage accounting (usage.cost): strictly OpenRouter hosts only.
+            "usage_accounting": is_openrouter(base_url),
         }
 
     @property

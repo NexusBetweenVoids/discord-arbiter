@@ -20,10 +20,10 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from arbiter import backup, commands, maintenance
+from arbiter import backup, commands, logs, maintenance, telemetry
 from arbiter import messages as msg
 from arbiter.aliases import AliasStore
-from arbiter.config import Settings, build_info
+from arbiter.config import Settings, build_info, is_openrouter
 from arbiter.db import STORAGE_GUIDANCE, Database, ImportJob, classify_sqlite_error
 from arbiter.ingest import (
     ChannelGoneError,
@@ -33,7 +33,7 @@ from arbiter.ingest import (
     is_thread,
     root_import_finished,
 )
-from arbiter.limits import LimitConfig, Limiter, Ticket
+from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
 from arbiter.llm import LLMClient
 from arbiter.output import NO_MENTIONS, STATUS, filter_output
 from arbiter.pipeline import Pipeline, PipelineConfig, PipelineResult, SummonRequest, import_notice
@@ -65,6 +65,16 @@ COMMAND_SYNC_MAX_AGE = 86400.0
 # Results that are refusals/errors, not answers: on a public slash command only the invoker
 # sees them (a mention summon has no private channel and replies as usual).
 PRIVATE_RESULT_KINDS = frozenset({"error", "info"})
+METRICS_FLUSH_INTERVAL = 60.0  # seconds between writes of the daily usage rollups
+SHUTDOWN_SUMMON_GRACE = 5.0  # close() waits this long for summons in flight (stop grace: 30 s)
+STATUS_MAX_CHANNELS = 5  # channels listed by name in /arbiter status (the rest are counted)
+
+
+def requested_kind(req: SummonRequest) -> str:
+    """The summon kind before the pipeline decides (it refines it as it goes)."""
+    if req.mode in ("tldr", "summary", "recall"):
+        return req.mode
+    return "clarify" if req.clarified else "question"
 
 
 def make_intents() -> discord.Intents:
@@ -253,6 +263,7 @@ class ArbiterBot(discord.Client):
             reasoning=reasoning,
             max_retries=0,  # arbiter.resilience retries (bounded, jittered, Retry-After)
             deadline=settings.llm_deadline_seconds or None,
+            usage_accounting=is_openrouter(settings.llm_base_url),
         )
         same_endpoint = (
             settings.effective_selector_base_url == settings.llm_base_url
@@ -366,6 +377,9 @@ class ArbiterBot(discord.Client):
         self._sync_again = False
         self._event_errors: dict[str, float] = {}
         self._heartbeat_failing = False
+        self.metrics = telemetry.Metrics()
+        self.started_at = time.time()
+        self._summons: set[asyncio.Task[Any]] = set()  # tasks running a summon right now
         commands.register(self)
 
     # ------------------------------------------------------------------ tasks
@@ -401,6 +415,7 @@ class ArbiterBot(discord.Client):
         self.spawn_supervised(self._heartbeat_loop, "heartbeat")
         self.spawn_supervised(self._backup_loop, "backup")
         self.spawn_supervised(self.importer.run_forever, "importer")
+        self.spawn_supervised(self._metrics_loop, "metrics")
         self.spawn(self.warm_up_llm(), "llm-warm-up")
 
     def commands_hash(self) -> str:
@@ -464,12 +479,14 @@ class ArbiterBot(discord.Client):
         await asyncio.gather(self.arbiter_llm.warm_up(), self.selector_llm.warm_up())
 
     async def close(self) -> None:
+        await self.wait_for_summons()
         for t in list(self._tasks):
             t.cancel()
         for t in list(self._tasks):
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         maintenance.request_stop()  # end a running FTS merge step loop promptly
+        await self.flush_metrics()
         await super().close()
         await self.selector_llm.aclose()  # no-op when it shares the arbiter's pool
         if self.fallback_llm is not None:
@@ -538,6 +555,72 @@ class ArbiterBot(discord.Client):
             return []
         role = guild.self_role
         return [role.id] if role is not None else []
+
+    # ------------------------------------------------------------------ metrics
+    async def flush_metrics(self) -> None:
+        """Persist the daily usage rollups (kept in memory and retried if the DB fails)."""
+        try:
+            await self.metrics.flush(self.db)
+        except Exception as exc:  # noqa: BLE001 - the deltas stay pending; DB errors are logged
+            log.warning("could not persist usage metrics: %s", type(exc).__name__)
+
+    async def _metrics_loop(self) -> None:
+        while True:
+            await asyncio.sleep(METRICS_FLUSH_INTERVAL)
+            logs.flush_suppressed()  # "(repeated N×)" summaries of quiet-again warnings
+            await self.flush_metrics()
+
+    @contextlib.contextmanager
+    def _tracking_summon(self) -> Any:
+        task = asyncio.current_task()
+        if task is not None:
+            self._summons.add(task)
+        try:
+            yield
+        finally:
+            if task is not None:
+                self._summons.discard(task)
+
+    async def wait_for_summons(self, grace: float = SHUTDOWN_SUMMON_GRACE) -> None:
+        """On shutdown: give summons in flight a moment to deliver and log their line
+        before the final metrics flush (bounded; they are not cancelled here)."""
+        me = asyncio.current_task()
+        pending = [t for t in self._summons if t is not me and not t.done()]
+        if not pending:
+            return
+        log.info("Waiting up to %.0fs for %d summon(s) in flight", grace, len(pending))
+        _, still = await asyncio.wait(pending, timeout=grace)
+        if still:
+            log.warning("%d summon(s) still running at shutdown", len(still))
+
+    def note_refusal(self, kind: str, guild_id: int, channel_id: int, reason: str) -> None:
+        """A summon refused before the pipeline (not watched, cooldown, cap, …): it still
+        gets its summon line and counts in the metrics."""
+        with telemetry.summon(kind, guild_id, channel_id) as ev:
+            ev.refuse(reason)
+            self.metrics.finish(ev)
+
+    def finish_summon(
+        self, ev: telemetry.SummonEvent, result: PipelineResult | None, delivered: bool
+    ) -> None:
+        """Settle kind/path/outcome from the result and emit the summon line."""
+        if result is not None:
+            if result.kind == "clarify":
+                ev.kind = "clarify"
+            elif result.kind == "cached":
+                ev.kind, ev.path = "verdict", "cached"
+            elif result.kind == "verdict" and ev.kind not in ("appeal", "follow-up"):
+                ev.kind = "verdict"
+        if ev.outcome == "ok":
+            if result is None:
+                ev.error("cancelled")
+            elif result.kind == "error":
+                ev.error("unknown")
+            elif result.kind == "info":
+                ev.refuse("info")
+            elif not delivered:
+                ev.error("deliver")
+        self.metrics.finish(ev)
 
     # ------------------------------------------------------------------ heartbeat / backup
     def gateway_healthy(self) -> bool:
@@ -631,12 +714,17 @@ class ArbiterBot(discord.Client):
                         log.exception("thread discovery failed for %s", w.channel_id)
         sem = asyncio.Semaphore(SYNC_CONCURRENCY)
 
-        async def one(w: Any) -> None:
+        async def one(w: Any) -> int:
             async with sem:
-                await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
+                return await self.sync_channel(w.channel_id, archived=w.archived, kind=w.kind)
 
         # Lost access earlier: retried on the next /watch, not every restart.
-        await asyncio.gather(*(one(w) for w in await self.db.list_watched() if w.gone is None))
+        counts = await asyncio.gather(
+            *(one(w) for w in await self.db.list_watched() if w.gone is None)
+        )
+        filled = [n for n in counts if n]
+        if filled:
+            log.info("Gap-fill: %d messages in %d channel(s)", sum(filled), len(filled))
 
     async def sync_channel(self, channel_id: int, *, archived: bool = False, kind: str = "") -> int:
         n = 0
@@ -653,7 +741,7 @@ class ArbiterBot(discord.Client):
                     last_message_id=getattr(cached, "last_message_id", None),
                 )
                 if n:
-                    log.info("Gap-filled %d messages in channel %s", n, channel_id)
+                    log.debug("Gap-filled %d messages in channel %s", n, channel_id)
             except ChannelGoneError:
                 if await self.db.mark_gone(channel_id, "deleted"):
                     log.info("Channel %s no longer exists; stopped watching it", channel_id)
@@ -743,7 +831,9 @@ class ArbiterBot(discord.Client):
             return
         if stored is not None and not stored.is_summon:
             await self.db.mark_summon(stored.id)
+        guess = "clarify" if decision.clarify is not None else "question"
         if not recorded:
+            self.note_refusal(guess, message.guild.id, message.channel.id, "not_watched")
             with contextlib.suppress(discord.HTTPException):
                 if self._hint_due("not_watched", message.channel.id, message.author.id):
                     await message.reply(
@@ -752,8 +842,10 @@ class ArbiterBot(discord.Client):
             return
         paused, _ = await self.db.get_guild_settings(message.guild.id)
         if paused:
+            self.note_refusal(guess, message.guild.id, message.channel.id, "paused")
             return  # paused: record, but stay silent
         if not await self.member_can_read_history(message):
+            self.note_refusal(guess, message.guild.id, message.channel.id, "no_history")
             if self._hint_due("no_history", message.channel.id, message.author.id):
                 with contextlib.suppress(discord.HTTPException):
                     await message.reply(
@@ -785,6 +877,8 @@ class ArbiterBot(discord.Client):
             raise
         if isinstance(ticket, str):
             self._release_follow_up(follow_up_key)  # refused (daily cap): keep the free one
+            kind = "follow-up" if prev is not None and guess == "question" else guess
+            self.note_refusal(kind, message.guild.id, message.channel.id, refusal_reason(ticket))
             with contextlib.suppress(discord.HTTPException):
                 await message.reply(ticket, mention_author=False, allowed_mentions=NO_MENTIONS)
             return
@@ -914,7 +1008,7 @@ class ArbiterBot(discord.Client):
     ) -> str | Ticket:
         paused, _ = await self.db.get_guild_settings(guild_id)
         if paused:
-            return msg.PAUSED
+            return Refusal(msg.PAUSED, "paused")
         return await self.limiter.acquire(guild_id, channel_id, user_id, exempt=exempt)
 
     async def run_summon(
@@ -925,25 +1019,42 @@ class ArbiterBot(discord.Client):
         *,
         typing_channel: Any = None,
     ) -> PipelineResult:
-        typing = (
-            asyncio.create_task(keep_typing(typing_channel), name="typing")
-            if typing_channel is not None
-            else None
-        )
-        try:
-            result = await self.pipeline.run(req, progress)
-        except discord.HTTPException as exc:
-            log.warning("Discord error during summon: %s", exc.status)
-            result = PipelineResult(msg.DISCORD_ERROR, "error")
-        except Exception:
-            log.exception("summon failed")
-            result = PipelineResult(msg.INTERNAL_ERROR, "error")
-        finally:
-            if typing is not None:
-                typing.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await typing
-        await self._deliver(req.channel_id, req.user_id, req.text, result, progress, ticket)
+        with (
+            self._tracking_summon(),
+            telemetry.summon(requested_kind(req), req.guild_id, req.channel_id) as ev,
+        ):
+            result: PipelineResult | None = None
+            delivered = False
+            try:
+                typing = (
+                    asyncio.create_task(keep_typing(typing_channel), name="typing")
+                    if typing_channel is not None
+                    else None
+                )
+                try:
+                    result = await self.pipeline.run(req, progress)
+                except discord.HTTPException as exc:
+                    log.warning("Discord error during summon: %s", exc.status)
+                    ev.error("discord")
+                    result = PipelineResult(msg.DISCORD_ERROR, "error")
+                except Exception:
+                    log.exception("summon failed")
+                    ev.error("internal")
+                    result = PipelineResult(msg.INTERNAL_ERROR, "error")
+                finally:
+                    if typing is not None:
+                        typing.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await typing
+                delivered = await self._deliver(
+                    req.channel_id, req.user_id, req.text, result, progress, ticket
+                )
+            except BaseException:
+                if ev.outcome == "ok":
+                    ev.error("internal" if result is not None else "cancelled")
+                raise
+            finally:
+                self.finish_summon(ev, result, delivered)
         return result
 
     async def _deliver(
@@ -954,7 +1065,8 @@ class ArbiterBot(discord.Client):
         result: PipelineResult,
         progress: MessageProgress | InteractionProgress,
         ticket: Ticket | None,
-    ) -> None:
+    ) -> bool:
+        """Post the final text; True if it reached Discord."""
         delivered = False
         msg_id = None
         try:
@@ -971,11 +1083,12 @@ class ArbiterBot(discord.Client):
                     ticket, ok=delivered and result.kind not in ("error", "info")
                 )
         if msg_id is None:
-            return
+            return delivered
         if result.kind == "verdict" and result.verdict_id is not None:
             await self.db.set_verdict_message(result.verdict_id, msg_id)
         elif result.kind == "clarify":
             self.pipeline.clarify.register(channel_id, user_id, msg_id, text)
+        return delivered
 
     async def run_interaction_summon(
         self,
@@ -992,21 +1105,35 @@ class ArbiterBot(discord.Client):
     ) -> None:
         assert interaction.guild_id is not None and interaction.channel_id is not None  # noqa: S101
         progress = InteractionProgress(interaction)
-        try:
-            result = await self.pipeline.appeal(
-                interaction.guild_id,
-                interaction.channel_id,
-                interaction.user.id,
-                getattr(interaction.user, "display_name", interaction.user.name),
-                argument,
-                progress,
-            )
-        except Exception:
-            log.exception("appeal failed")
-            result = PipelineResult(msg.INTERNAL_ERROR, "error")
-        await self._deliver(
-            interaction.channel_id, interaction.user.id, argument, result, progress, ticket
-        )
+        with (
+            self._tracking_summon(),
+            telemetry.summon("appeal", interaction.guild_id, interaction.channel_id) as ev,
+        ):
+            result: PipelineResult | None = None
+            delivered = False
+            try:
+                try:
+                    result = await self.pipeline.appeal(
+                        interaction.guild_id,
+                        interaction.channel_id,
+                        interaction.user.id,
+                        getattr(interaction.user, "display_name", interaction.user.name),
+                        argument,
+                        progress,
+                    )
+                except Exception:
+                    log.exception("appeal failed")
+                    ev.error("internal")
+                    result = PipelineResult(msg.INTERNAL_ERROR, "error")
+                delivered = await self._deliver(
+                    interaction.channel_id, interaction.user.id, argument, result, progress, ticket
+                )
+            except BaseException:
+                if ev.outcome == "ok":
+                    ev.error("internal" if result is not None else "cancelled")
+                raise
+            finally:
+                self.finish_summon(ev, result, delivered)
 
     # ------------------------------------------------------------------ watch / import
     async def post_watch_notice(self, target: Any) -> int | None:
@@ -1236,12 +1363,20 @@ class ArbiterBot(discord.Client):
         self._count_cache[channel_id] = (now, n)
         return n
 
-    async def status_text(self, guild: discord.Guild) -> str:
+    async def status_text(
+        self, guild: discord.Guild, *, viewer: Any = None, here: int | None = None
+    ) -> str:
+        """/arbiter status. ``viewer``: the invoking admin — names of channels they can't
+        view are hidden; ``here``: the channel the command ran in."""
+        now = time.time()
         paused, _ = await self.db.get_guild_settings(guild.id)
         rows = []
         for w in await self.db.list_watched(guild.id):
             ch = guild.get_channel_or_thread(w.channel_id)
-            name = f"#{ch.name}" if ch is not None else f"#{w.name or w.channel_id}"
+            if not commands.can_view_channel(ch, viewer):
+                name = commands.HIDDEN_CHANNEL
+            else:
+                name = f"#{ch.name}" if ch is not None else f"#{w.name or w.channel_id}"
             rows.append(
                 (
                     w,
@@ -1250,6 +1385,11 @@ class ArbiterBot(discord.Client):
                     await self.db.get_import_job(w.channel_id),
                 )
             )
+        today = telemetry.utc_day(now)
+        since = telemetry.utc_day(now - 6 * 86400)
+        days = telemetry.merge_days(
+            await self.db.daily_metrics(guild.id, since), self.metrics.pending_for(guild.id)
+        )
         return commands.status_text(
             paused=paused,
             limits_enabled=self.settings.limits_enabled,
@@ -1259,10 +1399,16 @@ class ArbiterBot(discord.Client):
             selector_model=self.settings.effective_selector_model,
             channels=rows,
             tz=self.settings.tz,
+            max_channels=STATUS_MAX_CHANNELS,
             backup_line=backup.status_line(
                 *await backup.backup_state(self.db),
-                time.time(),
+                now,
                 await backup.copy_state(self.db) if self.settings.backup_copy_dir else None,
+            ),
+            maintenance_line=maintenance.status_part(
+                maintenance.MaintenanceResult.from_json(
+                    await self.db.get_meta(maintenance.META_LAST)
+                )
             ),
             storage_line=maintenance.storage_line(
                 await asyncio.to_thread(maintenance.storage_stats, self.db.path),
@@ -1270,21 +1416,52 @@ class ArbiterBot(discord.Client):
             )
             if self.db.path != ":memory:"
             else "",
-            health_lines=self.health_lines(),
+            version_line=self.uptime_text(now),
+            overview_line=await self.overview_line(rows, here),
+            metrics=commands.metrics_lines(
+                self.metrics.snapshot(guild.id, now),
+                days.get(today, {}),
+                telemetry.sum_days(days, since),
+            ),
+            llm_line=self.llm_status_line(),
+            db_line=self.db_status_line(),
         )
 
-    def health_lines(self) -> list[str]:
-        """Degraded-mode lines for /arbiter status (empty when everything is fine)."""
-        lines = []
-        p = self.db.write_problem
-        if p is not None:
-            since = datetime.fromtimestamp(p.since, self.settings.tz).strftime("%H:%M")
-            lines.append(f"⚠️ Storage: database {p.kind} — {p.count} write(s) failed since {since}")
-        line = self.arbiter_chat.health_line()
-        if line:
-            lines.append(line)
+    def uptime_text(self, now: float | None = None) -> str:
+        version, commit = build_info()
+        short = commit[:7] if commit and commit != "unknown" else "dev"
+        up = commands.format_duration((now or time.time()) - self.started_at)
+        return f"v{version} ({short}) · up {up}"
+
+    async def overview_line(self, rows: Sequence[Any], here: int | None) -> str:
+        """Gateway latency, how much is watched, and this channel's state."""
+        lat = self.latency
+        gateway = f"{lat * 1000:.0f} ms" if math.isfinite(lat) else "—"
+        tops = sum(1 for r in rows if r[0].parent_id is None)
+        threads = len(rows) - tops
+        line = f"Gateway {gateway} · watching {tops} channel(s)" + (
+            f" + {threads} thread(s)" if threads else ""
+        )
+        if here is not None:
+            w = await self.db.get_watched(here)
+            if w is None or not w.active:
+                state = "not watched"
+            else:
+                state = "watched" + ("" if w.verdicts_enabled else ", verdicts off")
+            line += f" · here: {state}"
+        return line
+
+    def llm_status_line(self) -> str:
+        line = self.arbiter_chat.status_line()
         if self.selector_chat.breaker is not self.arbiter_chat.breaker:
             sel = self.selector_chat.health_line()
             if sel:
-                lines.append(sel.replace("LLM:", "Selector:", 1))
-        return lines
+                line += " · " + sel.replace("LLM:", "selector:", 1)
+        return line
+
+    def db_status_line(self) -> str:
+        p = self.db.write_problem
+        if p is not None:
+            since = datetime.fromtimestamp(p.since, self.settings.tz).strftime("%H:%M")
+            return f"⚠️ Storage: database {p.kind} — {p.count} write(s) failed since {since}"
+        return "DB: ✓ writes ok"

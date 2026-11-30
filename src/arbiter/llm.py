@@ -13,6 +13,7 @@ import openai
 from openai import AsyncOpenAI
 
 from arbiter import messages as msg
+from arbiter import telemetry
 
 try:  # openai >= 3 ships on httpx2; older releases on httpx
     import httpx2 as _httpx  # type: ignore[import-not-found]
@@ -86,6 +87,7 @@ class CallInfo:
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
     cached_tokens: int | None = None  # prompt tokens served from the provider's prompt cache
+    cost: float | None = None  # USD; OpenRouter reports it as usage.cost (usage accounting)
 
     @property
     def truncated(self) -> bool:
@@ -93,12 +95,32 @@ class CallInfo:
 
 
 class LLMError(Exception):
-    """Failure talking to the model. ``user_message`` is a safe one-liner for Discord."""
+    """Failure talking to the model. ``user_message`` is a safe one-liner for Discord;
+    ``kind`` a short code for logs/metrics (``llm_timeout``, ``llm_http_503`` …)."""
 
-    def __init__(self, user_message: str, *, cause: BaseException | None = None) -> None:
+    def __init__(
+        self, user_message: str, *, cause: BaseException | None = None, kind: str | None = None
+    ) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.__cause__ = cause
+        self._kind = kind
+
+    @property
+    def kind(self) -> str:
+        if self._kind:
+            return self._kind
+        status = http_status(self)
+        if status is not None:
+            return f"llm_http_{status}"
+        cause = self.__cause__
+        if isinstance(cause, DeadlineExceeded | TimeoutError) or "Timeout" in type(cause).__name__:
+            return "llm_timeout"
+        if isinstance(cause, openai.APIConnectionError):
+            return "llm_unreachable"
+        if self.user_message == msg.LLM_EMPTY:
+            return "llm_empty"
+        return "llm_error"
 
 
 class ChatModel(Protocol):
@@ -143,15 +165,19 @@ class LLMClient:
         max_retries: int = 0,
         deadline: float | None = None,
         reasoning_control: bool = True,
+        usage_accounting: bool = False,
     ) -> None:
         """``deadline``: hard total seconds per call; None = :func:`auto_deadline`.
-        ``max_retries``: HTTP-level retries inside the SDK (0: arbiter.resilience retries)."""
+        ``max_retries``: HTTP-level retries inside the SDK (0: arbiter.resilience retries).
+        ``usage_accounting``: send OpenRouter's ``usage: {include: true}`` so responses carry
+        ``usage.cost`` — only for OpenRouter URLs (other endpoints may reject the field)."""
         self.model = model
         self.timeout = timeout
         self.deadline = deadline
         # False for endpoints that don't know OpenRouter's ``reasoning`` parameter: a call's
         # ``reasoning_off`` then sends nothing instead of {"effort": "none"}.
         self.reasoning_control = reasoning_control
+        self.usage_accounting = usage_accounting
         self.provider_prefs = provider_prefs or {}
         self.reasoning = reasoning
         self.base_url = base_url
@@ -203,6 +229,8 @@ class LLMClient:
         reasoning = REASONING_OFF if reasoning_off and self.reasoning_control else self.reasoning
         if reasoning is not None:
             body["reasoning"] = reasoning
+        if self.usage_accounting:
+            body["usage"] = {"include": True}
         return body or None
 
     async def complete(
@@ -240,6 +268,7 @@ class LLMClient:
         got.finish_reason = resp.choices[0].finish_reason
         _fill_usage(got, getattr(resp, "usage", None))
         _log_call(self.model, "complete", max_tokens, got)
+        _note_call(self.model, got, streamed=False)
         return resp.choices[0].message.content or ""
 
     async def stream(
@@ -255,6 +284,7 @@ class LLMClient:
         loop = asyncio.get_running_loop()
         end = loop.time() + deadline
         stream: Any = None
+        first = False
         try:
             # Per-step timeouts against one wall-clock end: the time the consumer spends
             # between chunks counts too, and a timeout never fires inside the consumer's code.
@@ -286,6 +316,9 @@ class LLMClient:
                     got.finish_reason = choice.finish_reason
                 delta = choice.delta
                 if delta is not None and delta.content:
+                    if not first:
+                        first = True
+                        telemetry.note_first_token()
                     yield delta.content
         except LLMError:
             raise
@@ -296,6 +329,10 @@ class LLMClient:
             raise _translate(exc) from exc
         finally:
             if stream is not None:
+                # Counted however the call ends: completed, failed mid-way, or closed early by
+                # the consumer (e.g. a cached verdict found from the header) — with whatever
+                # usage arrived by then.
+                _note_call(self.model, got, streamed=True)
                 # Release the connection now (a keep-alive-only stream would hold it open).
                 close = getattr(stream, "close", None)
                 if close is not None:
@@ -329,6 +366,9 @@ def _fill_usage(info: CallInfo, usage: Any) -> None:
         info.reasoning_tokens = details.get("reasoning_tokens")
     elif details is not None:
         info.reasoning_tokens = getattr(details, "reasoning_tokens", None)
+    cost = usage.get("cost") if isinstance(usage, dict) else getattr(usage, "cost", None)
+    if isinstance(cost, int | float) and not isinstance(cost, bool) and cost >= 0:
+        info.cost = float(cost)
     prompt_details = getattr(usage, "prompt_tokens_details", None)
     if isinstance(prompt_details, dict):
         info.cached_tokens = prompt_details.get("cached_tokens")
@@ -336,9 +376,21 @@ def _fill_usage(info: CallInfo, usage: Any) -> None:
         info.cached_tokens = getattr(prompt_details, "cached_tokens", None)
 
 
+def _note_call(model: str, info: CallInfo, *, streamed: bool) -> None:
+    telemetry.note_llm_call(
+        model,
+        prompt_tokens=info.prompt_tokens,
+        completion_tokens=info.completion_tokens,
+        cached_tokens=info.cached_tokens,
+        cost=info.cost,
+        streamed=streamed,
+    )
+
+
 def _log_call(model: str, kind: str, max_tokens: int, info: CallInfo) -> None:
     log.debug(
-        "LLM %s %s: finish_reason=%s prompt=%s cached=%s completion=%s reasoning=%s max_tokens=%s",
+        "LLM %s %s: finish_reason=%s prompt=%s cached=%s completion=%s reasoning=%s "
+        "max_tokens=%s cost=%s",
         kind,
         model,
         info.finish_reason,
@@ -347,6 +399,7 @@ def _log_call(model: str, kind: str, max_tokens: int, info: CallInfo) -> None:
         info.completion_tokens,
         info.reasoning_tokens,
         max_tokens,
+        info.cost,
     )
     if info.truncated:
         log.warning(
@@ -374,14 +427,14 @@ def _translate(exc: BaseException) -> LLMError:
     if isinstance(exc, openai.APITimeoutError | TimeoutError):
         return LLMError(msg.LLM_TIMEOUT, cause=exc)
     if isinstance(exc, openai.RateLimitError):
-        return LLMError(msg.LLM_RATE_LIMITED, cause=exc)
+        return LLMError(msg.LLM_RATE_LIMITED, cause=exc, kind="llm_rate_limited")
     if isinstance(exc, openai.AuthenticationError | openai.PermissionDeniedError):
         log.error("LLM authentication failed (check LLM_API_KEY)")
-        return LLMError(msg.LLM_AUTH, cause=exc)
+        return LLMError(msg.LLM_AUTH, cause=exc, kind="llm_auth")
     if isinstance(exc, openai.APIConnectionError):
         return LLMError(msg.LLM_UNREACHABLE, cause=exc)
     if isinstance(exc, openai.APIStatusError):
         log.warning("LLM API error: status %s", exc.status_code)
         return LLMError(msg.LLM_ERROR, cause=exc)
     log.exception("Unexpected LLM failure", exc_info=exc)
-    return LLMError(msg.LLM_UNEXPECTED, cause=exc)
+    return LLMError(msg.LLM_UNEXPECTED, cause=exc, kind="llm_unexpected")
