@@ -8,6 +8,16 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Guild allowlist — 2026-11-30
+
+#### Added
+- **`ALLOWED_GUILD_IDS`** (empty = every server, unchanged): a comma-separated list of server
+  ids. Elsewhere and in DMs, message/reaction/thread/member events are ignored; slash commands,
+  autocomplete, verdict buttons and the appeal form get a private "🔒 Arbiter isn't enabled on
+  this server."; a newly joined server is left (no welcome); startup gap-fill, history import
+  and the verdict-button sweep skip it. Servers the bot is already in are only reported as a
+  startup WARNING, never left automatically. Non-numeric entries stop the bot at start.
+
 ### Bounded question context and a cost-only `/arbiter status` — 2026-11-30
 
 #### Fixed

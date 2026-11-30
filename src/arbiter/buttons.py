@@ -26,8 +26,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from arbiter import allowlist, verdict_extras
 from arbiter import messages as msg
-from arbiter import verdict_extras
 from arbiter.commands import can_read_history, reply_private
 from arbiter.limits import Ticket, refusal_reason
 from arbiter.output import APPEAL_ARGUMENT_CHARS, NO_MENTIONS
@@ -72,6 +72,9 @@ class VerdictButton(discord.ui.DynamicItem[discord.ui.Button[Any]], template=TEM
         cls, interaction: discord.Interaction, item: discord.ui.Item[Any], match: re.Match[str], /
     ) -> VerdictButton:
         return cls(match["action"], int(match["vid"]))
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        return await allowlist.interaction_allowed(interaction.client.settings, interaction)  # type: ignore[attr-defined]
 
     async def callback(self, interaction: discord.Interaction) -> None:  # pragma: no cover
         await handle_click(interaction.client, interaction, self.action, self.verdict_id)  # type: ignore[arg-type]
@@ -196,6 +199,9 @@ class AppealModal(discord.ui.Modal, title=msg.APPEAL_MODAL_TITLE):
         self.bot = bot
         self.verdict_id = verdict_id
 
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        return await allowlist.interaction_allowed(self.bot.settings, interaction)
+
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await submit_appeal(self.bot, interaction, self.verdict_id, str(self.argument.value or ""))
 
@@ -252,6 +258,8 @@ async def sweep_once(bot: ArbiterBot, now: float | None = None) -> int:
     n = 0
     for st in await verdict_extras.expired_buttons(bot.db, now):
         v = await bot.db.get_verdict(st.verdict_id)
+        if v is not None and not bot.settings.guild_allowed(v.guild_id):
+            continue  # ALLOWED_GUILD_IDS: left alone (still tracked) until allowed again
         if v is not None and v.bot_message_id:
             ch: Any = bot.get_channel(v.channel_id)
             if ch is None or not hasattr(ch, "get_partial_message"):

@@ -38,6 +38,8 @@ def reading_old(n: int) -> str:
 # ---------------------------------------------------------------- gates / refusals
 NOT_WATCHED = "👁️ I'm not watching this channel — someone with Manage Channels can run /watch."
 NO_HISTORY = "🔒 You need Read Message History in this channel to ask me about it."
+# ALLOWED_GUILD_IDS is set and this server (or DM) is not on it (arbiter.allowlist).
+NOT_ENABLED = "🔒 Arbiter isn't enabled on this server."
 PAUSED = "⏸️ Arbiter is paused in this server — an admin can run /arbiter resume."
 NEED_MANAGE_SERVER = "🔒 You need Manage Server to do that."
 ALIAS_SELF_ONLY = "🔒 You can only change your own aliases — Manage Server is needed for others."

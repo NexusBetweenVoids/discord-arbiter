@@ -40,6 +40,7 @@
  "LLM_UNEXPECTED": "⚠️ Something went wrong talking to the AI — try again.",
  "LLM_UNREACHABLE": "⚠️ Couldn't reach the AI provider — try again.",
  "NEED_MANAGE_SERVER": "🔒 You need Manage Server to do that.",
+ "NOT_ENABLED": "🔒 Arbiter isn't enabled on this server.",
  "NOT_WATCHED": "👁️ I'm not watching this channel — someone with Manage Channels can run /watch.",
  "NO_ALIASES": "No known aliases yet.",
  "NO_ANSWER": "⚠️ I couldn't come up with an answer — try rephrasing.",

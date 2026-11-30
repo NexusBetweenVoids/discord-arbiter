@@ -17,9 +17,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import discord
-from discord import app_commands
 
 from arbiter import (
+    allowlist,
     backup,
     buttons,
     commands,
@@ -136,7 +136,8 @@ class ArbiterBot(discord.Client):
         )
         self.settings = settings
         self.db = db
-        self.tree = app_commands.CommandTree(self)
+        # ALLOWED_GUILD_IDS is checked once for every command (arbiter.allowlist).
+        self.tree = allowlist.GatedCommandTree(self, settings)
         self.aliases = AliasStore(db)
         self.arbiter_llm: LLMClient | AnthropicClient
         self.selector_llm: LLMClient | AnthropicClient
@@ -263,7 +264,11 @@ class ArbiterBot(discord.Client):
             on_thread_watched=self._on_thread_watched,
         )
         self.importer = HistoryImporter(
-            db, self.ingestor, self._fetch_page, on_finished=self._import_finished
+            db,
+            self.ingestor,
+            self._fetch_page,
+            on_finished=self._import_finished,
+            guild_allowed=settings.guild_allowed,
         )
         self._tasks: set[asyncio.Task[Any]] = set()
         # (verdict id, user id) pairs that already used their cooldown-free follow-up.
@@ -274,6 +279,7 @@ class ArbiterBot(discord.Client):
         self._enumerating: set[int] = set()
         self._sync_task: asyncio.Task[Any] | None = None
         self._sync_again = False
+        self._allowlist_logged = False
         self._event_errors: dict[str, float] = {}
         self._heartbeat_failing = False
         self.metrics = telemetry.Metrics()
@@ -398,6 +404,9 @@ class ArbiterBot(discord.Client):
         assert self.user is not None  # noqa: S101
         self.ingestor.bot_user_id = self.user.id
         log.info("Logged in as %s (%s) in %d guilds", self.user, self.user.id, len(self.guilds))
+        if not self._allowlist_logged:  # on_ready can fire again after a reconnect
+            self._allowlist_logged = True
+            allowlist.log_startup(self)
         # New gateway session: nothing is known to be continuous until gap-filled again.
         self.ingestor.synced.clear()
         self.write_heartbeat()
@@ -605,7 +614,8 @@ class ArbiterBot(discord.Client):
         """After (re)connecting: discover threads created while offline, then gap-fill every
         watched channel from its high-water mark and mark it in sync."""
         await self.announce_pending_imports()
-        watched = await self.db.list_watched()
+        allowed = self.settings.guild_allowed
+        watched = [w for w in await self.db.list_watched() if allowed(w.guild_id)]
         for w in watched:
             if w.parent_id is None:
                 parent = self.get_channel(w.channel_id)
@@ -622,7 +632,11 @@ class ArbiterBot(discord.Client):
 
         # Lost access earlier: retried on the next /watch, not every restart.
         counts = await asyncio.gather(
-            *(one(w) for w in await self.db.list_watched() if w.gone is None)
+            *(
+                one(w)
+                for w in await self.db.list_watched()
+                if w.gone is None and allowed(w.guild_id)
+            )
         )
         filled = [n for n in counts if n]
         if filled:
@@ -710,6 +724,8 @@ class ArbiterBot(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or self.user is None:
             return
+        if not self.settings.guild_allowed(message.guild.id):
+            return  # ALLOWED_GUILD_IDS: not recorded, never answered
         recorded = await self.ingestor.channel_is_recorded(message.channel)
         stored = await self.ingestor.on_message(message, recorded=True) if recorded else None
         trusted = message.author.id in self.settings.trusted_bot_id_set
@@ -862,6 +878,8 @@ class ArbiterBot(discord.Client):
         await self.reaction_summoner.handle(payload)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
+        if await allowlist.on_guild_join(self, guild):
+            return  # not in ALLOWED_GUILD_IDS: left, no welcome
         await welcome.on_guild_join(self, guild)  # no-op unless WELCOME_MESSAGE=true
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
@@ -874,6 +892,8 @@ class ArbiterBot(discord.Client):
         await self.ingestor.on_raw_delete(payload.message_ids)
 
     async def on_thread_create(self, thread: discord.Thread) -> None:
+        if not self.settings.guild_allowed(thread.guild.id):
+            return
         if thread.parent_id and await self.db.is_watched(thread.parent_id):
             await self.ingestor.watch_thread(thread)
 
@@ -910,6 +930,8 @@ class ArbiterBot(discord.Client):
             self.spawn(self.sync_channel(thread_id), f"unarchive-{thread_id}")
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if not self.settings.guild_allowed(after.guild.id):
+            return
         if before.display_name != after.display_name or before.name != after.name:
             await self.db.upsert_member(after.guild.id, after.id, after.name, after.display_name)
 
