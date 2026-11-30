@@ -10,6 +10,7 @@ dependencies = [
     "discord.py>=2.4,<3",
     "openai>=1.50",
     "aiosqlite>=0.20",
+    "pydantic>=2.7",  # imported directly (models, validators), not only via pydantic-settings
     "pydantic-settings>=2.4",
     "tzdata>=2026.6",
 ]
@@ -21,7 +22,7 @@ arbiter = "arbiter.__main__:main"
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
-    "ruff>=0.6",
+    "ruff>=0.17",  # the lint config uses recent rules (RUF059, ISC004, PLC0206)
     "pip-audit>=2.7",
     "pytest-cov>=7.1.0",
     "hypothesis>=6.170.24",

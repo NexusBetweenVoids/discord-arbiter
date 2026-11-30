@@ -99,6 +99,7 @@ dependencies = [
     { name = "aiosqlite" },
     { name = "discord-py" },
     { name = "openai" },
+    { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "tzdata" },
 ]
@@ -120,6 +121,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "discord-py", specifier = ">=2.4,<3" },
     { name = "openai", specifier = ">=1.50" },
+    { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "tzdata", specifier = ">=2026.6" },
 ]
@@ -133,7 +135,7 @@ dev = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
-    { name = "ruff", specifier = ">=0.6" },
+    { name = "ruff", specifier = ">=0.17" },
 ]
 
 [[package]]
