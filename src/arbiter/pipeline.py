@@ -148,14 +148,6 @@ class Progress(Protocol):
     async def partial(self, text: str) -> None: ...
 
 
-class NullProgress:
-    async def status(self, text: str) -> None:  # pragma: no cover - trivial
-        return None
-
-    async def partial(self, text: str) -> None:  # pragma: no cover - trivial
-        return None
-
-
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------

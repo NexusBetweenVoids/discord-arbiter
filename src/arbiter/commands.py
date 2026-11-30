@@ -30,8 +30,6 @@ AUTOCOMPLETE_TIMEOUT = 2.0
 # Kept for callers/tests that import them from here; the wording lives in arbiter.messages.
 WATCH_NOTICE = msg.WATCH_NOTICE
 UNWATCH_NOTICE = msg.UNWATCH_NOTICE
-NOT_WATCHED_HINT = msg.NOT_WATCHED
-NO_HISTORY_HINT = msg.NO_HISTORY
 
 
 # ---------------------------------------------------------------------------

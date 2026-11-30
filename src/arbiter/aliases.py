@@ -211,14 +211,6 @@ class AliasStore:
                 out[r["user_id"]].append(r["alias"])
         return dict(out)
 
-    async def all_injectable(self, guild_id: int) -> dict[int, list[str]]:
-        ignored = await self.db.ignored_words(guild_id)
-        out: dict[int, list[str]] = defaultdict(list)
-        for r in await self.db.list_aliases(guild_id, INJECTABLE):
-            if r["alias_norm"] not in ignored:
-                out[r["user_id"]].append(r["alias"])
-        return dict(out)
-
     # ------------------------------------------------------------ AI validation (piggybacked)
     async def apply_ai(  # noqa: C901 - one pass over the feedback kinds
         self,

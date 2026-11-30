@@ -31,9 +31,6 @@ MAX_EVENTS = 5000  # remembered summons per guild (one busy guild can't evict an
 MAX_GUILDS = 200  # guilds with remembered events (the least recently active is dropped)
 MAX_PENDING_KEYS = 4096  # unflushed rollup deltas (a dead DB can't grow this forever)
 
-KINDS = ("verdict", "question", "tldr", "summary", "recall", "appeal", "clarify", "follow-up")
-PATHS = ("skip", "selector", "rejudge", "cached", "direct", "none")
-
 
 def utc_day(ts: float) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(ts))

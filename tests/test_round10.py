@@ -240,12 +240,12 @@ def test_entry_points_set_a_private_umask():
 
 # ---------------------------------------------------------------- F8 debug logging of prompts
 def test_debug_log_level_keeps_http_client_loggers_quiet():
-    from arbiter import __main__ as main_mod
+    from arbiter import logs
 
     root = logging.getLogger()
     old = root.level
     try:
-        main_mod.apply_log_level("DEBUG")
+        logs.apply_level("DEBUG")
         assert root.level == logging.DEBUG
         for name in ("openai", "httpx", "httpcore", "discord", "aiosqlite"):
             assert logging.getLogger(name).getEffectiveLevel() >= logging.INFO, name

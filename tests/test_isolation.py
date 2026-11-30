@@ -113,8 +113,8 @@ async def test_aliases_are_guild_scoped(db):
 
     store = AliasStore(db)
     assert await store.set_manual(GUILD, 1, "Al") is None
-    assert await store.all_injectable(GUILD2) == {}
-    assert await store.all_injectable(GUILD) == {1: ["Al"]}
+    assert await store.injectable(GUILD2, [1]) == {}
+    assert await store.injectable(GUILD, [1]) == {1: ["Al"]}
 
 
 class _NoProgress:

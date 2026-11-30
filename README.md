@@ -411,7 +411,7 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 cp .env.example .env      # fill in DISCORD_TOKEN, LLM_API_KEY, ...
 uv sync
 uv run python -m arbiter  # DB_PATH=./data/arbiter.sqlite3 for local runs
-uv run ruff check . && uv run ruff format --check . && uv run pytest
+uv run ruff check . && uv run ruff format --check . && uv run pyright && uv run pytest
 uvx pre-commit install    # optional: gitleaks + ruff hooks
 ```
 

@@ -51,10 +51,6 @@ def harden_process() -> None:
     os.umask(0o077)
 
 
-def apply_log_level(level: str) -> None:
-    logs.apply_level(level)
-
-
 def load_settings() -> Settings | None:
     try:
         return Settings()  # type: ignore[call-arg]
