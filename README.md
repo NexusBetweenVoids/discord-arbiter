@@ -333,8 +333,9 @@ One logger per module (`arbiter.<module>`), written to stderr (`docker logs`). L
 lifecycle (start, login, command sync, backups, maintenance, migrations) plus exactly **one
 `summon` line per summon/command**, **WARNING** degraded but working (LLM retry/fallback,
 selector fallback, failed copy), **ERROR** needs attention (auth failure, circuit open, backup
-failed, storage errors). Identical WARNING/ERROR lines within 60 s are collapsed: the next one
-after the minute says `(N similar suppressed)`.
+failed, storage errors). Identical WARNING/ERROR lines within 60 s are collapsed (tracebacks
+only with the same exception type and message); when the minute is over, one line says
+`… (repeated N× in the last 60 s)`.
 
 `LOG_FORMAT=text` (default): `2026-11-30 01:29:07,865 INFO arbiter.telemetry: summon …`.
 `LOG_FORMAT=json`: one JSON object per line with `ts` (UTC ISO 8601), `level`, `logger`, `msg`,
