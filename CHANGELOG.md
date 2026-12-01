@@ -8,6 +8,16 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Eval tooling: verdict-thinking ablation
+
+- `evals/ablate.py` (`python -m evals.ablate`): runs the 12 judging cases under six prompt
+  variants (current, no fact check, no losers, both, the pre-#24 judging prompts, an explicit
+  "decide fast" rule) for neutral and based, `--repeat N` times, and reports billed output,
+  hidden thinking (reported or billed − visible), latency, correctness, format and cost.
+  Variants are swapped inside the eval process only; the bot is unchanged. `--dry-cost`
+  estimates the live run offline, `--max-cost` caps it. `evals/pre24.py` holds the 59b5502
+  judging prompts verbatim. `CallRecord` now keeps the reported thinking tokens.
+
 ### Prompt trim: less hidden thinking — 2026-11-30
 
 #### Changed
