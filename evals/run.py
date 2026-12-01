@@ -95,6 +95,7 @@ class CallRecord:
     stable_hash: str = ""
     cache_write_tokens: int | None = None
     cost: float | None = None
+    reasoning_tokens: int | None = None  # thinking tokens, when the provider reports them
     system: str = field(default="", repr=False)
 
 
@@ -275,6 +276,7 @@ class EvalModel:
         rec.finish_reason = info.finish_reason
         rec.prompt_tokens, rec.cached_tokens = info.prompt_tokens, info.cached_tokens
         rec.cache_write_tokens, rec.cost = info.cache_write_tokens, info.cost
+        rec.reasoning_tokens = info.reasoning_tokens
         rec.output_tokens = info.completion_tokens or tokens.count(out)
 
     async def complete(

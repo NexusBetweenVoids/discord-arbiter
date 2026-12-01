@@ -647,6 +647,12 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `SELECTOR_MODEL` / `SELECTOR_EFFORT`; live openrouter `LLM_BASE_URL`, `LLM_REASONING` and
   `OPENROUTER_PROVIDER_PREFS`. Under `based`, a verdict that admits a vibes ruling ("factually
   wrong, spiritually correct") passes the winner checks.
+- **Verdict-thinking ablation** (`python -m evals.ablate`, eval-only): the judging cases under
+  prompt variants swapped in-process (`current`, `no_factcheck`, `no_losers`,
+  `no_factcheck_no_losers`, `pre24_rules`, `decide_fast`), `--repeat N` times for neutral and
+  based; reports billed output, hidden thinking, latency, correctness, format and cost per
+  variant (`--out DIR` writes `ablate.json` / `ablate.txt`). `--dry-cost` estimates the live
+  cost offline; `--max-cost` (default $8) stops a live run before it would exceed the cap.
 
 Images are built by the `Publish image` workflow: multi-arch, cosign keyless-signed, with SBOM
 and SLSA provenance. Verify with cosign v3+:
