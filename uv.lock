@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -151,7 +151,7 @@ requires-dist = [
 dev = [
     { name = "hypothesis", specifier = ">=6.170.24" },
     { name = "pip-audit", specifier = ">=2.7" },
-    { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.400" },
+    { name = "pyright", extras = ["nodejs"], specifier = ">=1.1.414" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
