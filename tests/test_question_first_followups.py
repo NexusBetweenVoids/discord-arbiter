@@ -46,8 +46,8 @@ async def selector_ruling(db, clock, *replies, text="who's right?", **kw):
         ((LATE, LLMError("⚠️ down")), SHOWN),
         ((LATE, ""), SHOWN),
         ((LATE, Resp("Dex is", "length")), SHOWN),
-        (("⚖️ Kim wins — better argument.",), "Kim wins — better argument."),
-        (('⚖️ Kim wins.\n{"ids":[1,2]}',), "Kim wins."),
+        (("⚖️ Kim wins — better argument.", ""), "Kim wins — better argument."),
+        (('⚖️ Kim wins.\n{"ids":[1,2]}', ""), "Kim wins."),
     ],
     ids=["late twice", "retry fails", "retry empty", "retry cut off", "no header", "only ids"],
 )
@@ -106,11 +106,60 @@ async def test_valid_headers_still_store_cache_rejudge_and_react(db, clock):
     assert reacted.kind == "verdict"
 
 
-async def test_a_header_with_a_winner_but_no_kind_is_still_a_ruling(db, clock):
-    _, r = await selector_ruling(db, clock, '{"winner":"Kim","losers":["Bob"]}\n⚖️ Kim wins.')
+BROKEN = {
+    "single quotes": "{'kind': 'verdict', 'winner': 'Dex', 'losers': ['Mia']}\n⚖️ Dex wins.",
+    "bare keys": '{kind: "verdict", winner: "Dex"}\n⚖️ Dex wins.',
+    "curly quotes": "{“kind”: “verdict”, “winner”: “Dex”}\n⚖️ Dex wins.",
+    "trailing comma": '{"kind":"verdict","winner":"Dex",}\n⚖️ Dex wins.',
+    "missing brace": '{"kind":"verdict","winner":"Dex","losers":["Mia"]\n⚖️ Dex wins.',
+    "capital key": '{"Kind":"verdict","Winner":"Dex"}\n⚖️ Dex wins.',
+    "capital kind only": '{"Kind":"verdict","winner":"Dex"}\n⚖️ Dex wins.',
+    "capital value": '{"kind":"Verdict","winner":"Dex"}\n⚖️ Dex wins.',
+    "no kind": '{"winner":"Dex","losers":["Mia"]}\n⚖️ Dex wins.',
+    "odd kind": '{"kind":["verdict"],"winner":"Dex"}\n⚖️ Dex wins.',
+    "fenced": "```json\n{'kind': 'verdict'}\n```\n⚖️ Dex wins.",
+    "no header": "⚖️ Dex wins.",
+    "no header, bold": "**⚖️ Dex wins.**",
+}
+
+
+@pytest.mark.parametrize("n_filler", [0, 150], ids=["small", "big"])
+@pytest.mark.parametrize("chunk", [1, 10_000])
+@pytest.mark.parametrize("broken", BROKEN.values(), ids=list(BROKEN))
+async def test_a_ruling_with_a_broken_header_is_retried_once(db, clock, broken, chunk, n_filler):
+    await seed_dispute(db, n_filler=n_filler)
+    sel = FakeLLM(default=selector_reply())
+    arb = FakeLLM([broken, verdict_reply()], chunk=chunk)
+    r = await make(db, clock, sel, arb).run(req("who's right?"), Rec())
+    assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins") and len(arb.calls) == 2
     v = await db.last_verdict(CHAN_A)
-    assert r.kind == "verdict" and r.text == "⚖️ Kim wins."
-    assert v is not None and (v.winner, v.losers) == ("Kim", [2])
+    assert v is not None and v.winner == "Kim"
+    # No better the second time: the first reply as an answer; a broken header makes no verdict.
+    clock.advance(3600)
+    for second in (broken.replace("Dex wins", "Dex won"), "", LLMError("⚠️ down")):
+        arb = FakeLLM([broken, second], chunk=chunk)
+        r = await make(db, clock, sel, arb).run(req("who's right?"), Rec())
+        assert (r.kind, r.text.strip("*")) == ("answer", "Dex wins.") and len(arb.calls) == 2
+    last = await db.last_verdict(CHAN_A)
+    assert last is not None and last.id == v.id
+
+
+@pytest.mark.parametrize("n_filler", [0, 150], ids=["small", "big"])
+@pytest.mark.parametrize(
+    "reply", [answer_reply("The Moon is bigger."), "There is no dispute here."]
+)
+async def test_a_plain_answer_is_not_retried(db, clock, reply, n_filler):
+    await seed_dispute(db, n_filler=n_filler)
+    arb = FakeLLM([reply])
+    r = await make(db, clock, FakeLLM([selector_reply()]), arb).run(req("who's right?"), Rec())
+    assert r.kind == "answer" and len(arb.calls) == 1
+
+
+async def test_a_question_with_a_broken_header_is_not_retried(db, clock):
+    await seed_dispute(db)
+    arb = FakeLLM(["{'kind': 'answer'}\nAt eight."])
+    r = await make(db, clock, arbiter=arb).run(req("when is dinner?"), Rec())
+    assert (r.kind, r.text) == ("answer", "At eight.") and len(arb.calls) == 1
 
 
 async def test_a_verdict_header_without_a_winner_is_a_split_call(db, clock):
@@ -130,6 +179,9 @@ async def test_a_verdict_header_without_a_winner_is_a_split_call(db, clock):
         "what's the recap Bob wrote like?",
         "does anyone have the summary Kim made?",
         "what's your summary missing?",
+        "where's the recap that Kim wrote?",
+        "what was the summary like?",
+        "where is the summary Kim linked?",
     ],
 )
 async def test_questions_about_somebodys_summary(db, clock, text):
@@ -153,6 +205,22 @@ async def test_questions_about_somebodys_summary(db, clock, text):
         "do a summary since monday",
         "what's the tldr? I was away",
         "where's today's recap, pls",
+        "what's the tldr guys",
+        "what's the tldr lol",
+        "what's the tldr 😅",
+        "what's the tldr then",
+        "what's the tldr now?",
+        "what's the tldr again?",
+        "what is the tldr from yesterday",
+        "what's the summary from today",
+        "what's the summary on the boiler?",
+        "what's the tldr on this argument?",
+        "what's the summary about the boiler",
+        "what's the recap in one line?",
+        "what's the summary (short)?",
+        "do the summary again",
+        "what's the summary of what Kim posted?",
+        "what's the tldr i was away",
     ],
 )
 def test_requests_for_a_summary(text):

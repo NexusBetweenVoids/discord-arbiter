@@ -11,8 +11,8 @@ merge dates (UTC).
 ### Question-first follow-ups — 2026-12-27
 
 #### Fixed
-- A ruling whose reply has no verdict header on line 1, also after the retry, is shown as a plain
-  answer. In a big window it was stored as a verdict without a winner, which both sides could
+- A ruling whose reply has no valid verdict header on line 1 (late, malformed or missing) is asked
+  for once more, and is shown as a plain answer when that doesn't help. In a big window it was stored as a verdict without a winner, which both sides could
   appeal.
 - "Where is the summary Kim posted?" or "what was last week's recap about?" are questions, not
   requests for a summary.
