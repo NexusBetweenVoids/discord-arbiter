@@ -40,6 +40,7 @@ disputes, and the bot didn't look back far enough. No schema change.
 - A verdict without a selection or ids is stored with the named sides' messages, at most 200, so
   not everyone in the channel becomes a party.
 - `/tldr` and `/summarize` with a `topic` no longer use the selector.
+- A summary the model chose for a question about a past time states the span it covers.
 - A summon is stopped after 120 s in total (`outcome=error:summon_timeout`); one arbiter call after
   at most 110 s (was 180 s), or after 50 s without any text when a fallback model is set.
 - Summon log `scope=`: `chat` is gone; new `history` and `capped`.
