@@ -225,7 +225,8 @@ key is visible to anyone who may run `docker inspect` there; `--rm` removes it a
 run starts with one tiny call per model and stops (exit 3) with the reason when that fails, e.g.
 the 400 for missing 30-day data retention. Only that check: append
 `sh -c 'cd /new && .venv/bin/python -m evals.run --preflight --model claude-opus-5-6'`. A subset:
-append `sh /new/evals/live.sh -k 'look_back|ruling'`; fewer repeats: `-e REPEAT=1`. Results:
+append `sh /new/evals/live.sh -k 'look_back|ruling'`; fewer repeats: `-e REPEAT=1`. The largest
+summary (~120k estimated tokens, left out by default) alone: `sh /new/evals/live.sh -k near_cap`. Results:
 `comparison.txt`, `old.json` and `new.<model>.json` in `~/arbiter-evals`.
 
 ## Feature switches

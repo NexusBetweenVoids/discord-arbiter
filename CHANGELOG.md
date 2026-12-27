@@ -40,7 +40,8 @@ disputes, and the bot didn't look back far enough. No schema change.
 - A verdict without a selection or ids is stored with the named sides' messages, at most 200, so
   not everyone in the channel becomes a party.
 - `/tldr` and `/summarize` with a `topic` no longer use the selector.
-- A summon is stopped after 120 s in total (`outcome=error:summon_timeout`).
+- A summon is stopped after 120 s in total (`outcome=error:summon_timeout`); one arbiter call after
+  at most 110 s (was 180 s), or after 50 s without any text when a fallback model is set.
 - Summon log `scope=`: `chat` is gone; new `history` and `capped`.
 
 #### Added
@@ -49,7 +50,7 @@ disputes, and the bot didn't look back far enough. No schema change.
   when there is nothing either.
 - **`period`** option on `/tldr`, `/summarize` and their private variants (last hour … 7 days), and
   phrases such as "tldr of the last 3 days", "summarise yesterday" or "tldr since Monday" in a
-  mention. "What did I miss?" and "catch me up" are summary requests. A time that isn't
+  mention. "What did I miss?" and "catch me up" on their own are summary requests. A time that isn't
   understood makes the reply state the span it covers.
 - `SUMMARY_MAX_TOKENS` (120000): a period that doesn't fit is covered from its newest part, and the
   reply says from when.
@@ -58,7 +59,7 @@ disputes, and the bot didn't look back far enough. No schema change.
 - The current time is part of every request, for "today" and "yesterday".
 
 #### Evals
-- 20 new cases (question words, look-back, history search, rulings, injections, tl;dr length).
+- 26 new cases (question words, look-back, history search, rulings, injections, tl;dr length).
   `--model A --model B` and `--compare a.json b.json` report accuracy, latency and tokens side by
   side, with cases that changed by design apart; time to the first visible text and calls per
   case are recorded. A live run starts with a one-call preflight; `evals/live.Dockerfile` runs a
