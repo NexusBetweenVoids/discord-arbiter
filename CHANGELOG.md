@@ -8,6 +8,15 @@ merge dates (UTC).
 
 ## [Unreleased]
 
+### Question-first follow-ups — 2026-12-27
+
+#### Fixed
+- A ruling whose reply has no verdict header on line 1, also after the retry, is shown as a plain
+  answer. In a big window it was stored as a verdict without a winner, which both sides could
+  appeal.
+- "Where is the summary Kim posted?" or "what was last week's recap about?" are questions, not
+  requests for a summary.
+
 ### Question first: answers by default, more context, Opus 5.6 — 2026-12-27
 
 Owner decision after user feedback: most mentions are questions, but they were judged like
