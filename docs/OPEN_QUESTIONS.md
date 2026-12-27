@@ -42,6 +42,10 @@ Status: **Open** (needs a decision) · **Resolved** (a later round settled it) �
 | 28 | Opt-in feature PRs | #13–#15, #17, #18 | Resolved (owner decision 2026-11-30) |
 | 29 | Rolling back across a schema migration | round 17 | Open |
 | 30 | Private vulnerability reporting | round 17 | Open |
+| 31 | Answer by default, rule on request | user feedback | Resolved (owner decision 2026-12-27) |
+| 32 | Context of a question | user feedback | Resolved (owner decision 2026-12-27) |
+| 33 | Bare `@Arbiter` | question-first PR | Default kept |
+| 34 | Longest summary period and its token cap | question-first PR | Default kept |
 
 ## Resolved by later rounds
 
@@ -156,3 +160,17 @@ Answered by the owner on 2026-11-30 and implemented in the "open questions 4–2
 30. **Private vulnerability reporting** is disabled on the GitHub repository. `SECURITY.md`
     asks reporters to use it; enable it under Settings → Code security, or name another
     private contact.
+
+## Question first (2026-12-27)
+
+31. **Answer or judge?** *Decision: answer by default.* A verdict only when the summoner clearly
+    asks for one; "is X right?" and "is X better than Y?" are questions (SPEC §4.1, §4.4).
+32. **How much chat does a question get?** *Decision: the whole window, cost is no concern*, and
+    older history automatically when that isn't enough. Reverses the 2026-11-30 cap; the
+    `QUESTION_*` settings can bring it back.
+33. **Bare `@Arbiter`.** Today it answers the replied-to message or the summoner's own last
+    question, else asks what they want to know, and never rules. Alternative: treat a bare reply
+    to a message in an argument as a request for a ruling, as before (a ⚖️ reaction still does).
+34. **Summary range.** At most 7 days and 120k estimated tokens (`SUMMARY_MAX_TOKENS`) in one AI
+    call; a longer or busier range is covered from its newest part and says so. Alternative:
+    summarise in several calls, slower but complete. Needed?

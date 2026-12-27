@@ -48,11 +48,12 @@ one that has the setting, and no data migration.
 1. Create an API key in the Anthropic Console (Settings → API keys).
 2. In Dockhand (environment "home", stack `discord-arbiter`) add `ANTHROPIC_API_KEY` as a
    **secret** stack variable. Don't paste it anywhere else.
-3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-5`; or `claude-sonnet-5-5` /
-   `claude-haiku-5-5`, or `claude-fable-5-2` at $8 / $40 per M tokens, which needs 30-day data
-   retention on the account; empty = `claude-opus-5-5`). Clear `SELECTOR_MODEL` and
+3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-6`; or `claude-sonnet-5-6` /
+   `claude-haiku-5-5`, or `claude-fable-5-2` at $8 / $40 per M tokens; empty =
+   `claude-opus-5-6`). Opus 5.6 and Fable need 30-day data retention on the account: with zero
+   data retention every call is a 400, so use `claude-opus-5-5` there. Clear `SELECTOR_MODEL` and
    `LLM_FALLBACK_MODEL` if they hold OpenRouter ids (`vendor/model`), or set them to Claude
-   models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-5`):
+   models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-6`):
    an OpenRouter-style id with `anthropic` stops the bot with exit 2. Optional: `LLM_EFFORT`
    (`low` default; `medium` = better, slower), `SELECTOR_EFFORT`.
 4. Deploy. The start line logs `provider anthropic; model claude-…`; `/version` shows the
@@ -165,10 +166,13 @@ turned on/off *in the thread itself* while rolled back would follow its parent a
   [README](../README.md#arbiter-status). Health is in the logs below (it is no longer in
   `/arbiter status`): grep for `circuit`, `Database write failed`, `backup` and `WARNING`.
 - **Big or slow answers:** the `summon …` line has `scope=` (why the chat context has its size:
-  `general`, `chat`, `window`, `selector-question`, `fallback`) and `context_msgs=` (messages sent
-  to the arbiter). A plain question should show `scope=general` and a small `context_msgs`;
-  tune `QUESTION_TONE_MSGS`, `QUESTION_MAX_MSGS`, `QUESTION_MAX_TOKENS`, and `MAX_CONTEXT_TOKENS`
-  for verdicts/summaries ([README](../README.md#context-and-pipeline)).
+  `window`, `history`, `selector-question`, `fallback`, `capped`, `general`) and `context_msgs=`
+  (messages sent to the arbiter). A question normally shows `scope=window llm_calls=1` with the
+  whole window; `scope=history llm_calls=3` means the answer was not in it and older history was
+  searched. To make questions smaller again set `QUESTION_MAX_MSGS=100`,
+  `QUESTION_MAX_TOKENS=8000`, `QUESTION_TONE_MSGS=10` (the caps before 2026-12-27), or lower
+  `MAX_CONTEXT_TOKENS`. Slow long summaries: lower `SUMMARY_MAX_TOKENS`
+  ([README](../README.md#context-and-pipeline)). Values set in Dockhand override new defaults.
 - **Logs:** `docker logs --since 1h discord-arbiter`, or only problems:
   `docker logs --since 24h discord-arbiter 2>&1 | grep -E ' (WARNING|ERROR) '`.
   With `LOG_FORMAT=json`: `docker logs discord-arbiter 2>&1 | jq -c 'select(.level!="INFO")'`.
