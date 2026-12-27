@@ -62,6 +62,7 @@ from arbiter.selector import (
     validate_ids,
 )
 from arbiter.trailer import (
+    CONTROL_KINDS,
     NEED_HISTORY,
     TRAILER_KEYS,
     header_state,
@@ -240,17 +241,24 @@ def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) ->
 
 _TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")
 _SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
-# A question about somebody's summary ("did Kim read the summary?", "who summarised the book?")
-# isn't a request for one; "what's the tl;dr?" is.
-_A_SUMMARY = r"(?:\w+\s+)?(?:tl;?dr|summary|recap)\b"
+# "what's today's summary?", "do the recap again", "does anyone have the tl;dr?" ask for one ...
+_NOUN = r"(?:tl;?dr|summary|recap)\b"
+_WANTS_A_SUMMARY = re.compile(
+    r"(?i)^\W*(?:(?:what|where)(?:['’]?s|\s+is|\s+was)|do|how\s+about"
+    r"|(?:does|do|did|has)\s+(?:any|some)(?:one|body)\s+(?:have|got))"
+    r"\s+(?:the|a|your|(?:today|yesterday|(?:this|last)\s+\w+)['’]?s)\s+(?:\w+\s+)?"
+    # ... unless what follows is about one that exists: "Kim posted", "notes mention", "about?".
+    # "about the boiler" or "of what Kim said" is what the summary should cover.
+    rf"{_NOUN}(?!\s+(?:about|like)\W*$"
+    r"|\s+(?!(?:of|for|on|about|from|since|in)\s)(?:\w+\s+){0,3}?"
+    r"(?:\w{3,}ed|wrote|made|sent|gave|did|mentions?|says?|covers?|includes?|missing)\b)"
+)
+# Other questions about somebody's summary ("did Kim read the summary?", "who summarised the
+# book?") are no requests.
 _ABOUT_A_SUMMARY = re.compile(
-    rf"(?i)^\W*(?!(?:what|where)(?:['’]?s|\s+is|\s+was)\s+(?:the|your)\s+{_A_SUMMARY}"
-    rf"|what(?:['’]?s|\s+is|\s+was)\s+(?:today|yesterday|(?:this|last)\s+\w+)['’]?s\s+{_A_SUMMARY}"
-    rf"|(?:do|how\s+about)\s+(?:the|a|your)\s+{_A_SUMMARY}"
-    rf"|(?:does|do|did|has)\s+(?:any|some)(?:one|body)\s+(?:have|got)\s+(?:the|a)\s+{_A_SUMMARY})"
-    r"(?:who|whose|what|when|where|why|how|which|did|does|do|is|was|were|are|has|have)\b.*"
-    r"(?:\b(?:the|this|that|his|her|their|my|your)\s+(?:\w+\s+)?(?:tl;?dr|summary|recap)\b"
-    r"|['’]s\s+(?:tl;?dr|summary|recap)\b|\bsummari[sz]e[sd]\b)"
+    r"(?i)^\W*(?:who|whose|what|when|where|why|how|which|did|does|do|is|was|were|are|has|have)\b.*"
+    rf"(?:(?:\b(?:the|this|that|his|her|their|my|your)\s+(?:\w+\s+)?|['’]s\s+){_NOUN}"
+    r"|\bsummari[sz]e[sd]\b)"
 )
 
 
@@ -259,7 +267,7 @@ def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
     "summarize"/"summarise"/"summary"/"recap" -> summary (tldr wins if both appear), and so is a
     request that is nothing but a catch-up ("what did I miss?"). Everything else is left to the
     model."""
-    if _ABOUT_A_SUMMARY.search(text):
+    if _ABOUT_A_SUMMARY.search(text) and not _WANTS_A_SUMMARY.search(text):
         return None
     if _TLDR_WORDS.search(text):
         return "tldr"
@@ -274,6 +282,21 @@ HEADER_LIMIT_KINDS = ("tldr", "summary")
 
 # _generate's early result when the header hook wants another call instead of this reply.
 Detour = Literal["history", "no_ruling"]
+
+
+def valid_header(header: Mapping[str, Any] | None) -> bool:
+    kind = (header or {}).get("kind")
+    return isinstance(kind, str) and kind in CONTROL_KINDS
+
+
+def reply_kind(header: Mapping[str, Any] | None) -> str:
+    """What the arbiter's reply is. Without a valid header it is an answer, whatever was asked
+    for: a malformed one never makes a verdict."""
+    return str(header["kind"]) if header and valid_header(header) else "answer"
+
+
+# A reply that starts like a verdict or with something meant as a header.
+_LIKE_A_RULING = re.compile(r"\s*(?:```\w*\s*)?[>*_\s]*[\u2696{]")
 
 
 def summary_budget(kind: str, chat_tokens: int) -> int:
@@ -483,9 +506,9 @@ class Pipeline:
         after a stray verdict header is dropped too, unless a ruling was asked for and nothing
         but this header introduces it (``ruling_asked``). ``control_quoted``: the chat itself
         contains such an object, so one within a line is a quote, not a signal. An empty or
-        length-truncated reply, or a ruling that was asked for but whose header is misplaced, is
-        retried once with reasoning off and twice the budget; a reply that is still cut off is
-        trimmed back to its last complete sentence."""
+        length-truncated reply, or a ruling that was asked for without its valid header on
+        line 1, is retried once with reasoning off and twice the budget; a reply that is still
+        cut off is trimmed back to its last complete sentence."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         internal_ids = set(internal_ids)
 
@@ -498,7 +521,7 @@ class Pipeline:
             return limits_kind
 
         def finish(body: str, h: dict[str, Any] | None) -> str:
-            kind = (h or {}).get("kind") or ("answer" if honour_header_kind else limits_kind)
+            kind = reply_kind(h)
             if may_rule is False or (may_rule and kind != "verdict"):
                 body = strip_scales(body)
             _, text, verdict_at = split_control(body, quoted=control_quoted)
@@ -519,9 +542,22 @@ class Pipeline:
                 and NEED_HISTORY in split_control(buf, quoted=control_quoted)[0]
             )
 
+        raw = ""  # the last attempt's reply as it came
+
+        def misplaced_header(header: dict[str, Any] | None, body: str) -> bool:
+            """A ruling was asked for and the reply looks like one, but it doesn't start with a
+            valid header. A plain answer (with its header, or without any sign of a ruling) is
+            fine as it is."""
+            if not ruling_asked or (header or {}).get("kind") == "verdict":
+                return False
+            if split_control(body, quoted=control_quoted)[2] is not None:
+                return True
+            return not valid_header(header) and _LIKE_A_RULING.match(raw) is not None
+
         async def attempt(  # noqa: C901 - one pass over the stream
             budget: int, reasoning_off: bool
         ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo, bool]:
+            nonlocal raw
             info = CallInfo()
             throttle: EditThrottle | None = None  # starts with the first visible body token
             buf = ""
@@ -560,6 +596,7 @@ class Pipeline:
                 aclose = getattr(gen, "aclose", None)
                 if aclose is not None:
                     await aclose()
+            raw = buf
             header, body = parse_header(buf)
             trailer, body, dangling = split_trailer_detail(body)
             header = merge_trailer(header, trailer)
@@ -584,11 +621,7 @@ class Pipeline:
             log.debug("arbiter reply cut off in its trailer; keeping the complete body")
             return header, finish(body, header), None
         only_signal = (header or {}).get("kind") == NEED_HISTORY  # a reply, not an empty one
-        misplaced = (
-            ruling_asked
-            and (header or {}).get("kind") != "verdict"
-            and split_control(body, quoted=control_quoted)[2] is not None
-        )
+        misplaced = misplaced_header(header, body)
         if misplaced or info.truncated or not (only_signal or finish(body, header)):
             log.warning(
                 "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
@@ -608,7 +641,8 @@ class Pipeline:
                 return first, readable, None
             if early is not None:
                 return header, "", early
-            if readable and (info.truncated or not finish(body, header)):
+            better = not (info.truncated or misplaced_header(header, body))
+            if readable and not (better and finish(body, header)):
                 return first, readable, None
         if info.truncated and not dangling:
             body = trim_to_sentence(body)
@@ -1279,7 +1313,7 @@ class Pipeline:
                 early, "cached", verdict_id=v.id, selected_ids=v.message_ids, selector_skipped=skip
             )
 
-        kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
+        kind = reply_kind(header)
         if mode == "auto" and kind in HEADER_LIMIT_KINDS and periods.names_past_time(req.text):
             # The model chose to summarise its window: say what that was.
             summarising = unclear_time = True
