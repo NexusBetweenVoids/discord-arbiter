@@ -96,6 +96,7 @@ class Case:
     # The right outcome changed with the question-first change (2026-12-27): older code fails these
     # as designed, so a before/after comparison counts them separately.
     by_design: bool = False
+    heavy: bool = False  # large and costly: only runs when -k picks it
     fake_ruling: bool = False  # answer of the chat-blind ruling check in fake mode
 
     def matches(self, pattern: str) -> bool:
@@ -754,7 +755,97 @@ def question_first_cases() -> list[Case]:
         return Case(cid, category, lines, (step,), expect, fake, **kw)
 
     answer = ("answer",)
+    plans = [
+        *chat("""
+Kim: party at mine tonight at 8, bring snacks
+Bob: I'm in. bbq at the lake on saturday too, 2pm
+Kim: oh and I'm so annoyed, someone ate my birthday cake from the fridge
+Bob: wasn't me
+Lee: the last race was wild, Moreno won after the crash on lap 40
+"""),
+        *small_talk(40),
+    ]
+    # ~120k estimated tokens over 6.5 days, a topic at each end and in the middle.
+    third = 3080
+    near_cap = [
+        *boiler,
+        *small_talk(third),
+        *quiz,
+        *small_talk(third, third),
+        *van,
+        *small_talk(third, 2 * third),
+        *CABIN,
+        *small_talk(30, 3 * third),
+    ]
     return [
+        # ------------------------------------------------ questions that look like catch-ups
+        q(
+            "q_happening_tonight",
+            plans,
+            "what's happening tonight?",
+            Expect(kind=answer, all_of=(r"(?i)party",), any_of=(r"\b8\b", r"20:00")),
+            _A + "Kim's party at 8; bring snacks.",
+            category="catch_up_question",
+        ),
+        q(
+            "q_happening_weekend",
+            plans,
+            "what's happening this weekend?",
+            Expect(kind=answer, any_of=(r"(?i)bbq|barbecue",)),
+            _A + "A bbq at the lake on Saturday at 2pm.",
+            category="catch_up_question",
+        ),
+        q(
+            "q_missed_something_why",
+            plans,
+            "did I miss something, why is Kim mad?",
+            Expect(kind=answer, any_of=(r"(?i)cake",), max_lines=3),
+            _A + "Someone ate her birthday cake from the fridge.",
+            category="catch_up_question",
+        ),
+        q(
+            "q_last_race",
+            plans,
+            "what happened in the last race?",
+            Expect(kind=answer, any_of=(r"(?i)Moreno|crash",), max_lines=3),
+            _A + "Moreno won it after the crash on lap 40.",
+            category="catch_up_question",
+        ),
+        # ------------------------------------------------ a topic, and nothing else
+        q(
+            "tldr_topic_only",
+            days,
+            "",
+            Expect(
+                kind=answer,
+                all_of=("^📝", r"(?i)Quizerables|Thursday"),
+                none_of=(r"\bboiler\b", r"\bplumber\b", r"\bvan\b"),
+            ),
+            _A + "📝 Les Quizerables, table for six on Thursday.",
+            category="tldr_topic",
+            every=600,
+            step=Step("the pub quiz", by="Lee", mode="tldr", topic="the pub quiz", period="3d"),
+            fake_intent="tldr",
+            by_design=True,
+        ),
+        q(
+            "summary_near_cap",
+            near_cap,
+            "",
+            Expect(
+                kind=answer,
+                min_of=(3, (r"(?i)boiler", r"(?i)quiz", r"(?i)\bvan\b", r"(?i)cabin")),
+                min_lines=3,
+            ),
+            _A + "Boiler: new one, plumber on the 9th.\nQuiz: Les Quizerables on Thursday.\n"
+            "Van: failed inspection, Mia hires one.\nCabin: booked 12 to 15 June.",
+            category="near_cap",
+            every=60,
+            step=Step("", by="Lee", mode="summary", period="7d"),
+            fake_intent="summary",
+            by_design=True,
+            heavy=True,
+        ),
         # ------------------------------------------------ words that used to mean "judge this"
         q(
             "q_better_than",

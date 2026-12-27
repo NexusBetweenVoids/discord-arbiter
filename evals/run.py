@@ -84,6 +84,10 @@ _LIMIT = r"(?:exactly|max) (\d+) lines?, max (\d+) characters"
 _ONE_LIMIT = re.compile(rf"Reply text limit: {_LIMIT}")
 _AUTO_LIMITS = re.compile(rf"Limit for a tl;dr: {_LIMIT}\. Limit for a summary: {_LIMIT}")
 try:
+    from arbiter.llm import CALL_DEADLINE_CAP
+except ImportError:
+    CALL_DEADLINE_CAP = None
+try:
     from arbiter.reply_limits import _SCALED
 
     _ENFORCED = {
@@ -250,7 +254,7 @@ def live_backend(provider: str, model_override: str | None = None) -> Backend:
     (default: the bot's), LLM_EFFORT (default low), SELECTOR_MODEL, SELECTOR_EFFORT.
     ``model_override`` (--model) replaces LLM_MODEL."""
     b = Backend(provider, live=True)
-    timeout = float(_env("LLM_TIMEOUT_SECONDS") or _env("LLM_TIMEOUT") or "60")
+    timeout = float(_env("LLM_TIMEOUT_SECONDS") or _env("LLM_TIMEOUT") or "30")
     if provider == "anthropic":
         key = _env("ANTHROPIC_API_KEY")
         if key is None:
@@ -259,12 +263,17 @@ def live_backend(provider: str, model_override: str | None = None) -> Backend:
             )
         model = model_override or _env("LLM_MODEL") or DEFAULT_ANTHROPIC_MODEL
         effort = validate_effort(_env("LLM_EFFORT")) or DEFAULT_EFFORT
-        arb = AnthropicClient(api_key=key, model=model, effort=effort, timeout=timeout)
+        # The bot's own time limits (idle timeouts, call deadline), as far as this version of the
+        # bot has them.
+        known = inspect.signature(AnthropicClient).parameters
+        cap = {"deadline_cap": CALL_DEADLINE_CAP} if "deadline_cap" in known else {}
+        arb = AnthropicClient(api_key=key, model=model, effort=effort, timeout=timeout, **cap)
         sel = AnthropicClient(
             api_key="",
             model=_env("SELECTOR_MODEL") or model,
             effort=validate_effort(_env("SELECTOR_EFFORT"), "SELECTOR_EFFORT") or effort,
-            timeout=timeout,
+            timeout=min(timeout, float(_env("SELECTOR_TIMEOUT_SECONDS") or "10")),
+            deadline=30,
             client=arb.client,
         )
         b.arbiter, b.selector, b.owned = arb, sel, [arb]
@@ -896,7 +905,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
 async def run_model(args: argparse.Namespace, model: str | None) -> tuple[int, dict[str, Any]]:
     """One full run on ``model`` (None: the provider's configured one): (exit code, payload)."""
-    selected = [c for c in cases() if not args.k or c.matches(args.k)]
+    selected = [c for c in cases() if (c.matches(args.k) if args.k else not c.heavy)]
     make = live_backend if args.live else offline_backend
     backend = make(args.provider, model)
     try:
@@ -943,7 +952,10 @@ def main() -> None:
         help="only compare --json files of earlier runs (e.g. old vs new code); no calls",
     )
     ap.add_argument("--personality", choices=PERSONALITIES, default="neutral")
-    ap.add_argument("-k", help="only cases whose id/category matches this regex")
+    ap.add_argument(
+        "-k",
+        help="only cases whose id/category matches this regex (near_cap runs only this way)",
+    )
     ap.add_argument("--repeat", type=int, default=1, help="run every case N times")
     ap.add_argument("--inventory", action="store_true", help="print the token inventory")
     ap.add_argument("--json", help="write full results (no prompts, no keys) to this file")

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+from typing import Any
 
 import anthropic
 import httpx2
@@ -16,6 +17,9 @@ from evals.cases import cases
 from evals.offline import ANTHROPIC_MIN_CACHE, CACHE_MARGIN, cache_flag, cacheable
 
 from arbiter import prompts
+from arbiter.llm import CALL_DEADLINE_CAP
+from arbiter.pipeline import PipelineConfig
+from arbiter.prompts import estimate_tokens
 
 
 @pytest.mark.parametrize("provider", run.PROVIDERS)
@@ -332,3 +336,36 @@ def test_a_history_miss_must_really_have_searched():
     r = run.CaseResult(case.id, case.category, reply="I couldn't find that.", kind="answer")
     run.score(case, r)
     assert r.checks["searched"] is False
+
+
+async def test_the_near_cap_summary_runs_only_when_asked_for(capsys):
+    """It costs more than all other cases together; it must be close to the cap but not cut."""
+    case = next(c for c in cases() if c.id == "summary_near_cap")
+    cap = PipelineConfig().summary_max_tokens
+    size = sum(estimate_tokens(text) + 6 for _, text in case.lines)
+    assert 0.95 * cap < size < cap and case.every * len(case.lines) < 7 * 86400
+    args = argparse.Namespace(
+        k=None, live=False, provider="anthropic", personality="neutral", repeat=1, inventory=False
+    )
+    _, everything = await run.run_model(args, None)
+    ran = {r["id"] for r in everything["results"]}
+    assert ran == {c.id for c in cases()} - {"summary_near_cap"}
+    args.k = "near_cap"
+    code, alone = await run.run_model(args, None)
+    assert code == 0 and [r["id"] for r in alone["results"]] == ["summary_near_cap"]
+    assert "Covers" not in alone["results"][0]["reply"]
+    capsys.readouterr()
+
+
+async def test_live_runs_use_the_bots_timeouts(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
+    for name in ("LLM_TIMEOUT_SECONDS", "LLM_TIMEOUT", "SELECTOR_TIMEOUT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    b = run.live_backend("anthropic")
+    arb: Any = b.arbiter
+    sel: Any = b.selector
+    try:
+        assert (arb.timeout, arb.deadline_for(1200)) == (30, CALL_DEADLINE_CAP)
+        assert (sel.timeout, sel.deadline_for(1200)) == (10, 30)
+    finally:
+        await b.aclose()
