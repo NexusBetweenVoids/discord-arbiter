@@ -19,7 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # "DeepSeek V4.1 Flash 1017" is the 2026-10-17 snapshot served by DeepSeek as `deepseek-flash`.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 # LLM_PROVIDER=anthropic: the Anthropic Messages API directly (arbiter.anthropic_llm).
-DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-6"
 PROVIDERS = ("openrouter", "anthropic")
 DEFAULT_PROVIDER_PREFS = '{"data_collection": "deny"}'
 
@@ -259,7 +259,7 @@ class Settings(BaseSettings):
                 if model and "/" in model:
                     raise ValueError(
                         f"{name} looks like an OpenRouter id; LLM_PROVIDER=anthropic needs an "
-                        "Anthropic model id such as claude-opus-5-5 (or leave LLM_MODEL empty)"
+                        "Anthropic model id such as claude-opus-5-6 (or leave LLM_MODEL empty)"
                     )
         else:
             if self.llm_api_key is None:
