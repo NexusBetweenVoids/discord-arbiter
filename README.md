@@ -34,12 +34,17 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
   each its own isolated context) are logged to a local SQLite file. The whole history is
   imported in the background, newest first; gaps are filled after restarts. Edits and deletes
   are mirrored.
-- **Answers only when summoned.** `@Arbiter …` or `/ask` → a 2–3 line answer. In a real dispute
-  it names exactly one winner; a lone "rate my take" is judged against the strongest
-  counter-argument; factual questions get plain answers; unclear requests get one clarifying
-  question.
-- **Catches you up.** `/tldr` (one line) and `/summarize` (≤ 5 lines) cover the latest
-  conversation; `/recall` searches the channel's entire history (keywords, dates, authors).
+- **Answers only when summoned.** `@Arbiter …` or `/ask` → a 2–3 line answer, from the last 24
+  hours of the chat or from general knowledge. When the recent chat doesn't hold the answer it
+  searches the older history itself, and says so when there is nothing there either.
+- **Rules when you ask for it.** "Who's right?", "settle this", "rate my take", "whose fault is
+  it?" get a verdict: exactly one winner, a lone take is judged against the strongest
+  counter-argument. Anything else, such as "is X better than Y?" or "is Kim right?", gets a plain
+  answer. A mention without text answers the message it replies to, or your own last question,
+  and otherwise asks what you want to know; it never produces a verdict.
+- **Catches you up.** `/tldr` and `/summarize` cover the current conversation, or a period you
+  pick (the last hour up to 7 days; "@Arbiter tldr of the last 3 days" works too). A short chat
+  gets one line, a busy week up to 12. `/recall` searches the channel's entire history (keywords, dates, authors).
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
   "(already ruled)". Whoever a verdict went against may `/appeal` once (everyone in the
   dispute when nobody clearly lost); the appeal ruling is final and can't be re-judged.
@@ -131,7 +136,7 @@ exit code 2 and the name of the offending setting (never its value).
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint for the arbiter call (`openrouter` only) |
 | `LLM_API_KEY` | empty | Key for `LLM_BASE_URL`; required with `LLM_PROVIDER=openrouter` |
 | `ANTHROPIC_API_KEY` | empty | Anthropic API key; required with `LLM_PROVIDER=anthropic` |
-| `LLM_MODEL` | empty | Arbiter model; empty = `deepseek/deepseek-v4.1-flash-1017` (`openrouter`, a pinned snapshot of DeepSeek V4.1 Flash) or `claude-opus-5-5` (`anthropic`). With `anthropic` an OpenRouter-style `vendor/model` id is a config error |
+| `LLM_MODEL` | empty | Arbiter model; empty = `deepseek/deepseek-v4.1-flash-1017` (`openrouter`, a pinned snapshot of DeepSeek V4.1 Flash) or `claude-opus-5-6` (`anthropic`). With `anthropic` an OpenRouter-style `vendor/model` id is a config error |
 | `LLM_EFFORT` | `low` | `anthropic` only: `output_config.effort` of the arbiter call and the fallback: `low`, `medium`, `high`, `xhigh`, `max`. `low` keeps replies fast (chat bot); `medium` is better quality but slower |
 | `SELECTOR_BASE_URL` | empty | Selector / recall-planner endpoint; empty = `LLM_BASE_URL` (`openrouter` only) |
 | `SELECTOR_API_KEY` | empty | Selector key; empty = `LLM_API_KEY` (`openrouter` only) |
@@ -144,15 +149,17 @@ exit code 2 and the name of the offending setting (never its value).
 
 `LLM_PROVIDER=anthropic` calls the Anthropic Messages API with the official SDK
 (`AsyncAnthropic`), never through an OpenAI-compatible shim. Recommended models:
-`claude-opus-5-5` (the default), `claude-sonnet-5-5`, `claude-haiku-5-5` (exact ids, no date
-suffix); `claude-fable-5-2` (and the previous `claude-fable-5-1`) are also priced, at a higher
+`claude-opus-5-6` (the default), `claude-sonnet-5-6`, `claude-haiku-5-5` (exact ids, no date
+suffix). `claude-opus-5-5` and `claude-sonnet-5-5` stay supported. **Opus 5.6 requires 30-day
+data retention** on the Anthropic account (Opus 5.5 and Sonnet 5.6 don't): an organization with
+zero data retention gets a 400 and should set `LLM_MODEL=claude-opus-5-5`. `claude-fable-5-2` (and the previous `claude-fable-5-1`) are also priced, at a higher
 cost per token (Fable needs 30-day data retention on the account: a ZDR org gets a 400). Every request sets `output_config.effort` explicitly (`LLM_EFFORT` / `SELECTOR_EFFORT`)
 and sends no `temperature`/`top_p`/`top_k` and no `thinking` field: these models think
-adaptively (Opus and Sonnet 5.5 can't turn it off), effort is the control, and only text
+adaptively (Opus and Sonnet 5.6 / 5.5 can't turn it off), effort is the control, and only text
 reaches Discord. The stable system prompt
 is sent first with a prompt-cache breakpoint; a server's personality comes after it, so all
 servers share the cached prefix (the summon log line's `cached_tokens` counts cache reads).
-`claude-opus-5-5`, `claude-sonnet-5-5` and Fable (`claude-fable-5-2`, `claude-fable-5-1`)
+Opus and Sonnet 5.6 / 5.5 and Fable (`claude-fable-5-2`, `claude-fable-5-1`)
 requests opt in to Anthropic's server-side refusal fallback (`fallbacks: "default"`); `claude-haiku-5-5` has none. A refusal that still comes back
 is a one-line error in Discord; it is not a provider failure, so it is not retried and never
 goes to `LLM_FALLBACK_MODEL`. With `anthropic`, `SELECTOR_BASE_URL`/`_API_KEY`,
@@ -162,16 +169,17 @@ table (another model id: cost unknown, nothing breaks):
 
 | Model | Input | Output | Cache read | Cache write (5 min) |
 | --- | --- | --- | --- | --- |
-| `claude-opus-5-5` | $4 | $20 | $0.20 | $5 |
-| `claude-sonnet-5-5` | $2 | $10 | $0.10 | $2.50 |
+| `claude-opus-5-6`, `claude-opus-5-5` | $4 | $20 | $0.20 | $5 |
+| `claude-sonnet-5-6`, `claude-sonnet-5-5` | $2 | $10 | $0.10 | $2.50 |
 | `claude-haiku-5-5` (prompt ≤ 100K) | $0.10 | $0.50 | $0.01 | $0.125 |
 | `claude-haiku-5-5` (prompt > 100K) | $0.50 | $2.50 | $0.05 | $0.625 |
 | `claude-fable-5-2` | $8 | $40 | $0.20 | $10 |
 | `claude-fable-5-1` | $10 | $50 | $0.25 | $12.50 |
+| `claude-opus-5`, `claude-opus-4-8` (fallback targets) | $5 | $25 | $0.50 | $6.25 |
+| `claude-sonnet-5` (fallback target) | $2 | $10 | $0.20 | $2.50 |
 
-USD per million tokens. A server-side fallback that lands on a model outside this table
-(e.g. Fable's fallback targets `claude-opus-5` / `claude-opus-4-8`) leaves that call's cost
-unknown. Retries, the
+USD per million tokens. The models a server-side fallback can land on are in the table, so
+a declined call stays priced; any other model leaves that call's cost unknown. Retries, the
 deadlines, the circuit breaker and `LLM_FALLBACK_MODEL` (another Claude model) work exactly as
 with OpenRouter; the SDK's own retries are off.
 
@@ -197,15 +205,16 @@ with OpenRouter; the SDK's own retries are off.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CONTEXT_WINDOW_HOURS` | `24` | How far back a summon looks |
-| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window, and the hard ceiling on the chat context of every arbiter call (verdict, summary, tldr, re-judge) |
-| `SELECTOR_SKIP_MESSAGES` | `100` | The selector runs when the window has more messages than this **or** … |
-| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. When the selector fails or names nothing, the newest messages within both limits are used |
-| `QUESTION_MAX_MSGS` | `100` | A question about the conversation ("what did Kim mean?", a reply to a message) gets at most the newest this many messages … |
-| `QUESTION_MAX_TOKENS` | `8000` | … and this many tokens. Also the cap when the selector classifies a mention as a question |
-| `QUESTION_TONE_MSGS` | `10` | A standalone question ("what's the capital of France?") gets only the newest this many messages, for tone (`0` = none); no selector call |
+| `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window, and the hard ceiling on the chat context of every answer, verdict and re-judge. Estimated at ~4 characters per token; Claude counts roughly 1.5× as many |
+| `SELECTOR_SKIP_MESSAGES` | `100` | Rulings (and an automatic `/tldr`/`/summarize` with a `topic`): the selector, an extra AI call that finds the dispute, runs when the window has more messages than this **or** … |
+| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. Questions never use it. When the selector fails or names nothing, the whole window is used |
+| `QUESTION_MAX_MSGS` | `0` | Extra cap on a question's context: only the newest this many messages of the window. `0` = off, the whole window |
+| `QUESTION_MAX_TOKENS` | `0` | Same, in tokens. `0` = off |
+| `QUESTION_TONE_MSGS` | `0` | When set, a question that looks standalone ("what's the capital of France?") gets only the newest this many messages. `0` = off: the model decides whether the chat matters. `100` / `8000` / `10` for these three restore the caps used before 2026-12-27 |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
 | `EVIDENCE_LINKS` | `false` | Proposal: append a jump link to the one deciding message under each new verdict ([details](#commands)) |
-| `SUMMARY_GAP_MINUTES` | `45` | `/tldr` and `/summarize` cover back to the first quiet gap longer than this (at least the last 30 messages, at most the window) |
+| `SUMMARY_GAP_MINUTES` | `90` | Without a `period`, `/tldr` and `/summarize` cover back to the first quiet gap longer than this that nobody replied across (at least the last 30 messages, at most the window) |
+| `SUMMARY_MAX_TOKENS` | `120000` | Token cap (estimated like `MAX_CONTEXT_TOKENS`) on the chat one tl;dr or summary reads. When a period holds more, the newest part is covered and the reply says from when. Lower it for a model with a context window under ~500k tokens, or for faster long summaries |
 | `REACTION_SUMMON` | `false` | Reacting with `REACTION_SUMMON_EMOJI` on a message in a watched channel summons a judgement anchored there ([details](#commands)); adds the non-privileged Guild Message Reactions intent |
 | `REACTION_SUMMON_EMOJI` | `⚖️` | The summon emoji; a custom emoji may be given as `<:name:id>`, `name:id`, its id or name. Empty = `⚖️` |
 | `RECALL_MAX_TOKENS` | `15000` | Token cap on the excerpts `/recall` sends to the model |
@@ -271,12 +280,12 @@ settings:
 
 | Command | Options | Who | What |
 |---|---|---|---|
-| `/ask` | `question` | anyone | Same as `@Arbiter …`: an answer or a verdict, 2–3 lines |
+| `/ask` | `question` | anyone | Same as `@Arbiter …`: an answer, or a verdict when you ask for one, 2–3 lines |
 | `/appeal` | `argument` | whoever the last verdict went against | Re-judge the last verdict once; your argument and the final ruling are posted publicly |
-| `/tldr` | `topic` | anyone | One-line gist of the latest conversation (public) |
-| `/tldr-private` | `topic` | anyone | Same, only you see it |
-| `/summarize` | `topic` | anyone | ≤ 5-line summary of the latest conversation (public) |
-| `/summarize-private` | `topic` | anyone | Same, only you see it |
+| `/tldr` | `topic`, `period` | anyone | Gist of the current conversation, or of a `period`: last hour, 6 hours, today, 24 hours, 3 days, 7 days (public). One line, up to 6 for a lot of chat |
+| `/tldr-private` | `topic`, `period` | anyone | Same, only you see it |
+| `/summarize` | `topic`, `period` | anyone | Summary of the current conversation or of a `period` (public): up to 5 lines, up to 12 for a lot of chat |
+| `/summarize-private` | `topic`, `period` | anyone | Same, only you see it |
 | `/recall` | `query` | anyone | Questions about old history in this channel, answered with dates |
 | `/aliases list` | — | anyone | Known nickname → member mappings (only you see it) |
 | `/alias set` | `member`, `alias` | yourself; Manage Server for others | Add a nickname for a member |
@@ -491,7 +500,7 @@ summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_
 | `path` | `skip` (no selector), `selector`, `rejudge` (reply to a verdict), `cached`, `direct` (`/recall`, `/appeal`), `none` (refused) |
 | `guild`, `channel` | ids only — never names or content |
 | `window_msgs`, `window_tokens` | candidate window (recall: excerpts; appeal: messages re-read) |
-| `scope` | why the chat context has its size: `general` (standalone question: tone slice), `chat` (question about the conversation: newest `QUESTION_MAX_*`), `window` (verdict/summary/other: the window, selector permitting), `selector-question` (selector said question: capped), `fallback` (selector failed: newest within the skip limits); `-` for recall/appeal |
+| `scope` | why the chat context has its size: `window` (the whole window, the selector's pick for a ruling, or the summarised period), `history` (not in the window: older history was searched), `selector-question` (the selector said it is no ruling after all), `fallback` (selector failed: whole window), `capped` / `general` (only when `QUESTION_*` caps are set); `-` for `/recall` and `/appeal` |
 | `context_msgs` | chat messages sent to the arbiter call |
 | `selector_ms`, `ttft_ms`, `total_ms` | selector call, first streamed token, whole summon (ms) |
 | `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over all LLM calls of the summon |
@@ -505,7 +514,7 @@ Ephemeral, Manage Server only. Just the costs: the current model, its price and 
 has spent.
 
 ```
-**Arbiter costs** · anthropic · model `claude-opus-5-5`
+**Arbiter costs** · anthropic · model `claude-opus-5-6`
 Price: $4.00 in · $20.00 out · $0.20 cache read per 1M tokens
 Selector `claude-haiku-5-5`: $0.10 in · $0.50 out · $0.01 cache read per 1M tokens ($0.50 / $2.50 above 100k prompt tokens)
 Spend in this server (UTC days):
@@ -621,8 +630,9 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `TRUSTED_BOT_IDS`, and cleans up its threads and messages afterwards
   (`python -m tests.integration.cleanup [--dry-run] [--all]`). How to run it on the Docker
   host: [docs/RUNBOOK.md](docs/RUNBOOK.md#live-integration-run).
-- **Offline evals** ([evals/](evals/)): 27 labelled cases built from the chat fixtures
-  (verdict winners, planted factual errors, factual Q&A, clarify, single-person judgements,
+- **Offline evals** ([evals/](evals/)): 47 labelled cases built from the chat fixtures and
+  invented chats (question words such as "better"/"wrong", answers hours back or older than the
+  window, rulings in unusual words, long and tiny tl;drs, verdict winners, planted factual errors, factual Q&A, clarify, single-person judgements,
   injection attempts, recall, tl;dr/summary coverage, follow-ups, appeal). They run the real
   pipeline (prompts, rendering, output filter, personality) on a temporary database, through
   the bot's real client for `--provider openrouter|anthropic`, and score correctness, raw
@@ -642,8 +652,11 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   uv run --with tiktoken python -m evals.run --inventory  # o200k token counts instead of len/4
   ```
 
+  `--model A --model B` runs both and prints accuracy, latency and tokens side by side;
+  `--compare old.json new.json` does the same for two saved runs, e.g. of old and new code (copy
+  `evals/` into a checkout of the old commit: options it doesn't know are left out).
   `-k <regex>` picks cases by id/category (e.g. `-k planted`), `--repeat N` reruns them. Live
-  anthropic also reads `LLM_MODEL` (default `claude-opus-5-5`), `LLM_EFFORT` (default `low`),
+  anthropic also reads `LLM_MODEL` (default `claude-opus-5-6`), `LLM_EFFORT` (default `low`),
   `SELECTOR_MODEL` / `SELECTOR_EFFORT`; live openrouter `LLM_BASE_URL`, `LLM_REASONING` and
   `OPENROUTER_PROVIDER_PREFS`. Under `based`, a verdict that admits a vibes ruling ("factually
   wrong, spiritually correct") passes the winner checks.

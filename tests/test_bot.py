@@ -225,17 +225,17 @@ async def test_paused_guild_gives_a_throttled_hint(bot):
 async def test_clarify_reply_is_not_blocked_by_cooldown(bot):
     await seed(bot.db)
     bot.pipeline.arbiter.responses += [
-        verdict("🤔 What should I rule on?", kind="clarify"),
+        verdict("🤔 What do you want to know?", kind="clarify"),
         verdict(),
     ]
     first = FakeMessage(f"<@{BOT_ID}>")
     await bot.on_message(first)
-    assert first.log[-1][1] == "🤔 What should I rule on?"
-    reply = FakeMessage("the pineapple thing", reply_to=first.replies[0].id)
+    assert first.log[-1][1] == "🤔 What do you want to know?"
+    reply = FakeMessage("who's right about pineapple?", reply_to=first.replies[0].id)
     await bot.on_message(reply)  # 0 s later: user cooldown is 20 s
     assert reply.log[-1][1].startswith("⚖️ Kim wins")
     user_payload = bot.pipeline.arbiter.calls[1]["messages"][1]["content"]
-    assert '"request": "the pineapple thing"' in user_payload
+    assert '"request": "who\'s right about pineapple?"' in user_payload
 
 
 async def test_clarify_survives_a_refused_reply(bot):
@@ -244,12 +244,12 @@ async def test_clarify_survives_a_refused_reply(bot):
     first = FakeMessage(f"<@{BOT_ID}>")
     await bot.on_message(first)
     await bot.db.set_daily_cap(GUILD, 1)  # cap reached: next request refused
-    reply = FakeMessage("pizza", reply_to=first.replies[0].id)
+    reply = FakeMessage("settle the pizza thing", reply_to=first.replies[0].id)
     await bot.on_message(reply)
     assert "Daily limit" in reply.log[-1][1]
     assert bot.pipeline.clarify.peek(CHAN_A, 2, first.replies[0].id) is not None  # not consumed
     await bot.db.set_daily_cap(GUILD, 5)
-    again = FakeMessage("pizza", reply_to=first.replies[0].id)
+    again = FakeMessage("settle the pizza thing", reply_to=first.replies[0].id)
     await bot.on_message(again)
     assert again.log[-1][1].startswith("⚖️ Kim wins")
 
@@ -273,11 +273,11 @@ async def test_failed_summon_costs_no_quota_and_no_cooldown(bot):
 
     await seed(bot.db)
     bot.pipeline.arbiter.responses += [LLMError("⚠️ AI provider timed out, try again"), verdict()]
-    m = FakeMessage(f"<@{BOT_ID}> who?")
+    m = FakeMessage(f"<@{BOT_ID}> who wins?")
     await bot.on_message(m)
     assert m.log[-1][1] == "⚠️ AI provider timed out, try again"
     assert await bot.db.usage_today(GUILD) == 0
-    retry = FakeMessage(f"<@{BOT_ID}> who?")
+    retry = FakeMessage(f"<@{BOT_ID}> who wins?")
     await bot.on_message(retry)
     assert retry.log[-1][1].startswith("⚖️ Kim wins")
 

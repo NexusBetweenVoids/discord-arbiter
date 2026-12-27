@@ -78,8 +78,10 @@ async def test_follow_up_question_on_selector_path_uses_previous_verdict(db, clo
     p, _, gpu_ids, elden = await _gpu_verdict(db, clock, sel, arb)
     sel.responses.append(_sel(elden))
     r = await p.run(req("what was the strongest point?", reply_to_bot_message_id=5151), Rec())
-    assert len(sel.calls) == 1
-    assert r.kind == "answer" and r.selected_ids == gpu_ids
+    assert len(sel.calls) == 1  # only the verdict's: a question needs no selector
+    # The ruling and its messages are given, along with the whole window like any question.
+    assert '"previous_verdict"' in _arbiter_saw(arb, 1)
+    assert r.kind == "answer" and set(r.selected_ids) > set(gpu_ids)
     assert "Answer the summoner's question" in arb.calls[1]["messages"][0]["content"]
 
 

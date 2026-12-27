@@ -49,20 +49,21 @@ def _drop_lead_in(question: str) -> str:
     return question
 
 
-def clarify_question(text: str) -> str:
+def clarify_question(text: str, default: str = CLARIFY_DEFAULT) -> str:
     """A clarify reply is ONE line that is just the question (SPEC §4.5): keep the sentence
     that ends at the first '?' (dropping a lead-in that describes the chat, e.g. "No dispute
-    here, just greetings; what should I rule on?"), or fall back to the fixed one."""
+    here, just greetings; what should I rule on?"), or fall back to
+    ``default``."""
     t = " ".join(text.split())
     q = t.find("?")
     if q < 0:
-        return CLARIFY_DEFAULT
+        return default
     question = _THINK.sub("", t[: q + 1]).strip()
     question = _drop_lead_in(question)
     # Never a second 🤔 inside the kept text ("Hm. 🤔 Which?"): we add exactly one in front.
     question = " ".join(_THINK_ANY.sub(" ", question).split())
     if len(question) < 3 or len(question) > 190:
-        return CLARIFY_DEFAULT
+        return default
     return f"\U0001f914 {question}"
 
 

@@ -98,20 +98,25 @@ class Settings(BaseSettings):
     # window is within both limits (<= 100 messages AND <= 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
-    # Question context caps (pipeline / window.question_scope). A question that refers to the
-    # conversation gets at most the newest QUESTION_MAX_MSGS messages / QUESTION_MAX_TOKENS
-    # tokens (also the cap when the selector classifies a mention as a question); a standalone
-    # question ("what's the capital of France?") only the newest QUESTION_TONE_MSGS (0 = none).
-    question_max_msgs: int = 100
-    question_max_tokens: int = 8000
-    question_tone_msgs: int = 10
+    # Extra caps on the context of a question, all off (0) by default: a question gets the whole
+    # window (CONTEXT_WINDOW_HOURS / MAX_CONTEXT_TOKENS). QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS
+    # keep only the newest messages; QUESTION_TONE_MSGS gives a question that looks standalone
+    # ("what's the capital of France?") just that many. 100 / 8000 / 10 = the caps used until
+    # 2026-12.
+    question_max_msgs: int = 0
+    question_max_tokens: int = 0
+    question_tone_msgs: int = 0
     verdict_cache_minutes: int = 10
     # Proposal (off by default): append a jump link to the single deciding message (picked by
     # the model by short id, built and validated by code) under each verdict.
     evidence_links: bool = False
     # tldr/summary cover the most recent conversation: back from the newest message to the
-    # first quiet gap longer than this (at least the last 30 messages, at most the window).
-    summary_gap_minutes: int = 45
+    # first quiet gap longer than this that nobody replied across (at least the last 30
+    # messages, at most the window). A `period` ("last 3 days") is covered whole.
+    summary_gap_minutes: int = 90
+    # Token ceiling (estimated, ~4 characters each) for the chat a tldr/summary reads. When a
+    # period holds more, the newest part is covered and the reply says from when.
+    summary_max_tokens: int = 120000
     # Reacting with this emoji on a message in a watched channel summons a judgement anchored
     # at that message (needs the non-privileged Guild Message Reactions intent, added only
     # when enabled).
@@ -200,6 +205,13 @@ class Settings(BaseSettings):
     def _non_negative(cls, v: float) -> float:
         if v < 0:
             raise ValueError("must be >= 0")
+        return v
+
+    @field_validator("summary_max_tokens")
+    @classmethod
+    def _sane_summary_tokens(cls, v: int) -> int:
+        if v < 1000:
+            raise ValueError("SUMMARY_MAX_TOKENS must be >= 1000")
         return v
 
     @field_validator("llm_breaker_window_seconds", "llm_breaker_cooldown_seconds")

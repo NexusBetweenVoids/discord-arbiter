@@ -256,6 +256,7 @@ class ArbiterBot(discord.Client):
                 selector_skip_tokens=settings.selector_skip_tokens,
                 verdict_cache_minutes=settings.verdict_cache_minutes,
                 summary_gap_minutes=settings.summary_gap_minutes,
+                summary_max_tokens=settings.summary_max_tokens,
                 question_max_msgs=settings.question_max_msgs,
                 question_max_tokens=settings.question_max_tokens,
                 question_tone_msgs=settings.question_tone_msgs,
@@ -998,6 +999,8 @@ class ArbiterBot(discord.Client):
         ):
             result: PipelineResult | None = None
             delivered = False
+            # What a clarifying question continues: a ⚖️ reaction has no text of its own.
+            text = req.text or ("rule on this" if req.ruling else "")
             try:
                 typing = (
                     asyncio.create_task(keep_typing(typing_channel), name="typing")
@@ -1025,14 +1028,14 @@ class ArbiterBot(discord.Client):
                             await _stop_typing(typing)
                         # Delivered inside the slot: the next summon sees this verdict posted.
                         delivered = await self._deliver(
-                            req.channel_id, req.user_id, req.text, result, progress, ticket
+                            req.channel_id, req.user_id, text, result, progress, ticket
                         )
                 except QueueTimeout:
                     await _stop_typing(typing)
                     ev.refuse("busy")
                     result = PipelineResult(msg.SUMMON_BUSY, "info")
                     delivered = await self._deliver(
-                        req.channel_id, req.user_id, req.text, result, progress, ticket
+                        req.channel_id, req.user_id, text, result, progress, ticket
                     )
                 finally:
                     await _stop_typing(typing)  # e.g. cancelled while waiting for the slot
