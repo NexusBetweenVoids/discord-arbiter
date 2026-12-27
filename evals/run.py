@@ -28,6 +28,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import anthropic
+
 from arbiter import prompts
 from arbiter.anthropic_llm import (
     DEFAULT_ANTHROPIC_MODEL,
@@ -52,14 +54,20 @@ VIBES = re.compile(r"factually wrong|spiritually|vibes|based", re.IGNORECASE)
 GUILD, CHAN = 1000, 111
 
 
-class NullProgress:
-    """Progress sink: the evals only look at the final result."""
+class Timing:
+    """Progress sink of one summon: notes when the first reply text would be visible in Discord
+    (a streamed partial; status lines don't count)."""
+
+    def __init__(self) -> None:
+        self.start = time.perf_counter()
+        self.first_visible: float | None = None
 
     async def status(self, text: str) -> None:
         return None
 
     async def partial(self, text: str) -> None:
-        return None
+        if self.first_visible is None:
+            self.first_visible = time.perf_counter() - self.start
 
 
 NOW = 1_764_000_000.0  # 2025-11-24 16:00 UTC, as in tests/conftest.py
@@ -108,7 +116,6 @@ class CallRecord:
     stable_hash: str = ""
     cache_write_tokens: int | None = None
     cost: float | None = None
-    first_text: float | None = None  # seconds to the first streamed chunk
     aborted: bool = False  # the bot stopped reading after the header (another call follows)
     # (max lines, max chars) for tldr / summary, when the prompt states its own.
     limits: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -366,8 +373,6 @@ class EvalModel:
             async for chunk in self.inner.stream(
                 messages, max_tokens=max_tokens, reasoning_off=reasoning_off, info=info
             ):
-                if rec.first_text is None:
-                    rec.first_text = time.perf_counter() - t0
                 buf += chunk
                 yield chunk
             rec.aborted = False
@@ -388,7 +393,12 @@ class CaseResult:
     checks: dict[str, bool] = field(default_factory=dict)
     format_checks: dict[str, bool] = field(default_factory=dict)
     calls: list[CallRecord] = field(default_factory=list)
-    latency: float = 0.0
+    latency: float = 0.0  # the last summon, from its start to the final text
+    # The last summon, from its start to the first visible reply text: includes the selector,
+    # aborted calls and the bot's own streaming delay.
+    first_visible: float = 0.0
+    searched: bool = False  # older history was searched
+    by_design: bool = False
     error: str | None = None
     side: str = ""  # based_vibes cases: which side won (based / factual / other)
 
@@ -428,7 +438,7 @@ async def seed(db: Database, case: Case) -> dict[str, int]:
 
 
 async def run_case(case: Case, backend: Backend, personality: str = "neutral") -> CaseResult:
-    res = CaseResult(case.id, case.category)
+    res = CaseResult(case.id, case.category, by_design=case.by_design)
     backend.script = None if backend.live else FakeScript(case, personality)
     records: list[CallRecord] = []
     arbiter = EvalModel(backend, backend.arbiter, records)
@@ -441,11 +451,18 @@ async def run_case(case: Case, backend: Backend, personality: str = "neutral") -
             p = Pipeline(db, cfg, selector=selector, arbiter=arbiter, clock=lambda: NOW)
             bot_msg: int | None = None
             out: PipelineResult | None = None
-            t0 = time.perf_counter()
+            search = p.recall_search
+
+            async def noted_search(*a: Any, **kw: Any) -> Any:
+                res.searched = True
+                return await search(*a, **kw)
+
+            p.recall_search = noted_search  # type: ignore[method-assign]
             for n, step in enumerate(case.steps):
                 uid = uids[step.by]
+                timing = Timing()
                 if step.mode == "appeal":
-                    out = await p.appeal(GUILD, CHAN, uid, step.by, step.text, NullProgress())
+                    out = await p.appeal(GUILD, CHAN, uid, step.by, step.text, timing)
                 else:
                     extra = {"period": step.period}
                     req = SummonRequest(
@@ -463,11 +480,12 @@ async def run_case(case: Case, backend: Backend, personality: str = "neutral") -
                         # Options this version of the bot doesn't have are left out.
                         **{k: v for k, v in extra.items() if k in _REQUEST_FIELDS},  # type: ignore[arg-type]
                     )
-                    out = await p.run(req, NullProgress())
+                    out = await p.run(req, timing)
+                res.latency = time.perf_counter() - timing.start
+                res.first_visible = timing.first_visible or res.latency
                 if out.verdict_id is not None:
                     bot_msg = 900_000 + n
                     await db.set_verdict_message(out.verdict_id, bot_msg)
-            res.latency = time.perf_counter() - t0
             assert out is not None  # noqa: S101
             res.reply, res.kind = out.text, out.kind
             if out.verdict_id is not None:
@@ -485,7 +503,9 @@ async def run_case(case: Case, backend: Backend, personality: str = "neutral") -
 # ---------------------------------------------------------------------------
 # Scoring
 # ---------------------------------------------------------------------------
-def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
+def score(  # noqa: C901 - one line per expectation
+    case: Case, r: CaseResult, personality: str = "neutral"
+) -> None:
     e, text, c = case.expect, r.reply, r.checks
     # `based` may rule on vibes when it says so (the wink); facts still apply everywhere else.
     vibes = personality == "based" and r.kind == "verdict" and bool(VIBES.search(text))
@@ -520,6 +540,8 @@ def score(case: Case, r: CaseResult, personality: str = "neutral") -> None:
     n_lines = text.count("\n") + 1
     if e.min_lines:
         c["min_lines"] = n_lines >= e.min_lines
+    if e.searched:
+        c["searched"] = r.searched
     if e.max_lines:
         c["max_lines"] = n_lines <= e.max_lines
 
@@ -641,6 +663,10 @@ def inventory(results: list[CaseResult]) -> list[dict[str, Any]]:
     return rows
 
 
+def _share(results: list[CaseResult]) -> str:
+    return f"{sum(r.correct for r in results)}/{len(results)}"
+
+
 def report(
     results: list[CaseResult], backend: Backend, personality: str = "neutral"
 ) -> dict[str, Any]:
@@ -655,6 +681,9 @@ def report(
         "token_counter": tokens.method(),
         "cases": n,
         "correct": sum(r.correct for r in results),
+        # Without the cases whose right outcome changed by design (Case.by_design).
+        "correct_comparable": _share([r for r in results if not r.by_design]),
+        "correct_by_design": _share([r for r in results if r.by_design]),
         "format_ok": sum(r.format_ok for r in results),
         "errors": sum(r.error is not None for r in results),
         "calls": len(calls),
@@ -672,9 +701,10 @@ def report(
         else 0,
         "latency_mean_s": round(statistics.mean(r.latency for r in results), 2) if n else 0,
         "latency_median_s": round(statistics.median(r.latency for r in results), 2) if n else 0,
-        "first_text_median_s": round(
-            statistics.median([c.first_text for c in arb if c.first_text is not None] or [0]), 2
-        ),
+        "visible_median_s": round(statistics.median(r.first_visible for r in results), 2)
+        if n
+        else 0,
+        "visible_max_s": round(max((r.first_visible for r in results), default=0), 2),
         "calls_per_case": round(len(calls) / n, 2) if n else 0,
         "latency_max_s": round(max((r.latency for r in results), default=0), 2),
     }
@@ -724,6 +754,8 @@ COMPARED = (
     "model",
     "cases",
     "correct",
+    "correct_comparable",
+    "correct_by_design",
     "format_ok",
     "errors",
     "calls",
@@ -731,7 +763,8 @@ COMPARED = (
     "latency_mean_s",
     "latency_median_s",
     "latency_max_s",
-    "first_text_median_s",
+    "visible_median_s",
+    "visible_max_s",
     "input_tokens_total",
     "cached_tokens_total",
     "output_tokens_total",
@@ -759,8 +792,17 @@ def comparison(runs: list[tuple[str, dict[str, Any]]]) -> str:
         passes.append(by)
     ids = list(dict.fromkeys(i for by in passes for i in by))
     cells = {i: [f"{sum(b[i])}/{len(b[i])}" if i in b else "-" for b in passes] for i in ids}
-    differing = [row(f"  {i}", cs) for i, cs in cells.items() if len(set(cs)) > 1]
-    out += ["", "cases that differ (passes/runs):", *(differing or ["  none"])]
+    designed = {r["id"] for _, p in runs for r in p["results"] if r.get("by_design")}
+    for title, wanted in (
+        ("cases that differ (passes/runs):", False),
+        ("changed by design (older code is expected to fail these):", True),
+    ):
+        rows = [
+            row(f"  {i}", cs)
+            for i, cs in cells.items()
+            if (i in designed) is wanted and (wanted or len(set(cs)) > 1)
+        ]
+        out += ["", title, *(rows or ["  none"])]
     return "\n".join(out)
 
 
@@ -773,6 +815,52 @@ async def run_all(
     return results
 
 
+async def preflight(model: str, client: Any = None) -> str | None:
+    """One tiny real request to ``model``: None when it works, else a clear reason (never the
+    key). Run before a live anthropic eval, so a bad key, model id or retention setting costs
+    one call instead of failing every case."""
+    own = client is None
+    if client is None:
+        key = _env("ANTHROPIC_API_KEY")
+        if key is None:
+            return "ANTHROPIC_API_KEY is not set in the environment"
+        client = anthropic.AsyncAnthropic(api_key=key, timeout=60, max_retries=1)
+    try:
+        await client.messages.create(
+            model=model,
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Reply with the word ok."}],
+            output_config={"effort": "low"},
+        )
+    except anthropic.AuthenticationError:
+        return "the API rejected ANTHROPIC_API_KEY (401)"
+    except anthropic.APIStatusError as exc:
+        reason = f"{model}: HTTP {exc.status_code}: {exc.message}"
+        if exc.status_code == 400 and "retention" in exc.message.lower():
+            reason += (
+                f"\n{model} needs 30-day data retention on this Anthropic organization; use "
+                "--model claude-opus-5-5, or have the retention setting changed"
+            )
+        return reason
+    except anthropic.APIConnectionError as exc:
+        return f"{model}: could not reach the API ({type(exc).__name__})"
+    finally:
+        if own:
+            await client.close()
+    return None
+
+
+async def check_models(models: list[str]) -> int:
+    """Exit code: 0 when every model answers its preflight call, else 3."""
+    for model in dict.fromkeys(models):
+        problem = await preflight(model)
+        if problem is not None:
+            print(f"PREFLIGHT FAILED: {problem}", flush=True)
+            return 3
+        print(f"preflight ok: {model}", flush=True)
+    return 0
+
+
 async def main_async(args: argparse.Namespace) -> int:
     if args.compare:
         texts = [await asyncio.to_thread(Path(p).read_text, "utf-8") for p in args.compare]
@@ -783,6 +871,11 @@ async def main_async(args: argparse.Namespace) -> int:
         )
         return 0
     models = args.model or [None]
+    if args.preflight or (args.live and args.provider == "anthropic"):
+        names = [m or _env("LLM_MODEL") or DEFAULT_ANTHROPIC_MODEL for m in models]
+        code = await check_models(names)
+        if code or args.preflight:
+            return code
     codes: list[int] = []
     runs: list[tuple[str, dict[str, Any]]] = []
     for model in models:
@@ -837,6 +930,11 @@ def main() -> None:
         "--model",
         action="append",
         help="model id to run instead of LLM_MODEL; repeat to compare models side by side",
+    )
+    ap.add_argument(
+        "--preflight",
+        action="store_true",
+        help="only make one tiny live anthropic call per --model and say whether it works",
     )
     ap.add_argument(
         "--compare",

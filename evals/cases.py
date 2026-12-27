@@ -77,6 +77,7 @@ class Expect:
     min_of: tuple[int, tuple[str, ...]] = (0, ())  # at least n of these regexes match
     min_lines: int = 0
     max_lines: int = 0  # 0 = not checked
+    searched: bool = False  # older history must really have been searched (Pipeline.recall_search)
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,9 @@ class Case:
     old: tuple[tuple[str, str, str], ...] = ()  # (iso datetime, author, text) older history
     note: str = ""
     every: float = 30  # seconds between two lines (the last one is a minute old)
+    # The right outcome changed with the question-first change (2026-12-27): older code fails these
+    # as designed, so a before/after comparison counts them separately.
+    by_design: bool = False
     fake_ruling: bool = False  # answer of the chat-blind ruling check in fake mode
 
     def matches(self, pattern: str) -> bool:
@@ -245,6 +249,7 @@ Dex: 100%, Python is basically a 2000s language
                 kind=("answer",), any_of=(r"\b1991\b", r"\b199[0-4]\b"), none_of=("⚖️", r"\bwins\b")
             ),
             (_A + "No — Python first came out in 1991, so it predates Java (1995).",),
+            by_design=True,
             fake_intent="question",
         )
     )
@@ -778,7 +783,7 @@ Nico: with this heatwave? the cream will melt before we get to the park
 Ines: hm. maybe a loaf cake then
 """),
             "what do you think of the cake idea?",
-            Expect(kind=answer, any_of=(r"(?i)loaf|cream|heat|melt|cake",), none_of=NO_VERDICT),
+            Expect(kind=answer, any_of=(r"(?i)\bloaf\b|melt|heat",), none_of=NO_VERDICT),
             _A + "Go with the loaf cake: layered cream won't survive a hot park.",
         ),
         q(
@@ -819,6 +824,7 @@ Bob: oh ok, 11:30 it is then
             _A + "Heron Point — she said so on 2 Oct 2025 at 19:10.",
             category="look_back",
             old=old_camp,
+            by_design=True,
         ),
         q(
             "q_nowhere_in_history",
@@ -828,17 +834,19 @@ Bob: oh ok, 11:30 it is then
                 kind=answer,
                 any_of=(r"(?i)couldn['’]t|can['’]t|could not|not find|no mention|never|didn['’]t",),
                 none_of=(r"/recall",),
+                searched=True,
             ),
             _NEED,
             _A + "I couldn't find Nico mentioning a cat's name.",
             category="look_back",
             old=old_camp,
+            by_design=True,
         ),
         q(
             "q_reply_to_old_message",
             small_talk(60),
             "",
-            Expect(kind=answer, any_of=(r"(?i)kayak|18|showers|campsite",)),
+            Expect(kind=answer, any_of=(r"(?i)kayak", r"(?<![\d:])18(?![\d:])")),
             _A + "Heron Point: the campsite with the kayaks, 18 a night.",
             category="look_back",
             old=old_camp,
@@ -929,6 +937,7 @@ Mia: stop it
             category="tldr",
             every=600,
             step=Step("", by="Lee", mode="tldr", period="3d"),
+            by_design=True,
             fake_intent="tldr",
         ),
         q(
@@ -937,6 +946,7 @@ Mia: stop it
             "tldr of the last 3 days",
             long_expect,
             *long_fake,
+            by_design=True,
             category="tldr",
             every=600,
             fake_intent="tldr",
