@@ -25,8 +25,9 @@ disputes, and the bot didn't look back far enough. No schema change.
   "🤔 What do you want to know?". It no longer produces a verdict.
 - **Questions get the whole window** (24 h / `MAX_CONTEXT_TOKENS`) in one AI call, no selector.
   This reverses the 2026-11-30 question cap: `QUESTION_MAX_MSGS`, `QUESTION_MAX_TOKENS` and
-  `QUESTION_TONE_MSGS` now default to `0` (off); `100` / `8000` / `10` bring it back. (`0` used to
-  mean "no messages".) **A value set in the deployment's environment still wins.**
+  `QUESTION_TONE_MSGS` now default to values larger than any window; `100` / `8000` / `10` bring it
+  back. (Not `0`: that still means "no messages", here and in older images.) **A value set in
+  the deployment's environment still wins.**
 - A **replied-to message** is always included with 10 messages around it, however old.
 - **Tl;dr / summary length grows with the chat**: 1 to 6 lines and 5 to 12 lines. All caps live in
   `arbiter.reply_limits`.
@@ -36,6 +37,10 @@ disputes, and the bot didn't look back far enough. No schema change.
   newest 100 messages.
 - **Default Anthropic model `claude-opus-5-6`** (same price as Opus 5.5). It needs 30-day data
   retention on the account; `claude-opus-5-5` stays supported.
+- A verdict without a selection or ids is stored with the named sides' messages, at most 200, so
+  not everyone in the channel becomes a party.
+- `/tldr` and `/summarize` with a `topic` no longer use the selector.
+- A summon is stopped after 120 s in total (`outcome=error:summon_timeout`).
 - Summon log `scope=`: `chat` is gone; new `history` and `capped`.
 
 #### Added
@@ -43,7 +48,9 @@ disputes, and the bot didn't look back far enough. No schema change.
   history itself (the `/recall` path, with its permissions) before replying, once, and says so
   when there is nothing either.
 - **`period`** option on `/tldr`, `/summarize` and their private variants (last hour … 7 days), and
-  phrases such as "tldr of the last 3 days" or "summarise today" in a mention.
+  phrases such as "tldr of the last 3 days", "summarise yesterday" or "tldr since Monday" in a
+  mention. "What did I miss?" and "catch me up" are summary requests. A time that isn't
+  understood makes the reply state the span it covers.
 - `SUMMARY_MAX_TOKENS` (120000): a period that doesn't fit is covered from its newest part, and the
   reply says from when.
 - Prices and refusal fallback for `claude-opus-5-6` / `claude-sonnet-5-6`, and prices for the
@@ -53,7 +60,9 @@ disputes, and the bot didn't look back far enough. No schema change.
 #### Evals
 - 20 new cases (question words, look-back, history search, rulings, injections, tl;dr length).
   `--model A --model B` and `--compare a.json b.json` report accuracy, latency and tokens side by
-  side; first-text latency and calls per case are recorded.
+  side, with cases that changed by design apart; time to the first visible text and calls per
+  case are recorded. A live run starts with a one-call preflight; `evals/live.Dockerfile` runs a
+  before/after without `uv` on the host.
 
 ### Prompt trim: less hidden thinking — 2026-11-30
 

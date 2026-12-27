@@ -80,6 +80,19 @@ is still set, and Deploy. `ANTHROPIC_API_KEY` can stay (unused) or be deleted.
      (gap-fill re-imports the messages posted since then on the next start) and then deploy the old tag.
 3. Verify as in [Deploy](#deploy-or-redeploy) step 4.
 
+### Rolling back below the question-first release (2026-12-27)
+
+No migration, so step 2 doesn't apply. Together with `ARBITER_TAG`:
+
+1. Set `LLM_MODEL=claude-opus-5-5`. The older image has no price and no refusal fallback for
+   `claude-opus-5-6` (it would work, with `price unknown`), and its own default is Opus 5.5.
+2. Restore the previous `compose.yaml` (from Git at the old tag's commit) to get the old
+   behaviour exactly. If you keep the new file the old image still starts and answers, but
+   questions get the whole window through an extra selector call; to avoid that set
+   `QUESTION_MAX_MSGS=100`, `QUESTION_MAX_TOKENS=8000`, `QUESTION_TONE_MSGS=10` and
+   `SUMMARY_GAP_MINUTES=45`. Never set the `QUESTION_*` values to `0`: that is "no messages".
+3. When rolling forward again, remove those four values and set `LLM_MODEL` back.
+
 ## Restore from a backup
 
 The bot holds an exclusive lock on `/data/arbiter.lock` while running, so a restore only works
@@ -180,6 +193,40 @@ turned on/off *in the thread itself* while rolled back would follow its parent a
 - **Health:** `docker inspect --format '{{.State.Health.Status}}' discord-arbiter`. Unhealthy
   means the heartbeat is older than 3 minutes (not connected to Discord). Backups never affect
   health.
+
+## Live eval run
+
+Compares the previous code with this one, and Opus 5.5 with 5.6, on the labelled cases in
+`evals/` (invented chats only). It makes paid API calls: about 47 cases × 3 repeats × 3 runs.
+The Docker host needs neither `uv` nor Python. From a checkout, with the older commit in `OLD`:
+
+```sh
+OLD=origin/main
+CTX=$(mktemp -d) && mkdir "$CTX/new" "$CTX/old"
+git archive HEAD | tar x -C "$CTX/new"
+git archive "$OLD" | tar x -C "$CTX/old"
+rm -r "$CTX/old/evals" && cp -r "$CTX/new/evals" "$CTX/old/evals"
+tar c -C "$CTX" . | docker build -t arbiter-evals -f new/evals/live.Dockerfile -
+```
+
+(Build on another host by piping the `tar` through `ssh <host> docker build …`.) On that host,
+with `ANTHROPIC_API_KEY` already in the shell's environment:
+
+```sh
+mkdir -p ~/arbiter-evals && docker run --rm --name arbiter-evals \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -e ANTHROPIC_API_KEY -v ~/arbiter-evals:/out arbiter-evals
+docker rmi arbiter-evals
+```
+
+`-e ANTHROPIC_API_KEY` without a value passes the variable on without putting the key in the
+command line or shell history; nothing in the container prints it. While the container runs, the
+key is visible to anyone who may run `docker inspect` there; `--rm` removes it afterwards. The
+run starts with one tiny call per model and stops (exit 3) with the reason when that fails, e.g.
+the 400 for missing 30-day data retention. Only that check: append
+`sh -c 'cd /new && .venv/bin/python -m evals.run --preflight --model claude-opus-5-6'`. A subset:
+append `sh /new/evals/live.sh -k 'look_back|ruling'`; fewer repeats: `-e REPEAT=1`. Results:
+`comparison.txt`, `old.json` and `new.<model>.json` in `~/arbiter-evals`.
 
 ## Feature switches
 
