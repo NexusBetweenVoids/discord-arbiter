@@ -139,7 +139,7 @@ exit code 2 and the name of the offending setting (never its value).
 | `LLM_API_KEY` | empty | Key for `LLM_BASE_URL`; required with `LLM_PROVIDER=openrouter` |
 | `ANTHROPIC_API_KEY` | empty | Anthropic API key; required with `LLM_PROVIDER=anthropic` |
 | `LLM_MODEL` | empty | Arbiter model; empty = `deepseek/deepseek-v4.1-flash-1017` (`openrouter`, a pinned snapshot of DeepSeek V4.1 Flash) or `claude-opus-5-6` (`anthropic`). With `anthropic` an OpenRouter-style `vendor/model` id is a config error |
-| `LLM_EFFORT` | `low` | `anthropic` only: `output_config.effort` of the arbiter call and the fallback: `low`, `medium`, `high`, `xhigh`, `max`. `low` keeps replies fast (chat bot); `medium` is better quality but slower |
+| `LLM_EFFORT` | `low` | `anthropic` only: `output_config.effort` of the arbiter call and the fallback: `low`, `medium`, `high`, `xhigh`, `max`. `low` keeps replies fast (chat bot); `medium` is better quality but slower. With `LLM_FALLBACK_MODEL` set, a call that has shown no text after 50 s goes to the fallback, and that time includes thinking: at `high` and above set `LLM_DEADLINE_SECONDS`, which turns this cut-off off |
 | `SELECTOR_BASE_URL` | empty | Selector / recall-planner endpoint; empty = `LLM_BASE_URL` (`openrouter` only) |
 | `SELECTOR_API_KEY` | empty | Selector key; empty = `LLM_API_KEY` (`openrouter` only) |
 | `SELECTOR_MODEL` | empty | Selector model; empty = `LLM_MODEL` (e.g. `claude-haiku-5-5` for a cheaper, faster selector) |

@@ -106,6 +106,12 @@ _TIME_WORDS = re.compile(
     _I,
 )
 
+# A time that has passed ("in the last 3 days", not "in the last race" or "tonight").
+_PAST_TIME = re.compile(
+    rf"\b(?:(?:last|past|previous)\s+(?:(?:{_NUMBER}\s*)?{_UNIT}|(?:night|weekend|year)\b|{_WEEKDAY})"
+    r"|(?:yesterday|today|since|ago|this\s+(?:morning|week|month))\b)",
+    _I,
+)
 # "may" is mostly a verb.
 _IN_MAY = re.compile(rf"\b(?:{_KEYWORD}(?:\s+(?:of|for|from))?|in|since|from)\s+may\b", _I)
 
@@ -124,7 +130,8 @@ _CATCH_UP = re.compile(
 )
 # The time is only that: every word of it belongs to a time expression.
 _ONLY_TIME = re.compile(
-    rf"\s+(?:(?:in|over|during|for|from)\s+)?(?:the\s+)?(?:(?:last|past|previous)\s+"
+    rf"\s+(?:(?:in|on|over|during|for|from)\s+)?(?:(?:the|this|these|those)\s+)?"
+    rf"(?:(?:last|past|previous)\s+"
     rf"(?:{_NUMBER}\s*)?{_UNIT}|since\s+(?:last\s+)?{_WEEKDAY}|since\s+{_NUMBER}\s*{_UNIT}\s+ago"
     r"|since\s+\d{1,2}(?:[:.]\d{2})?\s*(?:am|pm)?"
     r"|(?:since\s+)?(?:the\s+)?(?:today|yesterday|tonight|last\s+(?:night|weekend)|weekend"
@@ -141,6 +148,10 @@ def catch_up_time(text: str) -> str | None:
         return None
     time = m.group("time").rstrip()
     return time if not time or _ONLY_TIME.fullmatch(time) else None
+
+
+def names_past_time(text: str) -> bool:
+    return bool(_PAST_TIME.search(text))
 
 
 def mentions_time(text: str) -> bool:

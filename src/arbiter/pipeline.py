@@ -242,8 +242,12 @@ _TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")
 _SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
 # A question about somebody's summary ("did Kim read the summary?", "who summarised the book?")
 # isn't a request for one; "what's the tl;dr?" is.
+_A_SUMMARY = r"(?:\w+\s+)?(?:tl;?dr|summary|recap)\b"
 _ABOUT_A_SUMMARY = re.compile(
-    r"(?i)^\W*(?!what(?:['’]?s|\s+is|\s+was)\s+the\s+(?:\w+\s+)?(?:tl;?dr|summary|recap)\b)"
+    rf"(?i)^\W*(?!(?:what|where)(?:['’]?s|\s+is|\s+was)\s+(?:the|your)\s+{_A_SUMMARY}"
+    rf"|what(?:['’]?s|\s+is|\s+was)\s+(?:today|yesterday|(?:this|last)\s+\w+)['’]?s\s+{_A_SUMMARY}"
+    rf"|(?:do|how\s+about)\s+(?:the|a|your)\s+{_A_SUMMARY}"
+    rf"|(?:does|do|did|has)\s+(?:any|some)(?:one|body)\s+(?:have|got)\s+(?:the|a)\s+{_A_SUMMARY})"
     r"(?:who|whose|what|when|where|why|how|which|did|does|do|is|was|were|are|has|have)\b.*"
     r"(?:\b(?:the|this|that|his|her|their|my|your)\s+(?:\w+\s+)?(?:tl;?dr|summary|recap)\b"
     r"|['’]s\s+(?:tl;?dr|summary|recap)\b|\bsummari[sz]e[sd]\b)"
@@ -511,7 +515,8 @@ class Pipeline:
 
         def signalled(buf: str) -> bool:
             return (
-                NEED_HISTORY in buf and NEED_HISTORY in split_control(buf, quoted=control_quoted)[0]
+                NEED_HISTORY in buf.lower()
+                and NEED_HISTORY in split_control(buf, quoted=control_quoted)[0]
             )
 
         async def attempt(  # noqa: C901 - one pass over the stream
@@ -590,11 +595,21 @@ class Pipeline:
                 "truncated" if info.truncated else "misplaced its header" if misplaced else "empty",
                 info.reasoning_tokens,
             )
-            header, body, early, info, dangling = await attempt(
-                max_tokens * RETRY_BUDGET_FACTOR, True
-            )
+            # A misplaced header is only a reason to try for better: the reply can be read.
+            readable = finish(body, header) if misplaced and not info.truncated else ""
+            first = header
+            try:
+                header, body, early, info, dangling = await attempt(
+                    max_tokens * RETRY_BUDGET_FACTOR, True
+                )
+            except LLMError:
+                if not readable:
+                    raise
+                return first, readable, None
             if early is not None:
                 return header, "", early
+            if readable and (info.truncated or not finish(body, header)):
+                return first, readable, None
         if info.truncated and not dangling:
             body = trim_to_sentence(body)
         return header, finish(body, header), None
@@ -1265,6 +1280,9 @@ class Pipeline:
             )
 
         kind = (header or {}).get("kind") or ("verdict" if mode == "verdict" else "answer")
+        if mode == "auto" and kind in HEADER_LIMIT_KINDS and periods.names_past_time(req.text):
+            # The model chose to summarise its window: say what that was.
+            summarising = unclear_time = True
         if kind in HEADER_LIMIT_KINDS or (kind == "verdict" and mode == "question"):
             kind = "answer"  # question mode never stores a verdict, whatever the header says
         if kind == "clarify":

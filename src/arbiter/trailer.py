@@ -177,27 +177,57 @@ _ARRIVING = re.compile(
     r"(?P<colon>\s*:\s*(?:\"(?:[^\"\\\n]|\\.)*\"?|'[^'\n]*'?|\[[^\]\n]*\]?|\w*))?)?\s*"
 )
 
+# need_history means nothing to anyone but the bot: such an object is ours whatever else it holds.
+_ANY_SIGNAL = re.compile(
+    r"\{[^{}]*?(?:\"kind\"|'kind'|(?<=[{,\s])kind)\s*:\s*[\"']?(need_history)\b"
+    r"(?:[^{}]*\}|[^{}\n]*(?=\n|$))"
+)
+_SIGNAL_ARRIVING = re.compile(r"\{\s*[\"']?kind[\"']?\s*:\s*[\"']?need_history\b[^{}]*")
+_FOLD = str.maketrans(
+    {**{chr(c): chr(c + 32) for c in range(65, 91)}, **dict.fromkeys("“”„", '"')}
+    | dict.fromkeys("‘’", "'")
+)
+
+
+def _spellings(text: str) -> list[str]:
+    """``text`` in lower case with straight quotes, and also with \\" read as a quote. Every
+    character keeps its position."""
+    plain = text.translate(_FOLD)
+    if '\\"' not in plain:
+        return [plain]
+    return [plain, re.sub(r'(?<=\w)\\"', '" ', plain).replace('\\"', ' "')]
+
 
 def _is_control(obj: Any) -> bool:
     """Exactly our header's shape: a known kind and no key of any other kind of object, so JSON
-    a user asked for stays."""
+    a user asked for stays. Any object of kind need_history is ours."""
     if not isinstance(obj, dict):
         return False
-    found = cast("dict[str, Any]", obj)
-    return found.get("kind") in CONTROL_KINDS and CONTROL_KEYS.issuperset(found)
+    found = {k.lower(): v for k, v in cast("dict[str, Any]", obj).items()}
+    kind = str(found.get("kind")).lower()
+    return kind == NEED_HISTORY or (kind in CONTROL_KINDS and CONTROL_KEYS.issuperset(found))
 
 
-def _loose_control(body: str, start: int) -> tuple[int, str] | None:
+def _loose_control(spellings: list[str], start: int) -> tuple[int, str] | None:
     """(end, kind) of a control header at ``start`` that isn't valid JSON."""
-    m = _LOOSE_CONTROL.match(body, start)
-    kind = _KIND.search(m.group(0)) if m is not None else None
-    if m is None or kind is None or kind.group(1) not in CONTROL_KINDS:
-        return None
-    return m.end(), kind.group(1)
+    for text in spellings:
+        if m := _LOOSE_CONTROL.match(text, start):
+            kind = _KIND.search(m.group(0))
+            if kind is not None and kind.group(1) in CONTROL_KINDS:
+                return m.end(), kind.group(1)
+        if m := _ANY_SIGNAL.match(text, start):
+            return m.end(), NEED_HISTORY
+    return None
 
 
 def _may_become_control(tail: str) -> bool:
     """``tail``, from a "{" to the end of the text, is the beginning of a control header."""
+    return any(_arriving(t) for t in _spellings(tail.rstrip("\\")))
+
+
+def _arriving(tail: str) -> bool:
+    if _SIGNAL_ARRIVING.fullmatch(tail):
+        return True
     m = _ARRIVING.fullmatch(tail)
     if m is None:
         return False
@@ -213,7 +243,7 @@ def _may_become_control(tail: str) -> bool:
 def mentions_control(text: str) -> bool:
     """``text`` (a chat message, a request) holds something like a control header, so the reply
     may quote it."""
-    return "{" in text and _KIND.search(text) is not None
+    return "{" in text and any(_KIND.search(t) for t in _spellings(text))
 
 
 def split_control(body: str, *, quoted: bool = False) -> tuple[list[str], str, int | None]:
@@ -225,19 +255,21 @@ def split_control(body: str, *, quoted: bool = False) -> tuple[list[str], str, i
     out = ""
     verdict_at: int | None = None
     pos = search = 0
+    spellings = _spellings(body)
     while (start := body.find("{", search)) >= 0:
         end, kind = -1, ""
         try:
             obj, stop = _DECODER.raw_decode(body, start)
         except json.JSONDecodeError:
-            if (loose := _loose_control(body, start)) is not None:
+            if (loose := _loose_control(spellings, start)) is not None:
                 end, kind = loose
             elif len(body[start:].strip()) > 1 and _may_become_control(body[start:]):
                 return kinds, (out + body[pos:start]).strip(), verdict_at
             stop = start + 1
         else:
             if _is_control(obj):
-                end, kind = stop, str(obj["kind"])
+                end = stop
+                kind = next(str(v).lower() for k, v in obj.items() if k.lower() == "kind")
         if end < 0:
             search = stop  # past a whole object: what is nested in a user's JSON stays
             continue
