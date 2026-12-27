@@ -466,7 +466,7 @@ async def test_selector_previous_verdict_note_is_sanitised(db, clock):
     )  # fmt: skip
     sel = FakeLLM([selector_reply(intent="question", ids=("1",))])
     p = make(db, clock, sel, FakeLLM([answer_reply("ok")]), selector_skip_messages=1)
-    await p.run(req("why?", reply_to_bot_message_id=778), Rec())
+    await p.run(req("judge it again", reply_to_bot_message_id=778), Rec())
     payload = sel.calls[0]["messages"][1]["content"]
     assert '"previous_verdict"' in payload
     _no_smuggling(payload)

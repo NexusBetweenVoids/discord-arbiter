@@ -23,7 +23,7 @@ from arbiter.bot import ArbiterBot, supervise
 from arbiter.config import Settings
 from arbiter.db import Database, DatabaseCorrupt, classify_sqlite_error
 from arbiter.limits import LimitConfig, Limiter
-from arbiter.llm import DeadlineExceeded, LLMClient, LLMError, auto_deadline
+from arbiter.llm import CALL_DEADLINE_CAP, DeadlineExceeded, LLMClient, LLMError, auto_deadline
 from arbiter.lockfile import InstanceLock
 from arbiter.pipeline import CLARIFY_MAX_PENDING, ClarifyRegistry, KeyedLocks
 from arbiter.resilience import (
@@ -927,7 +927,8 @@ async def test_r4_openrouter_params_only_for_openrouter_endpoints(monkeypatch, t
     for c in (b.fallback_llm, b.selector_llm):
         assert c._extra_body() is None  # no provider object, no reasoning
         assert c._extra_body(reasoning_off=True) is None
-    assert b.fallback_llm.deadline_for(1200, reasoning_off=True) == 180  # can't turn it off
+    # Reasoning can't be turned off there: 180 s, capped to fit in the summon's own limit.
+    assert b.fallback_llm.deadline_for(1200, reasoning_off=True) == CALL_DEADLINE_CAP
     for c in (b.arbiter_llm, b.selector_llm, b.fallback_llm):
         await c.aclose()
     # Explicit fallback reasoning is sent even to a non-OpenRouter endpoint.

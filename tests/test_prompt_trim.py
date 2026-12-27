@@ -66,7 +66,7 @@ def test_clarify_prompt_asks_for_only_a_short_question():
     auto = " ".join(prompts.arbiter_system("auto").split())
     assert 'then ONLY "🤔 " and one short question (under 60 characters)' in auto
     assert "Never describe the chat or what you found" in auto
-    assert '"🤔 What should I rule on?"' in auto
+    assert '"🤔 What do you want to know?"' in auto
     # a clarify turn on the skip path still owes its ids / aliases trailer
     assert "then nothing except a requested trailer" in auto
 

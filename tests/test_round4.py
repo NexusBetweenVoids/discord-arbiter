@@ -67,7 +67,7 @@ async def test_follow_up_never_cached_in_skip_path(db, clock):
     v = await p.run(req(), Rec())
     await db.set_verdict_message(v.verdict_id, 4243)
     r = await p.run(req("why?", reply_to_bot_message_id=4243), Rec())
-    assert r.kind == "answer" and r.text == "⚖️ Kim wins — she cited a source."
+    assert r.kind == "answer" and r.text == "Kim wins — she cited a source."  # no ⚖️
     assert await _verdict_count(db) == 1
 
 
@@ -89,7 +89,7 @@ async def test_clarified_continuation_never_cached(db, clock):
     arb = FakeLLM([verdict_reply(), verdict_reply(text="⚖️ Kim wins — fresh look.")])
     p = make(db, clock, arbiter=arb)
     await p.run(req(), Rec())
-    r = await p.run(req("x — clarification: the pizza thing", clarified=True), Rec())
+    r = await p.run(req("settle it — clarification: the pizza thing", clarified=True), Rec())
     assert r.kind == "verdict" and ALREADY_RULED.strip() not in r.text
 
 
@@ -213,15 +213,14 @@ async def test_selector_summary_intent_uses_latest_conversation(db, clock):
     msgs, _morning = await _seed_with_morning(db)
     sel = FakeLLM([_sel(["1", "2"], intent="summary")])
     arb = FakeLLM([answer_reply("GPU, LAN and Elden Ring.")])
-    r = await make(db, clock, sel, arb).run(req("what did I miss?"), Rec())
+    r = await make(db, clock, sel, arb).run(req("who won?"), Rec())
     assert MORNING not in arb.calls[0]["messages"][1]["content"]
     assert set(r.selected_ids) == {m.id for m in msgs}
 
 
 async def test_summary_with_topic_searches_full_window(db, clock):
-    _msgs, morning = await _seed_with_morning(db)
-    sel = FakeLLM([_sel(["1", "2", "3"], intent="summary")])  # morning ids are 1..150
+    msgs, morning = await _seed_with_morning(db)
     arb = FakeLLM([answer_reply("Commute: all agreed it was bad.")])
-    r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="commute"), Rec())
-    assert MORNING in sel.calls[0]["messages"][1]["content"]  # selector saw the morning
-    assert set(r.selected_ids) == {m.id for m in morning[:3]}
+    r = await make(db, clock, arbiter=arb).run(req("", mode="summary", topic="commute"), Rec())
+    assert MORNING in arb.calls[0]["messages"][1]["content"]  # beyond the latest conversation
+    assert set(r.selected_ids) == {m.id for m in [*morning, *msgs]}

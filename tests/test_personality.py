@@ -210,7 +210,8 @@ def test_split_cacheable_separates_personality_fragment():
 # ---------------------------------------------------------------- pipeline composition
 def _old_system(mode: str, *, skip: bool, cfg_reason: bool = False, cfg_links: bool = False):
     """The arbiter system prompt exactly as it was built before personalities existed."""
-    s = prompts.arbiter_system(mode, want_ids=skip, alias_duties=skip)
+    history = True if mode in ("auto", "question") else None
+    s = prompts.arbiter_system(mode, want_ids=skip, alias_duties=skip, history=history)
     if cfg_links and mode in ("auto", "verdict"):
         s += "\n\n" + evidence.KEY_PROMPT
     if cfg_reason and mode in ("auto", "verdict"):
@@ -349,12 +350,12 @@ async def test_switch_invalidates_cached_verdicts(db, clock):
     p = make(db, clock, arbiter=arb)
     await p.run(req(), Rec())
     clock.advance(60)
-    r = await p.run(req("now who?"), Rec())
+    r = await p.run(req("who won?"), Rec())
     assert r.kind == "cached" and WINK in r.text  # same personality: cache as before
     clock.advance(60)
     await personality.set_(db, GUILD, "neutral", now=clock())
     clock.advance(1)
-    r = await p.run(req("now who?"), Rec())
+    r = await p.run(req("who won?"), Rec())
     assert r.kind == "verdict" and r.text.startswith("⚖️ Kim wins")
     assert len(arb.calls) == 3
 

@@ -156,7 +156,7 @@ async def test_selector_http_error_reason_logged_then_fallback(db, clock, caplog
     err = LLMError("⚠️ AI provider error, try again", cause=Upstream("bad gateway"))
     sel = FakeLLM([err, err])
     arb = FakeLLM([answer_reply("It's about GPUs.")])
-    r = await make(db, clock, sel, arb).run(req("what's going on?"), Rec())
+    r = await make(db, clock, sel, arb).run(req("who's right?"), Rec())
     assert r.kind == "answer" and len(sel.calls) == 2
     warn = [x.getMessage() for x in caplog.records if x.levelname == "WARNING"]
     assert any("HTTP 502" in w and "falling back" in w for w in warn)
@@ -192,18 +192,18 @@ async def test_summary_covers_every_topic_in_long_window(db, clock, text, mode):
     assert sel.calls == [] and _sees_all_topics(arb.calls[0])
     assert "cover ALL the" in arb.calls[0]["messages"][0]["content"]
     assert len(r.selected_ids) == len(lf.data()["messages"])
-    assert r.text.count("\n") <= 4 and len(r.text) <= 600
+    # A long chat (~330 messages) gets more room than a short one: up to 12 lines, code-enforced.
+    assert "max 12 lines" in arb.calls[0]["messages"][1]["content"]
+    assert r.text.count("\n") == 5 and len(r.text) <= 1700
 
 
-async def test_tldr_may_name_several_topics_but_stays_one_line(db, clock):
+async def test_tldr_of_a_long_chat_may_take_a_few_lines(db, clock):
     await lf.seed(db)
-    arb = FakeLLM([answer_reply("📝 " + MULTI.replace("\n", " | "))])
+    arb = FakeLLM([answer_reply("📝 " + MULTI)])
     r = await make(db, clock, FakeLLM(), arb).run(req("tldr"), Rec())
-    assert (
-        _sees_all_topics(arb.calls[0])
-        and "2–3 main topics" in arb.calls[0]["messages"][0]["content"]
-    )
-    assert "\n" not in r.text and len(r.text) <= 200
+    assert _sees_all_topics(arb.calls[0])
+    assert "max 6 lines" in arb.calls[0]["messages"][1]["content"]
+    assert r.text.count("\n") == 5 and len(r.text) <= 1000
 
 
 async def test_selector_summary_intent_uses_whole_window(db, clock):
@@ -211,19 +211,23 @@ async def test_selector_summary_intent_uses_whole_window(db, clock):
     lan = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "lan"]
     sel = FakeLLM([_sel(lan, intent="summary")])
     arb = FakeLLM([answer_reply(MULTI)])
-    r = await make(db, clock, sel, arb).run(req("what did I miss?"), Rec())
+    r = await make(db, clock, sel, arb).run(req("who won?"), Rec())
     assert len(sel.calls) == 1 and _sees_all_topics(arb.calls[0])
     assert len(r.selected_ids) == len(msgs)
 
 
-async def test_summary_with_topic_still_uses_selector(db, clock):
+async def test_summary_with_topic_is_narrowed_by_the_arbiter(db, clock):
     msgs = await lf.seed(db)
-    lan = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "lan"]
-    sel = FakeLLM([_sel(lan, intent="summary")])
+    sel = FakeLLM()  # up to SUMMARY_MAX_TOKENS would be too much for its short timeout
     arb = FakeLLM([answer_reply("LAN: hall booked Sat 10–midnight.")])
     r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="LAN venue"), Rec())
-    assert len(sel.calls) == 1 and not _sees_all_topics(arb.calls[0])
-    assert set(r.selected_ids) == {m.id for m in msgs if lf.tags()[m.id] == "lan"}
+    assert sel.calls == [] and '"topic": "LAN venue"' in _user(arb)
+    assert "With a topic, cover only that" in arb.calls[0]["messages"][0]["content"]
+    assert len(r.selected_ids) == len(msgs)
+
+
+def _user(arb) -> str:
+    return arb.calls[0]["messages"][1]["content"]
 
 
 # ---------------------------------------------------------------- 4. recall routing
@@ -233,7 +237,7 @@ from arbiter.pipeline import recall_hint  # noqa: E402
 from .conftest import NOW, msg  # noqa: E402
 
 FIRST_Q = lf.data()["summons"][1]  # "when did someone first suggest a location for the LAN?"
-PLAN = '{"keywords":["lan","location"],"phrases":[],"authors":[]}'
+PLAN = '{"keywords":["lan","location"],"phrases":[],"authors":[],"about_chat":true}'
 
 
 @pytest.mark.parametrize(
@@ -314,7 +318,7 @@ async def test_selector_recall_intent_on_long_window(db, clock):
     await _seed_with_old_lan(db)
     sel = FakeLLM([_sel([], intent="recall"), PLAN])
     arb = FakeLLM([answer_reply("12 Oct 2025 — Dex first suggested his uncle's barn.")])
-    r = await make(db, clock, sel, arb).run(req(FIRST_Q), Rec())
+    r = await make(db, clock, sel, arb).run(req("who won the LAN location debate?"), Rec())
     assert r.kind == "answer" and len(sel.calls) == 2
 
 

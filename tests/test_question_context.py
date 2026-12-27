@@ -1,4 +1,6 @@
-"""Question summons must never send the arbiter thousands of messages.
+"""The optional question caps (QUESTION_*, off by default since 2026-12): with the values used
+until then, a question must never send the arbiter thousands of messages. The default, a
+question with the whole window, is covered by tests/test_question_first.py.
 
 Regression for the owner report (2026-11-30): "@Arbiter what's the capital of France?" in a
 busy channel was answered with the most recent ~10k tokens (≈1,000+ short messages) of chat,
@@ -21,6 +23,8 @@ from arbiter.window import question_scope
 from .conftest import CHAN_A, GUILD, NOW, msg
 from .fakes.llm import FakeLLM
 
+# The caps from before 2026-12; setting them must bring the old behaviour back.
+CAPS = {"question_max_msgs": 100, "question_max_tokens": 8000, "question_tone_msgs": 10}
 BUSY = 3000  # short messages in the last 24 h: a busy friend server
 
 
@@ -70,7 +74,7 @@ def sent_messages(arb: FakeLLM) -> list[str]:
 
 
 def make(db, clock, sel: FakeLLM, arb: FakeLLM, **cfg) -> Pipeline:
-    return Pipeline(db, PipelineConfig(**cfg), selector=sel, arbiter=arb, clock=clock)
+    return Pipeline(db, PipelineConfig(**{**CAPS, **cfg}), selector=sel, arbiter=arb, clock=clock)
 
 
 def req(text: str, **kw) -> SummonRequest:
@@ -110,7 +114,7 @@ async def test_conversation_question_gets_a_bounded_recent_slice(db, clock):
     ev, _ = await run(make(db, clock, sel, arb), req("what did Kim say earlier?"))
     sent = sent_messages(arb)
     assert 0 < len(sent) <= 100
-    assert ev.scope == "chat" and ev.context_msgs == len(sent)
+    assert ev.scope == "capped" and ev.context_msgs == len(sent)
     # the newest messages, not a random subset
     assert sent[-1].endswith(f"lol {BUSY - 1}")
 
@@ -118,42 +122,48 @@ async def test_conversation_question_gets_a_bounded_recent_slice(db, clock):
 async def test_question_caps_are_configurable(db, clock):
     await seed_busy(db)
     arb = FakeLLM([answer("Kim said lol.")])
-    p = make(db, clock, FakeLLM(), arb, question_max_msgs=30, question_tone_msgs=0)
+    p = make(db, clock, FakeLLM(), arb, question_max_msgs=30)
     ev, _ = await run(p, req("what did Kim say earlier?"))
     assert len(sent_messages(arb)) == 30 and ev.context_msgs == 30
     arb2 = FakeLLM([answer()])
-    p2 = make(db, clock, FakeLLM(), arb2, question_tone_msgs=0)
+    p2 = make(db, clock, FakeLLM(), arb2, question_tone_msgs=3)
     await run(p2, req("what's the capital of France?"))
-    assert sent_messages(arb2) == []
+    assert len(sent_messages(arb2)) == 3
+    arb3 = FakeLLM([answer()])  # 0 = no messages, as in older images
+    p3 = make(db, clock, FakeLLM(), arb3, question_tone_msgs=0)
+    await run(p3, req("what's the capital of France?"))
+    assert sent_messages(arb3) == []
 
 
 async def test_selector_question_with_a_huge_range_is_capped(db, clock):
-    """No heuristic match (bare mention): the selector decides it's a question and names
+    """The words ask for a ruling, but the selector decides it's a question and names
     everything; the arbiter still gets at most QUESTION_MAX_MSGS."""
     await seed_busy(db)
     sel = FakeLLM([selector("question", ("1-3000",))])
     arb = FakeLLM([answer("Yes.")])
-    ev, _ = await run(make(db, clock, sel, arb), req(""))
+    ev, _ = await run(make(db, clock, sel, arb), req("who's right?"))
     sent = sent_messages(arb)
     assert 0 < len(sent) <= 100
     assert ev.scope == "selector-question" and ev.path == "selector"
 
 
-async def test_selector_question_without_ids_gets_the_tone_slice(db, clock):
+async def test_selector_question_without_ids_is_capped(db, clock):
     await seed_busy(db)
     sel = FakeLLM([selector("question", ())])
     arb = FakeLLM([answer("Yes.")])
-    ev, _ = await run(make(db, clock, sel, arb), req(""))
-    assert len(sent_messages(arb)) <= 20 and ev.scope == "selector-question"
+    ev, _ = await run(make(db, clock, sel, arb), req("who's right?"))
+    assert 0 < len(sent_messages(arb)) <= 100 and ev.scope == "selector-question"
 
 
-async def test_selector_failure_fallback_is_bounded_by_messages_too(db, clock):
-    """Before: the fallback was the newest 10k tokens, ~1,000 short messages."""
+async def test_selector_failure_falls_back_to_the_window_ceiling(db, clock):
+    """A ruling whose selector call failed: the arbiter finds the dispute itself in the whole
+    window, never more than MAX_CONTEXT_TOKENS (a slice could miss the dispute)."""
     await seed_busy(db)
     sel = FakeLLM([LLMError("down"), LLMError("down")])
     arb = FakeLLM([answer("⚖️ Nobody wins.")])
-    ev, _ = await run(make(db, clock, sel, arb), req("who's right?"))
-    assert len(sent_messages(arb)) <= 100 and ev.scope == "fallback"
+    p = make(db, clock, sel, arb, max_context_tokens=4000)
+    ev, _ = await run(p, req("who's right?"))
+    assert 100 < len(sent_messages(arb)) <= 4000 // 7 and ev.scope == "fallback"
 
 
 async def test_verdict_keeps_the_selection_under_the_token_ceiling(db, clock):
@@ -172,7 +182,7 @@ async def test_small_channel_question_behaves_as_before(db, clock):
     await seed_busy(db, 40)
     arb = FakeLLM([answer("Kim said lol.")])
     ev, _ = await run(make(db, clock, FakeLLM(), arb), req("what did Kim say?"))
-    assert len(sent_messages(arb)) == 40 and ev.scope == "chat"
+    assert len(sent_messages(arb)) == 40 and ev.scope == "window"
 
 
 # ---------------------------------------------------------------- the classifier
@@ -281,12 +291,14 @@ async def test_weather_question_after_a_large_backfill(db, clock):
 
 
 async def test_chat_question_is_answered_not_ruled(db, clock):
-    """A chat question skips the selector, so it must not turn into a verdict on a slice."""
+    """A chat question must not turn into a verdict, even when the arbiter returns one."""
     await seed_busy(db)
     arb = FakeLLM([json.dumps({"kind": "verdict", "winner": "Kim"}) + "\n⚖️ Kim wins."])
-    p = make(db, clock, FakeLLM(), arb)
+    # The chat-blind check says the request asks for no ruling: answered instead.
+    arb.responses.append(answer("Kim said lol."))
+    p = make(db, clock, FakeLLM(['{"ruling": false}']), arb)
     r = await p.run(req("what did Kim say earlier?"), Rec())
-    assert r.kind == "answer" and r.verdict_id is None
+    assert r.kind == "answer" and r.verdict_id is None and r.text == "Kim said lol."
     assert "Answer the summoner's question" in arb.calls[-1]["messages"][0]["content"]
 
 

@@ -95,8 +95,8 @@ def test_anthropic_defaults(monkeypatch, tmp_path):
     _env(monkeypatch, tmp_path, LLM_PROVIDER="anthropic", ANTHROPIC_API_KEY=SECRET, LLM_MODEL="")
     s = Settings()  # type: ignore[call-arg]
     assert s.llm_provider == "anthropic" and s.llm_api_key is None
-    assert s.llm_model == DEFAULT_ANTHROPIC_MODEL == "claude-opus-5-5"
-    assert s.effective_selector_model == "claude-opus-5-5"
+    assert s.llm_model == DEFAULT_ANTHROPIC_MODEL == "claude-opus-5-6"
+    assert s.effective_selector_model == "claude-opus-5-6"
     assert SECRET not in repr(s) and SECRET not in str(s.model_dump())
     monkeypatch.setenv("SELECTOR_MODEL", "claude-haiku-5-5")
     monkeypatch.setenv("LLM_EFFORT", "Medium")
@@ -165,7 +165,7 @@ async def test_bot_builds_anthropic_clients(monkeypatch, tmp_path):
         assert isinstance(arb, AnthropicClient) and isinstance(sel, AnthropicClient)
         assert isinstance(fb, AnthropicClient)
         assert (arb.model, sel.model, fb.model) == (
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-haiku-5-5",
             "claude-sonnet-5-5",
         )
@@ -205,7 +205,15 @@ def msgs(system: str = SYSTEM, user: str = "data") -> list[dict[str, str]]:
 
 
 @pytest.mark.parametrize(
-    "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]
+    "model",
+    [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+    ],
 )
 def test_request_opus_sonnet_and_fable_use_server_side_fallback(model):
     beta, kw = build_request(model, msgs(), max_tokens=1200, effort="low")
@@ -229,7 +237,15 @@ def test_request_without_server_side_fallback(model):
 
 
 @pytest.mark.parametrize(
-    "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+    "model",
+    [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+    ],
 )
 def test_request_never_sends_sampling_thinking_or_prefill(model):
     _, kw = build_request(model, msgs(), max_tokens=400, effort="low")
@@ -574,6 +590,12 @@ async def test_breaker_opens_on_repeated_provider_failures():
 # ---------------------------------------------------------------- cost
 def test_price_table():
     assert set(PRICES) == {
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        # targets of the server-side refusal fallback
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
@@ -586,8 +608,13 @@ def test_price_table():
         cache_creation_input_tokens=1_000_000,
         output_tokens=1_000_000,
     )
-    assert usage_cost("claude-opus-5-5", u) == pytest.approx(4 + 0.20 + 5 + 20)
-    assert usage_cost("claude-sonnet-5-5", u) == pytest.approx(2 + 0.10 + 2.5 + 10)
+    for opus in ("claude-opus-5-6", "claude-opus-5-5"):
+        assert usage_cost(opus, u) == pytest.approx(4 + 0.20 + 5 + 20)
+    for sonnet in ("claude-sonnet-5-6", "claude-sonnet-5-5"):
+        assert usage_cost(sonnet, u) == pytest.approx(2 + 0.10 + 2.5 + 10)
+    for old_opus in ("claude-opus-5", "claude-opus-4-8"):
+        assert usage_cost(old_opus, u) == pytest.approx(5 + 0.50 + 6.25 + 25)
+    assert usage_cost("claude-sonnet-5", u) == pytest.approx(2 + 0.20 + 2.5 + 10)
     # Fable: cache reads 0.025x input, cache writes 1.25x input, no long-context card.
     assert usage_cost("claude-fable-5-2", u) == pytest.approx(8 + 0.20 + 10 + 40)
     assert usage_cost("claude-fable-5-1", u) == pytest.approx(10 + 0.25 + 12.5 + 50)
@@ -774,3 +801,16 @@ def test_ignored_openrouter_settings_are_named_at_start(monkeypatch, tmp_path, c
         build_clients(Settings())  # type: ignore[call-arg]
     assert "ignores SELECTOR_API_KEY, LLM_FALLBACK_BASE_URL" in caplog.text
     assert "sk-or-secret-value" not in caplog.text and SECRET not in caplog.text
+
+
+def test_a_refused_opus_5_6_call_stays_priced_after_its_fallback():
+    """usage.iterations of a declined claude-opus-5-6 attempt served by a permitted fallback."""
+    for target in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"):
+        attempts = [
+            SimpleNamespace(type="message", model="claude-opus-5-6", input_tokens=1000),
+            SimpleNamespace(
+                type="fallback_message", model=target, input_tokens=1000, output_tokens=100
+            ),
+        ]
+        cost = usage_cost("claude-opus-5-6", SimpleNamespace(iterations=attempts))
+        assert cost is not None and cost > 0.004

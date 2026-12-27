@@ -48,11 +48,12 @@ one that has the setting, and no data migration.
 1. Create an API key in the Anthropic Console (Settings → API keys).
 2. In Dockhand (environment "home", stack `discord-arbiter`) add `ANTHROPIC_API_KEY` as a
    **secret** stack variable. Don't paste it anywhere else.
-3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-5`; or `claude-sonnet-5-5` /
-   `claude-haiku-5-5`, or `claude-fable-5-2` at $8 / $40 per M tokens, which needs 30-day data
-   retention on the account; empty = `claude-opus-5-5`). Clear `SELECTOR_MODEL` and
+3. Set `LLM_PROVIDER=anthropic` and `LLM_MODEL` (`claude-opus-5-6`; or `claude-sonnet-5-6` /
+   `claude-haiku-5-5`, or `claude-fable-5-2` at $8 / $40 per M tokens; empty =
+   `claude-opus-5-6`). Opus 5.6 and Fable need 30-day data retention on the account: with zero
+   data retention every call is a 400, so use `claude-opus-5-5` there. Clear `SELECTOR_MODEL` and
    `LLM_FALLBACK_MODEL` if they hold OpenRouter ids (`vendor/model`), or set them to Claude
-   models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-5`):
+   models (e.g. `SELECTOR_MODEL=claude-haiku-5-5`, `LLM_FALLBACK_MODEL=claude-sonnet-5-6`):
    an OpenRouter-style id with `anthropic` stops the bot with exit 2. Optional: `LLM_EFFORT`
    (`low` default; `medium` = better, slower), `SELECTOR_EFFORT`.
 4. Deploy. The start line logs `provider anthropic; model claude-…`; `/version` shows the
@@ -78,6 +79,19 @@ is still set, and Deploy. `ANTHROPIC_API_KEY` can stay (unused) or be deleted.
      old image misbehaves, [restore](#restore-from-a-backup) the `pre-migrate-…` snapshot
      (gap-fill re-imports the messages posted since then on the next start) and then deploy the old tag.
 3. Verify as in [Deploy](#deploy-or-redeploy) step 4.
+
+### Rolling back below the question-first release (2026-12-27)
+
+No migration, so step 2 doesn't apply. Together with `ARBITER_TAG`:
+
+1. Set `LLM_MODEL=claude-opus-5-5`. The older image has no price and no refusal fallback for
+   `claude-opus-5-6` (it would work, with `price unknown`), and its own default is Opus 5.5.
+2. Restore the previous `compose.yaml` (from Git at the old tag's commit) to get the old
+   behaviour exactly. If you keep the new file the old image still starts and answers, but
+   questions get the whole window through an extra selector call; to avoid that set
+   `QUESTION_MAX_MSGS=100`, `QUESTION_MAX_TOKENS=8000`, `QUESTION_TONE_MSGS=10` and
+   `SUMMARY_GAP_MINUTES=45`. Never set the `QUESTION_*` values to `0`: that is "no messages".
+3. When rolling forward again, remove those four values and set `LLM_MODEL` back.
 
 ## Restore from a backup
 
@@ -165,10 +179,13 @@ turned on/off *in the thread itself* while rolled back would follow its parent a
   [README](../README.md#arbiter-status). Health is in the logs below (it is no longer in
   `/arbiter status`): grep for `circuit`, `Database write failed`, `backup` and `WARNING`.
 - **Big or slow answers:** the `summon …` line has `scope=` (why the chat context has its size:
-  `general`, `chat`, `window`, `selector-question`, `fallback`) and `context_msgs=` (messages sent
-  to the arbiter). A plain question should show `scope=general` and a small `context_msgs`;
-  tune `QUESTION_TONE_MSGS`, `QUESTION_MAX_MSGS`, `QUESTION_MAX_TOKENS`, and `MAX_CONTEXT_TOKENS`
-  for verdicts/summaries ([README](../README.md#context-and-pipeline)).
+  `window`, `history`, `selector-question`, `fallback`, `capped`, `general`) and `context_msgs=`
+  (messages sent to the arbiter). A question normally shows `scope=window llm_calls=1` with the
+  whole window; `scope=history llm_calls=3` means the answer was not in it and older history was
+  searched. To make questions smaller again set `QUESTION_MAX_MSGS=100`,
+  `QUESTION_MAX_TOKENS=8000`, `QUESTION_TONE_MSGS=10` (the caps before 2026-12-27), or lower
+  `MAX_CONTEXT_TOKENS`. Slow long summaries: lower `SUMMARY_MAX_TOKENS`
+  ([README](../README.md#context-and-pipeline)). Values set in Dockhand override new defaults.
 - **Logs:** `docker logs --since 1h discord-arbiter`, or only problems:
   `docker logs --since 24h discord-arbiter 2>&1 | grep -E ' (WARNING|ERROR) '`.
   With `LOG_FORMAT=json`: `docker logs discord-arbiter 2>&1 | jq -c 'select(.level!="INFO")'`.
@@ -176,6 +193,41 @@ turned on/off *in the thread itself* while rolled back would follow its parent a
 - **Health:** `docker inspect --format '{{.State.Health.Status}}' discord-arbiter`. Unhealthy
   means the heartbeat is older than 3 minutes (not connected to Discord). Backups never affect
   health.
+
+## Live eval run
+
+Compares the previous code with this one, and Opus 5.5 with 5.6, on the labelled cases in
+`evals/` (invented chats only). It makes paid API calls: about 47 cases × 3 repeats × 3 runs.
+The Docker host needs neither `uv` nor Python. From a checkout, with the older commit in `OLD`:
+
+```sh
+OLD=origin/main
+CTX=$(mktemp -d) && mkdir "$CTX/new" "$CTX/old"
+git archive HEAD | tar x -C "$CTX/new"
+git archive "$OLD" | tar x -C "$CTX/old"
+rm -r "$CTX/old/evals" && cp -r "$CTX/new/evals" "$CTX/old/evals"
+tar c -C "$CTX" . | docker build -t arbiter-evals -f new/evals/live.Dockerfile -
+```
+
+(Build on another host by piping the `tar` through `ssh <host> docker build …`.) On that host,
+with `ANTHROPIC_API_KEY` already in the shell's environment:
+
+```sh
+mkdir -p ~/arbiter-evals && docker run --rm --name arbiter-evals \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -e ANTHROPIC_API_KEY -v ~/arbiter-evals:/out arbiter-evals
+docker rmi arbiter-evals
+```
+
+`-e ANTHROPIC_API_KEY` without a value passes the variable on without putting the key in the
+command line or shell history; nothing in the container prints it. While the container runs, the
+key is visible to anyone who may run `docker inspect` there; `--rm` removes it afterwards. The
+run starts with one tiny call per model and stops (exit 3) with the reason when that fails, e.g.
+the 400 for missing 30-day data retention. Only that check: append
+`sh -c 'cd /new && .venv/bin/python -m evals.run --preflight --model claude-opus-5-6'`. A subset:
+append `sh /new/evals/live.sh -k 'look_back|ruling'`; fewer repeats: `-e REPEAT=1`. The largest
+summary (~120k estimated tokens, left out by default) alone: `sh /new/evals/live.sh -k near_cap`. Results:
+`comparison.txt`, `old.json` and `new.<model>.json` in `~/arbiter-evals`.
 
 ## Feature switches
 

@@ -1,5 +1,5 @@
 """Reaction summon: reacting with ⚖️ on a message in a watched channel summons a judgement
-anchored at that message — exactly like replying to it with a bare ``@Arbiter``.
+anchored at that message — exactly like replying to it with ``@Arbiter who's right?``.
 
 * Off unless ``REACTION_SUMMON=true``; the emoji is ``REACTION_SUMMON_EMOJI`` (default ⚖️).
   When on, the bot subscribes to the (non-privileged) **Guild Message Reactions** intent.
@@ -151,8 +151,9 @@ class ReactionSummoner:
             user_id=member.id,
             user_name=getattr(member, "display_name", None) or member.name,
             text="",
-            # Same as replying to the message with a bare @Arbiter: the reacted message is
-            # the anchor (both lookups are channel-scoped).
+            ruling=True,  # ⚖️ asks for a ruling; a bare mention doesn't
+            # Same as replying to the message with a mention: the reacted message is the
+            # anchor (both lookups are channel-scoped).
             reply_to_id=message.id,
             reply_to_bot_message_id=message.id,
             history_restricted=restricted,

@@ -234,3 +234,17 @@ async def test_reactor_without_read_history_sees_only_the_reacted_message(rbot):
     assert await rbot.reaction_summoner.handle(payload(m, user=5))
     seen = "\n".join(c["messages"][1]["content"] for c in rbot.pipeline.arbiter.calls)
     assert m.content in seen and other.content not in seen
+
+
+async def test_answering_the_question_after_a_reaction_still_asks_for_a_ruling(rbot):
+    """⚖️ has no text: the clarifying question must not lose that a ruling was asked for."""
+    rbot.pipeline.arbiter.responses += [verdict("🤔 Which argument?", kind="clarify"), verdict()]
+    m = rbot.ch.add("pineapple on pizza is objectively wrong", author=2)
+    assert await rbot.reaction_summoner.handle(payload(m, user=5))
+    asked = m.replies[0].id
+    pending = rbot.pipeline.clarify.peek(CHAN_A, 5, asked)
+    assert pending is not None
+    reply = FakeMessage("the pizza one", author=5, reply_to=asked)
+    await rbot.on_message(reply)
+    assert reply.log[-1][1].startswith("⚖️ Kim wins")
+    assert rbot.pipeline.selector.calls == []  # known to be a ruling: no extra check

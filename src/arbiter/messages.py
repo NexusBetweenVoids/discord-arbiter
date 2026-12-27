@@ -93,12 +93,46 @@ RECALL_NOTHING = (
     "📭 I couldn't find anything about that in this channel's history — try other words."
 )
 
+# The recent messages don't hold it and older history was not searched (it doesn't read as a
+# question about this chat); RECALL_NOTHING is only for a search that found nothing.
+NOT_IN_RECENT = "📭 I can't find that in the recent messages here — try asking with more detail."
+SEARCH_TIMEOUT = (
+    "⚠️ That isn't in the recent messages here, and searching the older history took too long — "
+    "try again."
+)
+
 
 def nothing_to_summarise(hours: int) -> str:
     return f"📭 Nothing to summarise from the last {hours} h here — try again once people talk."
 
 
-CLARIFY_DEFAULT = "🤔 What should I rule on?"
+def nothing_in_period(label: str) -> str:
+    """``label``: "the last hour", "today" (arbiter.periods)."""
+    return f"📭 Nothing to summarise from {label} here — pick a longer period."
+
+
+def summary_cut(since: str) -> str:
+    """Appended (by code) to a tl;dr/summary whose period didn't fit in one AI call."""
+    return f"(Covers {since} onwards — the older part was too long to read in one go.)"
+
+
+def summary_span(start: str, end: str) -> str:
+    """Appended when the request named a time that wasn't understood."""
+    return f"(Covers {start} to {end}.)"
+
+
+# Appended when more than the longest period was asked for.
+SUMMARY_CLAMPED = "(Covers the last 7 days — the longest I can summarise.)"
+
+
+def summary_limited(start: str) -> str:
+    """Appended when a named period ("last weekend") began before the longest one."""
+    return f"(Covers {start} onwards — I can summarise at most the last 7 days.)"
+
+
+CLARIFY_DEFAULT = "🤔 What do you want to know?"
+# A ruling was asked for, but there is nothing to rule on.
+CLARIFY_RULING = "🤔 What should I rule on?"
 ALREADY_RULED = " (already ruled)"
 
 
@@ -280,12 +314,12 @@ def personality_set_ok(new: str, old: str) -> str:
 HELP = "\n".join(
     (
         (
-            "**Arbiter** settles arguments and answers questions from this channel's chat — "
-            "short answers, always a winner, never pings."
+            "**Arbiter** answers questions about this channel's chat (or anything else) and "
+            "settles arguments when you ask — short answers, never pings."
         ),
-        "• `@Arbiter who's right about pineapple pizza?` — a verdict on the current argument",
-        "• `/ask` — the same as a mention; reply to a verdict to follow up",
-        "• `/tldr` · `/summarize` — catch up (`-private` versions only you see)",
+        "• `@Arbiter what time did Kim say we're meeting?` — an answer, or `/ask`",
+        "• `@Arbiter who's right about pineapple pizza?` — a verdict, always with a winner",
+        "• `/tldr` · `/summarize` — catch up, up to 7 days back (`-private`: only you see it)",
         "• `/recall` — ask about old history, e.g. “when did we first talk about Elden Ring?”",
         "• `/appeal` — whoever the last verdict went against can appeal it once",
         "Works in channels someone with Manage Channels has set up with `/watch`.",
@@ -308,11 +342,11 @@ WELCOME = "\n".join(
     (
         (
             "👋 I'm Arbiter. I store the messages of channels an admin has `/watch`ed "
-            "(kept indefinitely) so I can settle arguments when asked."
+            "(kept indefinitely) so I can answer questions and settle arguments."
         ),
         (
-            "Summon me with @Arbiter (e.g. reply to a message with “@Arbiter who's right?”) or "
-            "`/ask who's right?` · `/tldr` · `/summarize` · `/recall what did we decide in May?` · "
+            "Summon me with @Arbiter (e.g. “@Arbiter what did Kim decide?” or “@Arbiter who's "
+            "right?”) or `/ask` · `/tldr` · `/summarize` · `/recall what did we decide in May?` · "
             "`/appeal`."
         ),
         (
@@ -346,6 +380,10 @@ def catalogue() -> dict[str, str]:
         "daily_cap": daily_cap(200, 200, 3 * 3600 + 12 * 60),
         "daily_cap_minutes": daily_cap(50, 50, 30),
         "nothing_to_summarise": nothing_to_summarise(24),
+        "nothing_in_period": nothing_in_period("the last hour"),
+        "summary_cut": summary_cut("Mon 24 Nov 14:02"),
+        "summary_limited": summary_limited("Mon 24 Nov 14:02"),
+        "summary_span": summary_span("Mon 24 Nov 14:02", "Mon 24 Nov 16:00"),
         "watch_started": watch_started("#general"),
         "already_watching": already_watching("#general"),
         "cant_post": cant_post("#general"),

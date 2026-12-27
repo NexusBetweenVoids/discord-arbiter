@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 
 from arbiter import messages as msg
-from arbiter import personality, welcome
+from arbiter import periods, personality, welcome
 from arbiter.aliases import format_alias_list
 from arbiter.limits import Ticket, refusal_reason
 from arbiter.output import NO_MENTIONS, one_line
@@ -251,6 +251,8 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
         if ticket is not None:
             await bot.run_interaction_summon(interaction, req, ticket, ephemeral=ephemeral)
 
+    period_choices = [app_commands.Choice(name=name, value=v) for v, name in periods.CHOICES]
+
     def base_req(interaction: discord.Interaction, text: str, mode: Any, topic: str | None):
         assert interaction.guild_id is not None  # noqa: S101
         assert interaction.channel_id is not None  # noqa: S101
@@ -290,20 +292,26 @@ def register(bot: ArbiterBot) -> None:  # noqa: C901 - one place for all command
             )
 
     for name, mode, eph, desc in (
-        ("tldr", "tldr", False, "One-line gist of the current discussion"),
-        ("tldr-private", "tldr", True, "One-line gist, only visible to you"),
-        ("summarize", "summary", False, "Short summary of the current discussion"),
-        ("summarize-private", "summary", True, "Short summary, only visible to you"),
+        ("tldr", "tldr", False, "Gist of the current discussion, or of a period you pick"),
+        ("tldr-private", "tldr", True, "Gist, only visible to you"),
+        ("summarize", "summary", False, "Summary of the discussion, or of a period you pick"),
+        ("summarize-private", "summary", True, "Summary, only visible to you"),
     ):
 
         def make(mode: str = mode, eph: bool = eph):
             @app_commands.guild_only()
-            @app_commands.describe(topic="Only cover this topic (optional)")
+            @app_commands.describe(
+                topic="Only cover this topic (optional)",
+                period="How far back to go (default: the current discussion)",
+            )
+            @app_commands.choices(period=period_choices)
             async def cmd(
                 interaction: discord.Interaction,
                 topic: app_commands.Range[str, 0, 200] | None = None,
+                period: app_commands.Choice[str] | None = None,
             ):
                 req = base_req(interaction, topic or "", mode, topic)
+                req.period = period.value if period is not None else None
                 await run_ai_command(interaction, req, ephemeral=eph)
 
             return cmd

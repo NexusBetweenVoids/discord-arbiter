@@ -4,12 +4,42 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 
 import discord
 
 from arbiter.prompts import strip_invisible
+from arbiter.reply_limits import (
+    ANSWER,
+    LIMITS_BY_KIND,
+    STATUS,
+    SUMMARY,
+    TLDR,
+    VERDICT,
+    Limits,
+    limits_for,
+)
 from arbiter.trailer import split_trailer
+
+# Reply caps live in arbiter.reply_limits; re-exported here with the filter that enforces them.
+__all__ = [
+    "ANSWER",
+    "APPEAL_ARGUMENT_CHARS",
+    "LIMITS_BY_KIND",
+    "NAME_CHARS",
+    "NO_MENTIONS",
+    "STATUS",
+    "SUMMARY",
+    "TLDR",
+    "VERDICT",
+    "Limits",
+    "extract_urls",
+    "filter_output",
+    "limits_for",
+    "one_line",
+    "public_user_text",
+    "strip_internal_ids",
+    "strip_scales",
+]
 
 # Nothing the bot sends may ping anyone.
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -46,29 +76,6 @@ _MULTISPACE = re.compile(r"[ \t]{2,}")
 _SAME_TIME_RANGE = re.compile(r"(?<![\d:])(\d{1,2}:\d{2})\s*[–—-]\s*\1(?![\d:])")
 # Status/clarify emojis are reserved for progress lines; a final answer never starts with them.
 _LEADING_STATUS = re.compile(r"^\s*(?:(?:🔍|🔎)\ufe0f?\s*)+")
-
-
-@dataclass(frozen=True, slots=True)
-class Limits:
-    max_lines: int
-    max_chars: int
-
-
-VERDICT = Limits(3, 450)
-ANSWER = Limits(3, 450)
-TLDR = Limits(1, 200)
-SUMMARY = Limits(5, 600)
-STATUS = Limits(1, 200)
-
-LIMITS_BY_KIND = {
-    "verdict": VERDICT,
-    "answer": ANSWER,
-    "clarify": STATUS,
-    "tldr": TLDR,
-    "summary": SUMMARY,
-    "recall": ANSWER,
-    "status": STATUS,
-}
 
 
 def extract_urls(texts: Iterable[str]) -> set[str]:
@@ -179,6 +186,15 @@ def strip_internal_ids(text: str, ids: set[str]) -> str:
     t = _SPACE_BEFORE_PUNCT.sub(r"\1", t)
     t = _MULTISPACE.sub(" ", t)
     return "\n".join(ln.strip() for ln in t.split("\n"))
+
+
+_SCALES = re.compile(r"(?m)^([\s>*_~`\-]*)(?:\u2696\ufe0f?\s*)+")
+
+
+def strip_scales(text: str) -> str:
+    """Drop ⚖️ at the start of any line, also inside markdown ("**⚖️ …**", "> ⚖️ …"): it marks
+    a verdict, so no other reply may look like one."""
+    return _SCALES.sub(r"\1", text)
 
 
 def one_line(text: str, max_chars: int = 200) -> str:

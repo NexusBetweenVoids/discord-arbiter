@@ -19,7 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # "DeepSeek V4.1 Flash 1017" is the 2026-10-17 snapshot served by DeepSeek as `deepseek-flash`.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 # LLM_PROVIDER=anthropic: the Anthropic Messages API directly (arbiter.anthropic_llm).
-DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-6"
 PROVIDERS = ("openrouter", "anthropic")
 DEFAULT_PROVIDER_PREFS = '{"data_collection": "deny"}'
 
@@ -67,7 +67,8 @@ class Settings(BaseSettings):
     llm_reasoning: str = "off"
     # --- round 12: resilience ---
     # Hard total seconds per LLM call (keep-alives don't extend it). 0/empty = automatic:
-    # 60 s with reasoning off, 180 s with reasoning on, more for large token budgets.
+    # 60 s with reasoning off, 180 s with it on, more for large token budgets, at most 110 s
+    # (arbiter.llm.CALL_DEADLINE_CAP).
     llm_deadline_seconds: float = 0
     # Optional fallback model for the arbiter call when the primary fails provider-side
     # (5xx/429/timeouts/unreachable — not 400/401/403). Empty = off. Base URL / key default to
@@ -98,20 +99,26 @@ class Settings(BaseSettings):
     # window is within both limits (<= 100 messages AND <= 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
-    # Question context caps (pipeline / window.question_scope). A question that refers to the
-    # conversation gets at most the newest QUESTION_MAX_MSGS messages / QUESTION_MAX_TOKENS
-    # tokens (also the cap when the selector classifies a mention as a question); a standalone
-    # question ("what's the capital of France?") only the newest QUESTION_TONE_MSGS (0 = none).
-    question_max_msgs: int = 100
-    question_max_tokens: int = 8000
-    question_tone_msgs: int = 10
+    # Extra caps on the context of a question. The defaults are larger than any window, so a
+    # question gets all of it (CONTEXT_WINDOW_HOURS / MAX_CONTEXT_TOKENS). QUESTION_MAX_MSGS /
+    # QUESTION_MAX_TOKENS keep only the newest messages; QUESTION_TONE_MSGS gives a question that
+    # looks standalone ("what's the capital of France?") just that many. 100 / 8000 / 10 = the
+    # caps used until 2026-12. Large numbers rather than "0 = off", because older images read 0
+    # as "no messages at all": the same values are safe when only the image is rolled back.
+    question_max_msgs: int = 100000
+    question_max_tokens: int = 1000000
+    question_tone_msgs: int = 100000
     verdict_cache_minutes: int = 10
     # Proposal (off by default): append a jump link to the single deciding message (picked by
     # the model by short id, built and validated by code) under each verdict.
     evidence_links: bool = False
     # tldr/summary cover the most recent conversation: back from the newest message to the
-    # first quiet gap longer than this (at least the last 30 messages, at most the window).
-    summary_gap_minutes: int = 45
+    # first quiet gap longer than this that nobody replied across (at least the last 30
+    # messages, at most the window). A `period` ("last 3 days") is covered whole.
+    summary_gap_minutes: int = 90
+    # Token ceiling (estimated, ~4 characters each) for the chat a tldr/summary reads. When a
+    # period holds more, the newest part is covered and the reply says from when.
+    summary_max_tokens: int = 120000
     # Reacting with this emoji on a message in a watched channel summons a judgement anchored
     # at that message (needs the non-privileged Guild Message Reactions intent, added only
     # when enabled).
@@ -202,6 +209,13 @@ class Settings(BaseSettings):
             raise ValueError("must be >= 0")
         return v
 
+    @field_validator("summary_max_tokens")
+    @classmethod
+    def _sane_summary_tokens(cls, v: int) -> int:
+        if v < 1000:
+            raise ValueError("SUMMARY_MAX_TOKENS must be >= 1000")
+        return v
+
     @field_validator("llm_breaker_window_seconds", "llm_breaker_cooldown_seconds")
     @classmethod
     def _positive_seconds(cls, v: float) -> float:
@@ -259,7 +273,7 @@ class Settings(BaseSettings):
                 if model and "/" in model:
                     raise ValueError(
                         f"{name} looks like an OpenRouter id; LLM_PROVIDER=anthropic needs an "
-                        "Anthropic model id such as claude-opus-5-5 (or leave LLM_MODEL empty)"
+                        "Anthropic model id such as claude-opus-5-6 (or leave LLM_MODEL empty)"
                     )
         else:
             if self.llm_api_key is None:
@@ -436,6 +450,26 @@ class Settings(BaseSettings):
             # OpenRouter usage accounting (usage.cost): strictly OpenRouter hosts only.
             "usage_accounting": is_openrouter(base_url),
         }
+
+    @property
+    def first_text_deadline(self) -> float | None:
+        """How long the arbiter's model may take to its first text before LLM_FALLBACK_MODEL gets
+        its turn. None without a fallback, or with an explicit LLM_DEADLINE_SECONDS."""
+        from arbiter.llm import FIRST_TEXT_SECONDS
+
+        return (
+            FIRST_TEXT_SECONDS
+            if self.llm_fallback_model and not self.llm_deadline_seconds
+            else None
+        )
+
+    @property
+    def summon_deadline(self) -> float:
+        """The limit of a whole summon: always above that of any one call."""
+        from arbiter.llm import SUMMON_MARGIN_SECONDS
+        from arbiter.pipeline import SUMMON_DEADLINE_SECONDS
+
+        return max(SUMMON_DEADLINE_SECONDS, self.llm_deadline_seconds + SUMMON_MARGIN_SECONDS)
 
     @property
     def selector_deadline(self) -> float:

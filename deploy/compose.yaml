@@ -29,7 +29,7 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://openrouter.ai/api/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      # empty = provider default (deepseek/deepseek-v4.1-flash-1017 | claude-opus-5-5)
+      # empty = provider default (deepseek/deepseek-v4.1-flash-1017 | claude-opus-5-6)
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_EFFORT: ${LLM_EFFORT:-low}
       SELECTOR_BASE_URL: ${SELECTOR_BASE_URL:-}
@@ -58,12 +58,15 @@ services:
       MAX_CONTEXT_TOKENS: ${MAX_CONTEXT_TOKENS:-30000}
       SELECTOR_SKIP_MESSAGES: ${SELECTOR_SKIP_MESSAGES:-100}
       SELECTOR_SKIP_TOKENS: ${SELECTOR_SKIP_TOKENS:-10000}
-      QUESTION_MAX_MSGS: ${QUESTION_MAX_MSGS:-100}
-      QUESTION_MAX_TOKENS: ${QUESTION_MAX_TOKENS:-8000}
-      QUESTION_TONE_MSGS: ${QUESTION_TONE_MSGS:-10}
+      # Larger than any window = no cap. Not 0 or empty: an older image reads 0 as "no
+      # messages" and doesn't start with an empty value, so a rollback stays safe.
+      QUESTION_MAX_MSGS: ${QUESTION_MAX_MSGS:-100000}
+      QUESTION_MAX_TOKENS: ${QUESTION_MAX_TOKENS:-1000000}
+      QUESTION_TONE_MSGS: ${QUESTION_TONE_MSGS:-100000}
       VERDICT_CACHE_MINUTES: ${VERDICT_CACHE_MINUTES:-10}
       EVIDENCE_LINKS: ${EVIDENCE_LINKS:-false}
-      SUMMARY_GAP_MINUTES: ${SUMMARY_GAP_MINUTES:-45}
+      SUMMARY_GAP_MINUTES: ${SUMMARY_GAP_MINUTES:-90}
+      SUMMARY_MAX_TOKENS: ${SUMMARY_MAX_TOKENS:-120000}
       REACTION_SUMMON: ${REACTION_SUMMON:-false}
       REACTION_SUMMON_EMOJI: ${REACTION_SUMMON_EMOJI:-}
       LIMITS_ENABLED: ${LIMITS_ENABLED:-true}

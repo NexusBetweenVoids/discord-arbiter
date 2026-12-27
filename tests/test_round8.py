@@ -641,12 +641,12 @@ async def test_short_ids_stay_stable_between_summons(db):
     p = Pipeline(
         db, PipelineConfig(max_context_tokens=12000), selector=sel, arbiter=arb, clock=clock
     )
-    await p.run(SummonRequest(GUILD, CHAN_A, 1, "A", "what?"), _Rec())
+    await p.run(SummonRequest(GUILD, CHAN_A, 1, "A", "who's right?"), _Rec())
     await db.insert_messages(
         [msg("z" * 300, id=2000 + i, t=NOW + 10 + i, author=2) for i in range(3)]
     )
     clock.advance(120)
-    await p.run(SummonRequest(GUILD, CHAN_A, 2, "B", "and now?"), _Rec())
+    await p.run(SummonRequest(GUILD, CHAN_A, 2, "B", "so who wins?"), _Rec())
     a, b = (c["messages"][1]["content"] for c in sel.calls)
     lines_a = json.loads(a.split("\n")[1])["candidates"]
     lines_b = json.loads(b.split("\n")[1])["candidates"]

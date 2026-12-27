@@ -333,7 +333,7 @@ async def test_appeal_targets_this_verdict_not_the_latest(on):
     _, v1 = await summon(on)
     on.pipeline.arbiter.responses.append(verdict("⚖️ Bob wins again — new set."))
     on.pipeline.cfg = dataclasses.replace(on.pipeline.cfg, verdict_cache_minutes=0)
-    m2 = ViewMessage(f"<@{BOT_ID}> and now?", author=BOB)
+    m2 = ViewMessage(f"<@{BOT_ID}> and who wins now?", author=BOB)
     on.limiter.cfg = dataclasses.replace(on.limiter.cfg, enabled=False)
     await on.on_message(m2)
     v2 = await on.db.last_verdict(CHAN_A)

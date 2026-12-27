@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import sqlite3
 import time
@@ -616,14 +617,20 @@ class Database:
         return row_to_message(row) if row else None
 
     async def get_window(
-        self, channel_id: int, since: float, *, limit: int = 5000, include_summons: bool = False
+        self,
+        channel_id: int,
+        since: float,
+        *,
+        until: float | None = None,
+        limit: int = 5000,
+        include_summons: bool = False,
     ) -> list[StoredMessage]:
-        """Messages in one channel since ``since``, newest first."""
+        """Messages in one channel since ``since`` (and before ``until``), newest first."""
         summon_clause = "" if include_summons else "AND m.is_summon=0"
         rows = await self._fetchall(
             f"SELECT {MSG_COLS} FROM messages m WHERE m.channel_id=? AND m.created_at>=? "  # noqa: S608
-            f"{summon_clause} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
-            (channel_id, since, limit),
+            f"AND m.created_at<? {summon_clause} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
+            (channel_id, since, math.inf if until is None else until, limit),
         )
         return [row_to_message(r) for r in rows]
 

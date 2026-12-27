@@ -672,14 +672,10 @@ async def test_restricted_invoker_never_sees_another_members_question(db, clock)
     arb = FakeLLM([verdict_reply(winner="Kim", ids=(1, 2, 3)), ruling("Bob")])
     await seed_dispute(db)
     p = make(db, clock, sel, arb)
-    first = req("SECRET QUESTION by Kim about the pizza")
+    first = req("SECRET QUESTION by Kim about the pizza: who's right?")
     first.user_id = KIM
     r = await p.run(first, Rec())
-    # Bob (a loser) appeals without Read Message History.
-    a = await p.appeal(GUILD, CHAN_A, BOB, "Bob", "", Rec(), history_restricted=True)
-    assert a.kind == "verdict"
-    assert "SECRET QUESTION" not in arb.calls[-1]["messages"][1]["content"]
-    # Follow-up on a verdict whose messages are gone goes through the selector: no question.
+    # A re-judge of a verdict whose messages are gone goes through the selector: no question.
     await db.set_verdict_message(r.verdict_id, 9090)
     await db.delete_messages([101, 102, 103])
     await db.insert_messages(
@@ -688,7 +684,11 @@ async def test_restricted_invoker_never_sees_another_members_question(db, clock)
     sel.responses.append(
         json.dumps({"intent": "question", "confidence": 0.9, "message_ids": ["1"]})
     )
-    arb.responses.append(answer_reply("Because."))
-    f = req("why?", reply_to_bot_message_id=9090, history_restricted=True)
+    arb.responses.insert(0, answer_reply("Because."))
+    f = req("judge it again", reply_to_bot_message_id=9090, history_restricted=True)
     await p.run(f, Rec())
     assert sel.calls and "SECRET QUESTION" not in sel.calls[-1]["messages"][1]["content"]
+    # Bob (a loser) appeals without Read Message History.
+    a = await p.appeal(GUILD, CHAN_A, BOB, "Bob", "", Rec(), history_restricted=True)
+    assert a.kind == "verdict"
+    assert "SECRET QUESTION" not in arb.calls[-1]["messages"][1]["content"]

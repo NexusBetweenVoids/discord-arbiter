@@ -16,17 +16,33 @@ def latest_bursts(
     window: Sequence[StoredMessage], *, gap_seconds: float, min_messages: int
 ) -> list[StoredMessage]:
     """Chronological ``window`` -> its most recent conversation burst(s): newest messages back
-    to the first gap > ``gap_seconds`` once at least ``min_messages`` are collected."""
+    to the first gap > ``gap_seconds`` once at least ``min_messages`` are collected.
+
+    A gap doesn't end the conversation when someone picked it up again: a message after the gap
+    is a Discord reply to one in the burst right before it."""
     msgs = list(window)
     if not msgs:
         return []
-    start = len(msgs) - 1
-    while start > 0:
-        gap = msgs[start].created_at - msgs[start - 1].created_at
-        if gap > gap_seconds and len(msgs) - start >= min_messages:
-            break
-        start -= 1
-    return msgs[start:]
+    # Start of every burst (the message after each long gap).
+    starts = [
+        i for i in range(1, len(msgs)) if msgs[i].created_at - msgs[i - 1].created_at > gap_seconds
+    ]
+    replied_to: set[int] = set()
+    done = len(msgs)  # replies from here on are in replied_to
+    for n in range(len(starts) - 1, -1, -1):
+        start = starts[n]
+        replied_to.update(r for m in msgs[start:done] if (r := m.reply_to_id) is not None)
+        done = start
+        before = msgs[starts[n - 1] if n else 0 : start]
+        if len(msgs) - start >= min_messages and not any(m.id in replied_to for m in before):
+            return msgs[start:]
+    return msgs
+
+
+def merge_messages(*parts: Iterable[StoredMessage]) -> list[StoredMessage]:
+    """The messages of all ``parts``, once each, in chronological order."""
+    by_id = {m.id: m for part in parts for m in part}
+    return sorted(by_id.values(), key=lambda m: (m.created_at, m.id))
 
 
 def message_tokens(m: StoredMessage) -> int:
@@ -97,8 +113,47 @@ def recent_slice(
     return trim_to_budget_stable(newest_first, max_tokens)
 
 
+# ---------------------------------------------------------------------------- ruling requests
+# Arbiter answers by default (SPEC §4.1): a verdict needs the summoner to ask for one. These
+# patterns only recognise the unmistakable wordings; they are deliberately not a complete list.
+# Anything else goes to the model, whose decision to rule is then checked against the request
+# alone (Pipeline.asks_for_ruling), so other wordings and languages work without growing this.
+_POLITE = (
+    r"(?:(?:please|pls|plz|hey|hi|ok|okay|so|now|just|and|but|arbiter|(?:can|could|would|will)\s+"
+    r"(?:you|u))[\s,:!]+)*"
+)
+_THIS = r"(?:this|that|it|us|these|here|the|my|our|his|her|their)\b"
+_DISPUTE = r"(?:argument|debate|dispute|discussion|fight|beef|bet)"
+_ASK_END = r"(?=\s*(?:$|[?!.,;:…]))"
+_RULING = re.compile(
+    # "judge this", "settle it", "rule on the pizza thing", "rate his take" (as an instruction)
+    rf"(?:^|[.!?;,\n—]\s*){_POLITE}(?:(?:re-?)?judge|settle|arbitrate|rule\s+on)\s+{_THIS}"
+    rf"|(?:^|[.!?;,\n—]\s*){_POLITE}rate\s+(?:[\w'’]+\s+){{1,3}}"
+    r"(?:claim|take|argument|point|logic|opinion|reasoning)\b"
+    r"|\byour\s+(?:verdict|ruling)\b|\ba\s+(?:verdict|ruling)\s*,?\s*(?:please|pls|plz)\b"
+    r"|\b(?:give|need|want|get)\s+(?:(?:me|us)\s+)?(?:a|your)\s+(?:verdict|ruling)\b"
+    r"|^\s*(?:verdict|ruling)\b"
+    r"|\bpick\s+a\s+(?:winner|side)\b"
+    # "who's right?", "who is right about X", but not "who is right for the job" / "right-handed"
+    r"|\bwho(?:'s|\s+is|\s+was|s)\s+(?:actually\s+|really\s+)?(?:right|correct)"
+    rf"(?:{_ASK_END}|\s+(?:about|regarding|between|or|and|then|now|tho|though|again|please|pls)\b"
+    rf"|\s+(?:here|on\s+(?:this|that|it)|in\s+(?:this|that|the\s+{_DISPUTE}))\b)"
+    r"|\bwho(?:'s|\s+is|\s+was|s)\s+(?:in\s+the\s+(?:right|wrong)|at\s+fault|to\s+blame)\b"
+    rf"|\bwho\s+(?:won|wins)(?:\s+(?:this|that|it|here|now))?(?:\s+one)?{_ASK_END}"
+    rf"|\bwho\s+(?:won|wins)\s+(?:the|this|that|their|our)\s+(?:[^\s?.!]+\s+){{0,6}}{_DISPUTE}\b"
+    r"|\bwhose\s+fault\b",
+    re.IGNORECASE,
+)
+
+
+def ruling_request(text: str) -> bool:
+    """The text unmistakably asks for a ruling ("who's right?", "settle this", "rate his take")."""
+    return bool(_RULING.search(text.strip().replace("’", "'")))
+
+
 # ---------------------------------------------------------------------------- question scope
-# Cheap, deterministic check (no AI) of what a mention needs from the chat (SPEC §4.1):
+# Only used when QUESTION_TONE_MSGS is set (off by default: guessing that a question needs no
+# chat cut off context it did need). Cheap, deterministic check (no AI) of what a mention needs:
 #   "general": a standalone question ("what's the capital of France?") -> a tiny tone slice;
 #   "chat":    a question that refers to the conversation -> a bounded recent slice;
 #   None:      anything else (verdicts, vague or bare summons) -> the normal selector path.

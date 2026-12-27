@@ -4,14 +4,22 @@ Canned answers, so this checks plumbing, scoring and prompt-cache stability, not
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import re
+from typing import Any
 
+import anthropic
+import httpx2
 import pytest
 from evals import run, tokens
 from evals.cases import cases
 from evals.offline import ANTHROPIC_MIN_CACHE, CACHE_MARGIN, cache_flag, cacheable
 
 from arbiter import prompts
+from arbiter.llm import CALL_DEADLINE_CAP
+from arbiter.pipeline import PipelineConfig
+from arbiter.prompts import estimate_tokens
 
 
 @pytest.mark.parametrize("provider", run.PROVIDERS)
@@ -204,3 +212,160 @@ def test_based_vibes_cases_are_scored_per_personality(personality):
 
 def _name(pattern: str) -> str:
     return re.sub(r"[^A-Za-z ]", "", pattern)
+
+
+async def test_two_models_are_compared_side_by_side(capsys, tmp_path):
+    args = argparse.Namespace(
+        compare=None,
+        preflight=False,
+        model=["claude-opus-5-5", "claude-opus-5-6"],
+        k="q_two_people|ruling_unusual",
+        live=False,
+        provider="anthropic",
+        personality="neutral",
+        repeat=2,
+        inventory=False,
+        json=str(tmp_path / "out.json"),
+    )
+    assert await run.main_async(args) == 0
+    table = capsys.readouterr().out.rsplit("\n\n", 3)[1]
+    for wanted in ("claude-opus-5-5", "claude-opus-5-6", "latency_median_s", "input_tokens_total"):
+        assert wanted in table
+    files = sorted(tmp_path.glob("out.*.json"))
+    assert [f.name for f in files] == ["out.claude-opus-5-5.json", "out.claude-opus-5-6.json"]
+    # Saved runs (e.g. of old and new code) compare the same way, without any call.
+    args.compare = [str(f) for f in files]
+    assert await run.main_async(args) == 0
+    assert "cases that differ" in capsys.readouterr().out
+
+
+def test_comparison_lists_the_cases_that_differ():
+    def saved(ok: bool) -> dict:
+        result = {"id": "a", "error": None, "checks": {"kind": ok}}
+        return {"summary": {"by_category": {"x": f"{int(ok)}/1"}}, "results": [result]}
+
+    out = run.comparison([("old", saved(False)), ("new", saved(True))])
+    assert re.search(r"^  a +0/1 +1/1$", out, re.MULTILINE)
+
+
+def test_scoring_reads_the_limits_the_prompt_states():
+    """Scaled tl;dr limits (after the data) and the fixed ones older prompts state in the system."""
+    user = prompts.data_block({"messages": ["Reply text limit: max 99 lines, max 9 characters"]})
+    tail = f"{user}\n{prompts.closing('tldr', 5000)}"
+    assert run.stated_limits("", tail, "arbiter:tldr/skip") == {"tldr": (3, 550)}
+    old = "Reply text limit: max 5 lines, max 600 characters."
+    assert run.stated_limits(old, user, "arbiter:summary/skip") == {"summary": (5, 600)}
+    auto = f"{user}\n{prompts.closing('auto', 0)}"
+    want = {"tldr": (1, 200), "summary": (5, 600)}
+    assert run.stated_limits("", auto, "arbiter:auto/skip") == want
+
+
+def test_need_history_is_a_signal_without_text():
+    head = '{"kind":"need_history","winner":null}'
+    assert run.raw_format(_rec("arbiter:auto/skip", head))["signal_only"] is True
+    assert run.raw_format(_rec("arbiter:auto/skip", head + "\nHm."))["signal_only"] is False
+
+
+class _Sdk:
+    """``messages.create`` raising (or not) like the anthropic SDK."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error, self.calls = error, 0
+        self.messages = self
+
+    async def create(self, **kw):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+
+
+def _status_error(cls, status: int, message: str):
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    return cls(message, response=httpx2.Response(status, request=request), body=None)
+
+
+async def test_preflight_explains_the_data_retention_error():
+    error = _status_error(anthropic.BadRequestError, 400, "model requires 30-day data retention")
+    sdk = _Sdk(error)
+    problem = await run.preflight("claude-opus-5-6", sdk)
+    assert problem is not None and sdk.calls == 1
+    assert "needs 30-day data retention" in problem and "--model claude-opus-5-5" in problem
+    other = _status_error(anthropic.BadRequestError, 400, "bad field")
+    assert "--model" not in (await run.preflight("claude-opus-5-6", _Sdk(other)) or "")
+    assert await run.preflight("claude-opus-5-6", _Sdk()) is None
+
+
+async def test_preflight_never_prints_the_key(monkeypatch, capsys):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy-key")
+    error = _status_error(anthropic.AuthenticationError, 401, "invalid x-api-key sk-ant-dummy-key")
+    sdk = _Sdk(error)
+    sdk.close = lambda: asyncio.sleep(0)  # type: ignore[attr-defined]
+    monkeypatch.setattr(run.anthropic, "AsyncAnthropic", lambda **kw: sdk)
+    assert await run.check_models(["claude-opus-5-5", "claude-opus-5-6"]) == 3
+    out = capsys.readouterr().out
+    assert "PREFLIGHT FAILED" in out and "sk-ant" not in out and sdk.calls == 1
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert "not set" in (await run.preflight("claude-opus-5-6") or "")
+
+
+def test_cases_changed_by_design_are_listed_apart():
+    def saved(ok: bool) -> dict:
+        results = [
+            {"id": i, "error": None, "checks": {"kind": ok}, "by_design": i == "designed"}
+            for i in ("plain", "designed")
+        ]
+        return {"summary": {"by_category": {}}, "results": results}
+
+    out = run.comparison([("old", saved(False)), ("new", saved(True))])
+    differ, designed = out.split("changed by design")
+    assert "  plain" in differ and "  designed" not in differ and "  designed" in designed
+    assert {c.id for c in cases() if c.by_design} >= {"single_person_planted_error"}
+
+
+async def test_time_to_the_first_visible_text_counts_from_the_summon():
+    """The aborted first call and the search come before the text a user sees."""
+    backend = run.offline_backend("anthropic")
+    case = next(c for c in cases() if c.id == "q_older_than_window")
+    r = await run.run_case(case, backend)
+    assert r.searched and r.correct and len(r.calls) == 3
+    assert r.first_visible >= sum(c.latency for c in r.calls[:2])
+
+
+def test_a_history_miss_must_really_have_searched():
+    case = next(c for c in cases() if c.id == "q_nowhere_in_history")
+    r = run.CaseResult(case.id, case.category, reply="I couldn't find that.", kind="answer")
+    run.score(case, r)
+    assert r.checks["searched"] is False
+
+
+async def test_the_near_cap_summary_runs_only_when_asked_for(capsys):
+    """It costs more than all other cases together; it must be close to the cap but not cut."""
+    case = next(c for c in cases() if c.id == "summary_near_cap")
+    cap = PipelineConfig().summary_max_tokens
+    size = sum(estimate_tokens(text) + 6 for _, text in case.lines)
+    assert 0.95 * cap < size < cap and case.every * len(case.lines) < 7 * 86400
+    args = argparse.Namespace(
+        k=None, live=False, provider="anthropic", personality="neutral", repeat=1, inventory=False
+    )
+    _, everything = await run.run_model(args, None)
+    ran = {r["id"] for r in everything["results"]}
+    assert ran == {c.id for c in cases()} - {"summary_near_cap"}
+    args.k = "near_cap"
+    code, alone = await run.run_model(args, None)
+    assert code == 0 and [r["id"] for r in alone["results"]] == ["summary_near_cap"]
+    assert "Covers" not in alone["results"][0]["reply"]
+    capsys.readouterr()
+
+
+async def test_live_runs_use_the_bots_timeouts(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy")
+    for name in ("LLM_TIMEOUT_SECONDS", "LLM_TIMEOUT", "SELECTOR_TIMEOUT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    b = run.live_backend("anthropic")
+    arb: Any = b.arbiter
+    sel: Any = b.selector
+    try:
+        assert (arb.timeout, arb.deadline_for(1200)) == (30, CALL_DEADLINE_CAP)
+        assert (sel.timeout, sel.deadline_for(1200)) == (10, 30)
+    finally:
+        await b.aclose()

@@ -25,7 +25,7 @@ from . import tokens
 
 Responder = Callable[[list[dict[str, str]]], str]
 
-ANTHROPIC_MIN_CACHE = 512  # Opus / Sonnet / Haiku 5.5, Fable 5.x minimum cacheable prefix
+ANTHROPIC_MIN_CACHE = 512  # minimum cacheable prefix of Opus / Sonnet 5.6 + 5.5, Haiku 5.5, Fable
 CACHE_MARGIN = 1.15  # wanted headroom over the minimum (tokenizer estimates are estimates)
 PREFIX_UNIT = 64
 

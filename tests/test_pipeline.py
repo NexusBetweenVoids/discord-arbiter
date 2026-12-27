@@ -12,7 +12,6 @@ from arbiter import messages
 from arbiter.llm import LLMError
 from arbiter.pipeline import (
     ALREADY_RULED,
-    CLARIFY_DEFAULT,
     EditThrottle,
     Pipeline,
     PipelineConfig,
@@ -191,7 +190,7 @@ async def test_small_window_skips_selector_and_returns_verdict(db, clock):
     assert set(r.selected_ids) == {101, 102}
     assert rec.statuses == ["🔍 Reading 3 messages…"]  # no "Deliberating…" on the skip path
     system = arb.calls[0]["messages"][0]["content"]
-    assert "Infer what the summoner wants" in system
+    assert "ANSWER unless it clearly asks" in system and "VERDICT RULES" in system
     v = await db.last_verdict(CHAN_A)
     assert v.winner == "Kim" and v.parties == [1, 2]
     assert next(s["text"] for s in v.snapshot) == "pineapple on pizza is great"
@@ -258,13 +257,18 @@ async def test_invalid_selector_output_falls_back(db, clock):
 
 async def test_selector_recall_intent_routes_to_recall(db, clock):
     await seed_dispute(db, n_filler=150)
+    await db.insert_messages([msg("pineapple in March", author=1, t=NOW - 90 * 86400, id=7)])
     sel = FakeLLM(
-        [selector_reply(intent="recall"), '{"keywords":["pineapple"],"phrases":[],"authors":[]}']
+        [
+            selector_reply(intent="recall"),
+            '{"keywords":["pineapple"],"phrases":[],"authors":[],"about_chat":true}',
+        ]
     )
     arb = FakeLLM([answer_reply("12 Mar — Kim vs Bob; Kim won.")])
     r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(
-        req("when did we argue pineapple?"), Rec()
+        req("who won the pineapple argument in March?"), Rec()
     )
+    assert 7 in r.selected_ids and "in March" in arb.calls[0]["messages"][1]["content"]
     assert r.text.startswith("12 Mar") and len(sel.calls) == 2
 
 
@@ -276,7 +280,7 @@ async def test_verdict_cache_with_selector(db, clock):
     p = make(db, clock, sel, arb, selector_skip_tokens=10)
     first = await p.run(req(), Rec())
     clock.advance(300)
-    second = await p.run(req("again?"), Rec())
+    second = await p.run(req("so who wins?"), Rec())
     assert second.kind == "cached" and second.text.endswith(ALREADY_RULED)
     assert second.text.startswith(first.text.split("\n")[0])
     assert len(arb.calls) == 1  # no re-roll
@@ -293,7 +297,7 @@ async def test_verdict_cache_when_selector_skipped(db, clock):
     p = make(db, clock, arbiter=arb)
     await p.run(req(), Rec())
     clock.advance(60)
-    r = await p.run(req("now who?"), Rec())
+    r = await p.run(req("who won?"), Rec())
     assert r.kind == "cached" and "Kim wins" in r.text and "Bob" not in r.text
 
 
@@ -336,7 +340,7 @@ async def test_tldr_and_summary_modes(db, clock):
     assert t.text == "📝 Kim and Bob argue about pineapple."
     s = await p.run(req("", mode="summary", topic="pizza"), Rec())
     assert s.text.count("\n") == 4
-    assert "ONE-line" in arb.calls[0]["messages"][0]["content"]
+    assert "exactly 1 line, max 200 characters" in arb.calls[0]["messages"][1]["content"]
     assert '"topic": "pizza"' in arb.calls[1]["messages"][1]["content"]
 
 
@@ -351,8 +355,8 @@ async def test_low_confidence_asks_to_clarify(db, clock):
     sel = FakeLLM([selector_reply(intent="unclear", confidence=0.2)])
     arb = FakeLLM()
     p = make(db, clock, sel, arb, selector_skip_tokens=10)
-    r = await p.run(req(""), Rec())
-    assert r.kind == "clarify" and r.text == CLARIFY_DEFAULT and arb.calls == []
+    r = await p.run(req("settle this"), Rec())
+    assert r.kind == "clarify" and r.text == messages.CLARIFY_RULING and arb.calls == []
 
 
 async def test_clarified_summon_does_not_loop(db, clock):
@@ -616,7 +620,7 @@ async def test_alias_slip_keeps_selector_result(db, clock):
     for raw in (bad_aliases, bad_aliases.replace('"aliases": {', '"aliases": null, "x": {')):
         sel = FakeLLM([raw])
         arb = FakeLLM([verdict_reply()])
-        r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("x"), Rec())
+        r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("settle it"), Rec())
         assert r.selected_ids == [101, 102] and r.selector_skipped is False
         clock.advance(3600)
 
@@ -653,7 +657,8 @@ async def test_skip_path_tldr_mention_gets_tldr_caps(db, clock):
     r = await make(db, clock, arbiter=arb).run(req("tldr"), Rec())
     assert r.selector_skipped is True and r.kind == "answer"
     assert "\n" not in r.text and len(r.text) <= 200
-    assert "ONE-line" in arb.calls[0]["messages"][0]["content"]
+    assert "TASK: A gist" in arb.calls[0]["messages"][0]["content"]
+    assert "exactly 1 line, max 200 characters" in arb.calls[0]["messages"][1]["content"]
 
 
 async def test_skip_path_summarize_mention_gets_summary_caps(db, clock):
@@ -661,7 +666,7 @@ async def test_skip_path_summarize_mention_gets_summary_caps(db, clock):
     arb = FakeLLM([answer_reply(_long_lines())])
     r = await make(db, clock, arbiter=arb).run(req("summarize"), Rec())
     assert r.text.count("\n") <= 4 and len(r.text) <= 600
-    assert "at most 5 short" in arb.calls[0]["messages"][0]["content"]
+    assert "max 5 lines, max 600 characters" in arb.calls[0]["messages"][1]["content"]
 
 
 async def test_auto_mode_honours_header_kind_caps(db, clock):
@@ -685,8 +690,9 @@ async def test_selector_path_intent_caps(db, clock, intent):
     await seed_dispute(db, n_filler=150)
     sel = FakeLLM([selector_reply(intent=intent)])
     arb = FakeLLM([answer_reply(_long_lines())])
-    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req("so?"), Rec())
-    lines, chars = (1, 200) if intent == "tldr" else (5, 600)
+    r = await make(db, clock, sel, arb, selector_skip_tokens=10).run(req(), Rec())
+    # ~150 short messages: the middle size of arbiter.reply_limits
+    lines, chars = (3, 550) if intent == "tldr" else (8, 1100)
     assert r.text.count("\n") + 1 <= lines and len(r.text) <= chars
 
 

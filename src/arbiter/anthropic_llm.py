@@ -8,12 +8,12 @@ Request shape (per call):
 * ``model`` = LLM_MODEL / SELECTOR_MODEL / LLM_FALLBACK_MODEL, ``output_config.effort`` set
   explicitly (LLM_EFFORT / SELECTOR_EFFORT; the API default differs per model). No
   ``temperature``/``top_p``/``top_k`` and no ``thinking`` field: these models think
-  adaptively; Opus/Sonnet 5.5 reject ``{"type": "disabled"}`` and all reject a budget, so
+  adaptively; Opus/Sonnet 5.6 and 5.5 reject ``{"type": "disabled"}`` and all reject a budget, so
   effort is the one control used for every model.
 * ``system`` = the stable prompt as the first block with ``cache_control: ephemeral`` (prompt
   caching is a prefix match, so it holds no per-server data), then the server's personality
   fragment as a second, uncached block. The chat window goes in ``messages``.
-* Opus 5.5, Sonnet 5.5 and Fable 5.2 / 5.1 opt in to the server-side refusal fallback
+* Opus and Sonnet 5.6 / 5.5 and Fable 5.2 / 5.1 opt in to the server-side refusal fallback
   (``fallbacks="default"`` under the ``server-side-fallback-2026-07-01`` beta); Haiku 5.5 has
   none, so its requests use the plain Messages API.
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from anthropic import AsyncAnthropic
 from arbiter import messages as msg
 from arbiter import prompts, telemetry
 from arbiter.llm import (
+    CALL_DEADLINE_CAP,
     KEEPALIVE_EXPIRY_SECONDS,
     CallInfo,
     ChatMessages,
@@ -54,8 +56,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-DEFAULT_ANTHROPIC_MODEL: Final = "claude-opus-5-5"
-RECOMMENDED_MODELS: Final = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+DEFAULT_ANTHROPIC_MODEL: Final = "claude-opus-5-6"
+RECOMMENDED_MODELS: Final = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5")
 EFFORTS: Final = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT: Final = "low"  # chat bot: latency matters; "medium" is better but slower
 # reasoning_off (the pipeline's retry after a truncated/empty reply): thinking can't be turned
@@ -67,7 +69,14 @@ FALLBACK_BETA: Final = "server-side-fallback-2026-07-01"
 # the 5.1 / 5.2 ids). Haiku 5.5 has none (a list is a 400 and "default" does nothing), so it is
 # left out on purpose.
 SERVER_FALLBACK_MODELS: Final = frozenset(
-    {"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
+    {
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+    }
 )
 
 # Thinking counts toward max_tokens even when its text isn't returned: each call gets this much
@@ -120,6 +129,9 @@ class Price:
 
 
 PRICES: Final[dict[str, Price]] = {
+    # Opus / Sonnet 5.6 and 5.5: cache reads 0.05x input.
+    "claude-opus-5-6": Price(4.0, 20.0, 0.20),
+    "claude-sonnet-5-6": Price(2.0, 10.0, 0.10),
     "claude-opus-5-5": Price(4.0, 20.0, 0.20),
     "claude-sonnet-5-5": Price(2.0, 10.0, 0.10),
     # Haiku 5.5: cache reads 0.1x input; prompts over 100K tokens use the $0.50 / $2.50 card.
@@ -127,6 +139,10 @@ PRICES: Final[dict[str, Price]] = {
     # Fable: cache reads 0.025x input.
     "claude-fable-5-2": Price(8.0, 40.0, 0.20),
     "claude-fable-5-1": Price(10.0, 50.0, 0.25),
+    # Only as targets of the server-side refusal fallback, so a declined call stays priced.
+    "claude-opus-5": Price(5.0, 25.0, 0.50),
+    "claude-opus-4-8": Price(5.0, 25.0, 0.50),
+    "claude-sonnet-5": Price(2.0, 10.0, 0.20),
 }
 
 
@@ -243,12 +259,17 @@ class AnthropicClient:
         effort: str = DEFAULT_EFFORT,
         timeout: float = 30,
         deadline: float | None = None,
+        deadline_cap: float | None = None,
+        first_text_deadline: float | None = None,
         client: Any = None,
     ) -> None:
         self.model = model
         self.effort = effort
         self.timeout = timeout
         self.deadline = deadline
+        # As in arbiter.llm.LLMClient.
+        self.deadline_cap = deadline_cap
+        self.first_text_deadline = first_text_deadline
         self._http: Any = None
         if client is None:
             self._http = make_http_client()
@@ -283,7 +304,7 @@ class AnthropicClient:
         del reasoning_off  # thinking is always on (adaptive): the reasoning-on deadline applies
         if self.deadline is not None and self.deadline > 0:
             return self.deadline
-        return auto_deadline(max_tokens, True)
+        return min(auto_deadline(max_tokens, True), self.deadline_cap or math.inf)
 
     def request(
         self, messages: ChatMessages, *, max_tokens: int, reasoning_off: bool = False
@@ -343,6 +364,8 @@ class AnthropicClient:
         deadline = self.deadline_for(max_tokens, reasoning_off)
         loop = asyncio.get_running_loop()
         end = loop.time() + deadline
+        until_text = min(deadline, self.first_text_deadline or deadline)
+        text_end = end - deadline + until_text
         manager: Any = None
         opened = False
         first = False
@@ -351,19 +374,20 @@ class AnthropicClient:
             # Per-request idle timeout: the selector shares the arbiter's SDK client.
             manager = api.stream(**kwargs, timeout=self.timeout)
             # Per-step timeouts against one wall-clock end, as in arbiter.llm.LLMClient.stream.
-            stream = await asyncio.wait_for(manager.__aenter__(), max(0.0, end - loop.time()))
+            stream = await asyncio.wait_for(manager.__aenter__(), max(0.0, text_end - loop.time()))
             opened = True
             it = stream.__aiter__()
             while True:
                 try:
-                    event = await asyncio.wait_for(anext(it), max(0.0, end - loop.time()))
+                    left = (end if first else text_end) - loop.time()
+                    event = await asyncio.wait_for(anext(it), max(0.0, left))
                 except StopAsyncIteration:
                     break
                 text = state.feed(event)
                 if text:
                     if streamed and not first:
-                        first = True
                         telemetry.note_first_token()
+                    first = True
                     yield text
             state.fill(got, self.model)
             if state.stop_reason == "refusal":
@@ -374,7 +398,7 @@ class AnthropicClient:
         except LLMError:
             raise
         except TimeoutError:  # ours: anthropic.APITimeoutError is no TimeoutError
-            err = deadline_error(self.model, kind, deadline)
+            err = deadline_error(self.model, kind, deadline if first else until_text)
             raise err from err.__cause__
         except Exception as exc:
             raise translate(exc) from exc
@@ -568,6 +592,8 @@ def build_clients(settings: Settings) -> AnthropicClients:
         effort=settings.llm_effort,
         timeout=settings.llm_timeout_seconds,
         deadline=deadline,
+        deadline_cap=CALL_DEADLINE_CAP,
+        first_text_deadline=settings.first_text_deadline,
     )
     selector = AnthropicClient(
         api_key="",
@@ -585,6 +611,7 @@ def build_clients(settings: Settings) -> AnthropicClients:
             effort=settings.llm_effort,
             timeout=settings.llm_timeout_seconds,
             deadline=deadline,
+            deadline_cap=CALL_DEADLINE_CAP,
             client=arbiter.client,
         )
     return AnthropicClients(arbiter, selector, fallback)
