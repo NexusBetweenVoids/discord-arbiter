@@ -150,9 +150,85 @@ def split_trailer(body: str) -> tuple[dict[str, Any] | None, str]:
     return trailer, text
 
 
+# ---------------------------------------------------------------- control headers in the body
+# The arbiter's JSON header belongs on line 1, but a model may put text before it, repeat it, or
+# signal need_history after it started to answer. Such an object is never reply text.
+CONTROL_KINDS = frozenset({"verdict", "answer", "clarify", "tldr", "summary", "need_history"})
+CONTROL_KEYS = frozenset({"kind", "winner", "losers", "key", "why"}) | TRAILER_KEYS
+NEED_HISTORY = "need_history"
+# The two kinds that matter most, also when the object isn't valid JSON (single quotes, a
+# trailing comma).
+_LOOSE_CONTROL = re.compile(
+    r"\{\s*[\"']?kind[\"']?\s*:\s*[\"']?(need_history|verdict)\b[\"']?[^{}]*\}"
+)
+_FIRST_KEY = re.compile(r"\{\s*(?:([\"']?)(\w*)([\"']?))?")
+
+
+def _is_control(obj: Any) -> bool:
+    """Exactly our header's shape: a known kind and no key of any other kind of object, so JSON
+    a user asked for stays."""
+    if not isinstance(obj, dict):
+        return False
+    found = cast("dict[str, Any]", obj)
+    return found.get("kind") in CONTROL_KINDS and CONTROL_KEYS.issuperset(found)
+
+
+def _may_become_control(tail: str) -> bool:
+    """``tail`` starts at a "{" that isn't closed yet: could it still be a control header?"""
+    m = _FIRST_KEY.match(tail)
+    if m is None or "}" in tail:
+        return False
+    key, rest = m.group(2) or "", tail[m.end() :].lstrip()
+    if m.group(3) or rest:  # the key is complete; "{ key points" is just text
+        return key in CONTROL_KEYS and rest[:1] in ("", ":")
+    return any(k.startswith(key) for k in CONTROL_KEYS)
+
+
+def split_control(body: str) -> tuple[list[str], str, int | None]:
+    """(kinds of the control headers inside ``body``, the text without them, where in that text
+    the first verdict header stood). One that was cut off is dropped with what follows it."""
+    kinds: list[str] = []
+    out = ""
+    verdict_at: int | None = None
+    pos = search = 0
+    while (start := body.find("{", search)) >= 0:
+        end, kind = -1, ""
+        try:
+            obj, stop = _DECODER.raw_decode(body, start)
+            if _is_control(obj):
+                end, kind = stop, str(obj["kind"])
+        except json.JSONDecodeError:
+            if (m := _LOOSE_CONTROL.match(body, start)) is not None:
+                end, kind = m.end(), m.group(1)
+            elif _may_become_control(body[start:]):
+                return kinds, (out + body[pos:start]).strip(), verdict_at
+        if end < 0:
+            search = start + 1
+            continue
+        cut_start, cut_end, own_line = _line_bounds(body, start, end)
+        if own_line and _is_opening_fence(body, cut_start):
+            cut_start = body.rfind("\n", 0, cut_start - 1) + 1
+            nl = body.find("\n", cut_end)
+            if _FENCE_LINE.match(body[cut_end : len(body) if nl < 0 else nl]):
+                cut_end = len(body) if nl < 0 else nl + 1
+        cut_start = max(cut_start, pos)
+        out += body[pos:cut_start]
+        kinds.append(kind)
+        if kind == "verdict" and verdict_at is None:
+            verdict_at = len(out)
+        pos = search = cut_end
+    return kinds, out + body[pos:], verdict_at
+
+
 def visible_partial(body: str) -> str:
-    """Body text safe to show while streaming: no trailer (complete or still arriving)."""
+    """Body text safe to show while streaming: no trailer (complete or still arriving), and
+    nothing from an unfinished object on that may turn out to be a control header (finished
+    ones are cut by :func:`split_control`)."""
     text = split_trailer(body)[1]
+    for m in re.finditer(r"\{", text):
+        if _may_become_control(text[m.start() :]):
+            text = text[: m.start()]
+            break
     # An object that may become a trailer: the text after the last "{" is (a prefix of)
     # '{"ids"' / '{"aliases"'.
     last = text.rfind("{")

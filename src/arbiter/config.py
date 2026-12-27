@@ -98,14 +98,15 @@ class Settings(BaseSettings):
     # window is within both limits (<= 100 messages AND <= 10k tokens with the defaults).
     selector_skip_messages: int = 100
     selector_skip_tokens: int = 10000
-    # Extra caps on the context of a question, all off (0) by default: a question gets the whole
-    # window (CONTEXT_WINDOW_HOURS / MAX_CONTEXT_TOKENS). QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS
-    # keep only the newest messages; QUESTION_TONE_MSGS gives a question that looks standalone
-    # ("what's the capital of France?") just that many. 100 / 8000 / 10 = the caps used until
-    # 2026-12.
-    question_max_msgs: int = 0
-    question_max_tokens: int = 0
-    question_tone_msgs: int = 0
+    # Extra caps on the context of a question. The defaults are larger than any window, so a
+    # question gets all of it (CONTEXT_WINDOW_HOURS / MAX_CONTEXT_TOKENS). QUESTION_MAX_MSGS /
+    # QUESTION_MAX_TOKENS keep only the newest messages; QUESTION_TONE_MSGS gives a question that
+    # looks standalone ("what's the capital of France?") just that many. 100 / 8000 / 10 = the
+    # caps used until 2026-12. Large numbers rather than "0 = off", because older images read 0
+    # as "no messages at all": the same values are safe when only the image is rolled back.
+    question_max_msgs: int = 100000
+    question_max_tokens: int = 1000000
+    question_tone_msgs: int = 100000
     verdict_cache_minutes: int = 10
     # Proposal (off by default): append a jump link to the single deciding message (picked by
     # the model by short id, built and validated by code) under each verdict.

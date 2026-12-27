@@ -93,6 +93,14 @@ RECALL_NOTHING = (
     "📭 I couldn't find anything about that in this channel's history — try other words."
 )
 
+# The recent messages don't hold it and older history was not searched (it doesn't read as a
+# question about this chat); RECALL_NOTHING is only for a search that found nothing.
+NOT_IN_RECENT = "📭 I can't find that in the recent messages here — try asking with more detail."
+SEARCH_TIMEOUT = (
+    "⚠️ That isn't in the recent messages here, and searching the older history took too long — "
+    "try again."
+)
+
 
 def nothing_to_summarise(hours: int) -> str:
     return f"📭 Nothing to summarise from the last {hours} h here — try again once people talk."
@@ -106,6 +114,11 @@ def nothing_in_period(label: str) -> str:
 def summary_cut(since: str) -> str:
     """Appended (by code) to a tl;dr/summary whose period didn't fit in one AI call."""
     return f"(Covers {since} onwards — the older part was too long to read in one go.)"
+
+
+def summary_span(start: str, end: str) -> str:
+    """Appended when the request named a time that wasn't understood."""
+    return f"(Covers {start} to {end}.)"
 
 
 # Appended when more than the longest period was asked for.
@@ -363,6 +376,7 @@ def catalogue() -> dict[str, str]:
         "nothing_to_summarise": nothing_to_summarise(24),
         "nothing_in_period": nothing_in_period("the last hour"),
         "summary_cut": summary_cut("Mon 24 Nov 14:02"),
+        "summary_span": summary_span("Mon 24 Nov 14:02", "Mon 24 Nov 16:00"),
         "watch_started": watch_started("#general"),
         "already_watching": already_watching("#general"),
         "cant_post": cant_post("#general"),

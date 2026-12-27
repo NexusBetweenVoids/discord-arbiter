@@ -188,12 +188,13 @@ def strip_internal_ids(text: str, ids: set[str]) -> str:
     return "\n".join(ln.strip() for ln in t.split("\n"))
 
 
-_SCALES = re.compile(r"^\s*(?:\u2696\ufe0f?\s*)+")
+_SCALES = re.compile(r"(?m)^([\s>*_~`\-]*)(?:\u2696\ufe0f?\s*)+")
 
 
 def strip_scales(text: str) -> str:
-    """Drop a leading ⚖️: it marks a verdict, so no other reply may start with it."""
-    return _SCALES.sub("", text, count=1)
+    """Drop ⚖️ at the start of any line, also inside markdown ("**⚖️ …**", "> ⚖️ …"): it marks
+    a verdict, so no other reply may look like one."""
+    return _SCALES.sub(r"\1", text)
 
 
 def one_line(text: str, max_chars: int = 200) -> str:

@@ -53,7 +53,7 @@ async def seed_days(db, days: int = 6, per_day: int = 40) -> None:
         ("tldr of what was said today", "today", MIDNIGHT),
         ("today's tldr", "today", MIDNIGHT),
         ("summary for today", "today", MIDNIGHT),
-        ("tldr since yesterday", "yesterday", MIDNIGHT - DAY),
+        ("tldr since yesterday", "yesterday onwards", MIDNIGHT - DAY),
         ("tldr this week", "this week", MIDNIGHT),  # a Monday
     ],
 )

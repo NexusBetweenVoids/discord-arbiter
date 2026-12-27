@@ -129,11 +129,10 @@ async def test_question_caps_are_configurable(db, clock):
     p2 = make(db, clock, FakeLLM(), arb2, question_tone_msgs=3)
     await run(p2, req("what's the capital of France?"))
     assert len(sent_messages(arb2)) == 3
-    # 0 = that cap is off
-    arb3 = FakeLLM([answer()])
-    p3 = make(db, clock, FakeLLM(), arb3, question_tone_msgs=0, question_max_msgs=0)
+    arb3 = FakeLLM([answer()])  # 0 = no messages, as in older images
+    p3 = make(db, clock, FakeLLM(), arb3, question_tone_msgs=0)
     await run(p3, req("what's the capital of France?"))
-    assert 100 < len(sent_messages(arb3)) < BUSY  # QUESTION_MAX_TOKENS still applies
+    assert sent_messages(arb3) == []
 
 
 async def test_selector_question_with_a_huge_range_is_capped(db, clock):

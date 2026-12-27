@@ -216,14 +216,18 @@ async def test_selector_summary_intent_uses_whole_window(db, clock):
     assert len(r.selected_ids) == len(msgs)
 
 
-async def test_summary_with_topic_still_uses_selector(db, clock):
+async def test_summary_with_topic_is_narrowed_by_the_arbiter(db, clock):
     msgs = await lf.seed(db)
-    lan = [str(i + 1) for i, m in enumerate(msgs) if lf.tags()[m.id] == "lan"]
-    sel = FakeLLM([_sel(lan, intent="summary")])
+    sel = FakeLLM()  # up to SUMMARY_MAX_TOKENS would be too much for its short timeout
     arb = FakeLLM([answer_reply("LAN: hall booked Sat 10–midnight.")])
     r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="LAN venue"), Rec())
-    assert len(sel.calls) == 1 and not _sees_all_topics(arb.calls[0])
-    assert set(r.selected_ids) == {m.id for m in msgs if lf.tags()[m.id] == "lan"}
+    assert sel.calls == [] and '"topic": "LAN venue"' in _user(arb)
+    assert "With a topic, cover only that" in arb.calls[0]["messages"][0]["content"]
+    assert len(r.selected_ids) == len(msgs)
+
+
+def _user(arb) -> str:
+    return arb.calls[0]["messages"][1]["content"]
 
 
 # ---------------------------------------------------------------- 4. recall routing

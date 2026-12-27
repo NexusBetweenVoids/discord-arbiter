@@ -8,6 +8,7 @@ import json
 import pytest
 
 from arbiter import messages, prompts, telemetry
+from arbiter.config import Settings
 from arbiter.llm import LLMError
 from arbiter.pipeline import REPLY_CONTEXT_MESSAGES, PipelineConfig
 from arbiter.window import ruling_request
@@ -338,7 +339,7 @@ async def test_history_fallback_never_loops(db, clock):
     sel = FakeLLM([plan("x", about_chat=False)])
     arb = FakeLLM([NEED, NEED, NEED, NEED])
     r = await make(db, clock, sel, arb).run(req("which campsite?"), Rec())
-    assert r.text == messages.RECALL_NOTHING
+    assert r.text == messages.NOT_IN_RECENT  # nothing was searched
     assert len(arb.calls) == 2 and len(sel.calls) == 1
 
 
@@ -393,6 +394,14 @@ def test_every_prompt_states_the_same_rule():
     assert messages.CLARIFY_RULING == "🤔 What should I rule on?"
 
 
-def test_defaults_can_be_turned_back():
+def test_pipeline_and_settings_defaults_agree():
     cfg = PipelineConfig()
-    assert (cfg.question_max_msgs, cfg.question_max_tokens, cfg.question_tone_msgs) == (0, 0, 0)
+    for name in (
+        "question_max_msgs",
+        "question_max_tokens",
+        "question_tone_msgs",
+        "summary_gap_minutes",
+        "summary_max_tokens",
+        "max_context_tokens",
+    ):
+        assert getattr(cfg, name) == Settings.model_fields[name].default, name

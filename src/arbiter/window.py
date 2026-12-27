@@ -130,12 +130,17 @@ _RULING = re.compile(
     rf"(?:^|[.!?;,\n—]\s*){_POLITE}(?:(?:re-?)?judge|settle|arbitrate|rule\s+on)\s+{_THIS}"
     rf"|(?:^|[.!?;,\n—]\s*){_POLITE}rate\s+(?:[\w'’]+\s+){{1,3}}"
     r"(?:claim|take|argument|point|logic|opinion|reasoning)\b"
-    r"|\b(?:your|a)\s+(?:verdict|ruling)\s*(?:\?|please|pls|$)|^\s*(?:verdict|ruling)\b"
+    r"|\byour\s+(?:verdict|ruling)\b|\ba\s+(?:verdict|ruling)\s*,?\s*(?:please|pls|plz)\b"
+    r"|\b(?:give|need|want|get)\s+(?:(?:me|us)\s+)?(?:a|your)\s+(?:verdict|ruling)\b"
+    r"|^\s*(?:verdict|ruling)\b"
     r"|\bpick\s+a\s+(?:winner|side)\b"
-    r"|\bwho(?:'s|\s+is|\s+was|s)\s+(?:actually\s+|really\s+)?(?:right|correct|in\s+the\s+(?:right|wrong)"
-    r"|at\s+fault|to\s+blame)\b"
-    rf"|\bwho\s+(?:won|wins)(?:{_ASK_END}|\s+(?:this|that|it|here|now)\b"
-    rf"|\s+(?:the|their|our)\s+(?:[^\s?.!]+\s+){{0,6}}{_DISPUTE}\b)"
+    # "who's right?", "who is right about X", but not "who is right for the job" / "right-handed"
+    r"|\bwho(?:'s|\s+is|\s+was|s)\s+(?:actually\s+|really\s+)?(?:right|correct)"
+    rf"(?:{_ASK_END}|\s+(?:about|regarding|between|or|and|then|now|tho|though|again|please|pls)\b"
+    rf"|\s+(?:here|on\s+(?:this|that|it)|in\s+(?:this|that|the\s+{_DISPUTE}))\b)"
+    r"|\bwho(?:'s|\s+is|\s+was|s)\s+(?:in\s+the\s+(?:right|wrong)|at\s+fault|to\s+blame)\b"
+    rf"|\bwho\s+(?:won|wins)(?:\s+(?:this|that|it|here|now))?(?:\s+one)?{_ASK_END}"
+    rf"|\bwho\s+(?:won|wins)\s+(?:the|this|that|their|our)\s+(?:[^\s?.!]+\s+){{0,6}}{_DISPUTE}\b"
     r"|\bwhose\s+fault\b",
     re.IGNORECASE,
 )

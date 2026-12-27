@@ -43,7 +43,8 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
   answer. A mention without text answers the message it replies to, or your own last question,
   and otherwise asks what you want to know; it never produces a verdict.
 - **Catches you up.** `/tldr` and `/summarize` cover the current conversation, or a period you
-  pick (the last hour up to 7 days; "@Arbiter tldr of the last 3 days" works too). A short chat
+  pick (the last hour up to 7 days; "@Arbiter tldr of the last 3 days",
+  "summarise yesterday" or "what did I miss since Monday?" work too). A short chat
   gets one line, a busy week up to 12. `/recall` searches the channel's entire history (keywords, dates, authors).
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
   "(already ruled)". Whoever a verdict went against may `/appeal` once (everyone in the
@@ -189,7 +190,7 @@ with OpenRouter; the SDK's own retries are off.
 |---|---|---|
 | `LLM_TIMEOUT_SECONDS` | `30` | Idle (read) timeout of the arbiter call |
 | `SELECTOR_TIMEOUT_SECONDS` | `10` | Idle timeout of the selector / recall planner (no HTTP retries; the pipeline retries once, then falls back) |
-| `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget. The selector gets max(30 s, 3 × its timeout) |
+| `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget. A whole summon, however many calls it takes, is stopped after 120 s (or this value, if higher) with a one-line error, so it can't hold its channel for minutes. The selector gets max(30 s, 3 × its timeout) |
 | `LLM_FALLBACK_MODEL` | empty | Fallback model for the arbiter call on provider-side failures (5xx, 429, 404, timeouts, unreachable); never on 400/401/403/413. Empty = off |
 | `LLM_FALLBACK_BASE_URL` | empty | Fallback endpoint; empty = `LLM_BASE_URL` (`openrouter` only; with `anthropic` the fallback is another Claude model on the same API) |
 | `LLM_FALLBACK_API_KEY` | empty | Fallback key; empty = `LLM_API_KEY` (`openrouter` only) |
@@ -206,11 +207,11 @@ with OpenRouter; the SDK's own retries are off.
 |---|---|---|
 | `CONTEXT_WINDOW_HOURS` | `24` | How far back a summon looks |
 | `MAX_CONTEXT_TOKENS` | `30000` | Token cap on the candidate window, and the hard ceiling on the chat context of every answer, verdict and re-judge. Estimated at ~4 characters per token; Claude counts roughly 1.5× as many |
-| `SELECTOR_SKIP_MESSAGES` | `100` | Rulings (and an automatic `/tldr`/`/summarize` with a `topic`): the selector, an extra AI call that finds the dispute, runs when the window has more messages than this **or** … |
-| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. Questions never use it. When the selector fails or names nothing, the whole window is used |
-| `QUESTION_MAX_MSGS` | `0` | Extra cap on a question's context: only the newest this many messages of the window. `0` = off, the whole window |
-| `QUESTION_MAX_TOKENS` | `0` | Same, in tokens. `0` = off |
-| `QUESTION_TONE_MSGS` | `0` | When set, a question that looks standalone ("what's the capital of France?") gets only the newest this many messages. `0` = off: the model decides whether the chat matters. `100` / `8000` / `10` for these three restore the caps used before 2026-12-27 |
+| `SELECTOR_SKIP_MESSAGES` | `100` | Rulings only: the selector, an extra AI call that finds the dispute, runs when the window has more messages than this **or** … |
+| `SELECTOR_SKIP_TOKENS` | `10000` | … more tokens than this; it is skipped only when the window is within both. Questions, tl;drs and summaries never use it. When the selector fails or names nothing, the whole window is used |
+| `QUESTION_MAX_MSGS` | `100000` | A question gets at most the newest this many messages of the window. The default is larger than any window: no cap |
+| `QUESTION_MAX_TOKENS` | `1000000` | Same, in tokens. The default is no cap either |
+| `QUESTION_TONE_MSGS` | `100000` | A question that looks standalone ("what's the capital of France?") gets only the newest this many messages (`0` = none). With the default the model decides whether the chat matters. `100` / `8000` / `10` for these three restore the caps used before 2026-12-27 |
 | `VERDICT_CACHE_MINUTES` | `10` | The same message set within this time returns the cached verdict |
 | `EVIDENCE_LINKS` | `false` | Proposal: append a jump link to the one deciding message under each new verdict ([details](#commands)) |
 | `SUMMARY_GAP_MINUTES` | `90` | Without a `period`, `/tldr` and `/summarize` cover back to the first quiet gap longer than this that nobody replied across (at least the last 30 messages, at most the window) |
@@ -506,7 +507,7 @@ summon kind=verdict path=selector guild=1000 channel=111 window_msgs=212 window_
 | `prompt_tokens`, `completion_tokens`, `cached_tokens` | summed over all LLM calls of the summon |
 | `cost` | USD when the provider reports it (OpenRouter `usage.cost`) or it is computed from the price table (`LLM_PROVIDER=anthropic`), else `-` |
 | `model`, `fallback`, `llm_calls` | answering model, whether the fallback answered, number of calls |
-| `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
+| `outcome` | `ok`, `error:<kind>` (`llm_timeout`, `llm_rate_limited`, `llm_auth`, `llm_unreachable`, `llm_http_<status>`, `llm_empty`, `llm_unexpected`, `summon_timeout` (the summon's overall limit), `circuit_open`, `no_answer`, `discord`, `internal`, `deliver`, `cancelled`) or `refused:<kind>` (`not_watched`, `no_history`, `paused`, `cooldown`, `channel_cooldown`, `daily_cap`, `verdicts_off`, `empty_window`, `no_verdict`, `appeal_final`, `not_party`, `already_appealed`) |
 
 ### `/arbiter status`
 
@@ -581,7 +582,7 @@ Codes 2–6 need operator action; restarting won't fix them.
   connection errors) are retried once before any output with jittered backoff (`Retry-After`
   honoured up to 20 s); timeouts are not retried. Then the optional fallback model, then a
   one-line error. The circuit breaker fails fast while a provider is down; the selector falls
-  back to the newest messages within the selector-skip limits, the recall planner to a keyword search.
+  back to the whole window, the recall planner to a keyword search.
 - **SQLite:** every write is a transaction rolled back on failure; `database is locked` is
   retried twice; disk full / read-only / I/O errors are logged once (then every 10 min), and
   the bot keeps running.
@@ -655,6 +656,11 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `--model A --model B` runs both and prints accuracy, latency and tokens side by side;
   `--compare old.json new.json` does the same for two saved runs, e.g. of old and new code (copy
   `evals/` into a checkout of the old commit: options it doesn't know are left out).
+  Cases whose right outcome changed by design are counted apart. Times run from the summon to
+  the first visible text and to the final reply. A live anthropic run starts with one tiny
+  preflight call per model (`--preflight` does only that) and stops with the reason if it fails.
+  To run a before/after in a throwaway container see the
+  [runbook](docs/RUNBOOK.md#live-eval-run).
   `-k <regex>` picks cases by id/category (e.g. `-k planted`), `--repeat N` reruns them. Live
   anthropic also reads `LLM_MODEL` (default `claude-opus-5-6`), `LLM_EFFORT` (default `low`),
   `SELECTOR_MODEL` / `SELECTOR_EFFORT`; live openrouter `LLM_BASE_URL`, `LLM_REASONING` and

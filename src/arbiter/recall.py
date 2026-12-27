@@ -18,7 +18,8 @@ class RecallPlan(BaseModel):
     date_from: str | None = None
     date_to: str | None = None
     authors: list[str] = Field(default_factory=list)
-    # The planner, which sees only the summoner's question, says it is about this chat. An
+    # The planner, which sees the question and member names but no messages, says it is about
+    # this chat. An
     # automatic search (Pipeline.search_history) needs that; /recall itself doesn't.
     about_chat: bool = False
 

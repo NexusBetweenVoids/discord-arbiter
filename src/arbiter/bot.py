@@ -55,6 +55,7 @@ from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
 from arbiter.llm import LLMClient
 from arbiter.output import APPEAL_ARGUMENT_CHARS, NAME_CHARS, NO_MENTIONS, public_user_text
 from arbiter.pipeline import (
+    SUMMON_DEADLINE_SECONDS,
     KeyedLocks,
     Pipeline,
     PipelineConfig,
@@ -257,6 +258,8 @@ class ArbiterBot(discord.Client):
                 verdict_cache_minutes=settings.verdict_cache_minutes,
                 summary_gap_minutes=settings.summary_gap_minutes,
                 summary_max_tokens=settings.summary_max_tokens,
+                # An explicit per-call deadline above the summon's own limit raises that.
+                summon_deadline_seconds=max(SUMMON_DEADLINE_SECONDS, settings.llm_deadline_seconds),
                 question_max_msgs=settings.question_max_msgs,
                 question_max_tokens=settings.question_max_tokens,
                 question_tone_msgs=settings.question_tone_msgs,

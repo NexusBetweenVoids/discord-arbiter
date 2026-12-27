@@ -219,9 +219,8 @@ async def test_selector_summary_intent_uses_latest_conversation(db, clock):
 
 
 async def test_summary_with_topic_searches_full_window(db, clock):
-    _msgs, morning = await _seed_with_morning(db)
-    sel = FakeLLM([_sel(["1", "2", "3"], intent="summary")])  # morning ids are 1..150
+    msgs, morning = await _seed_with_morning(db)
     arb = FakeLLM([answer_reply("Commute: all agreed it was bad.")])
-    r = await make(db, clock, sel, arb).run(req("", mode="summary", topic="commute"), Rec())
-    assert MORNING in sel.calls[0]["messages"][1]["content"]  # selector saw the morning
-    assert set(r.selected_ids) == {m.id for m in morning[:3]}
+    r = await make(db, clock, arbiter=arb).run(req("", mode="summary", topic="commute"), Rec())
+    assert MORNING in arb.calls[0]["messages"][1]["content"]  # beyond the latest conversation
+    assert set(r.selected_ids) == {m.id for m in [*morning, *msgs]}

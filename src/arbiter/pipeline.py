@@ -62,10 +62,12 @@ from arbiter.selector import (
     validate_ids,
 )
 from arbiter.trailer import (
+    NEED_HISTORY,
     TRAILER_KEYS,
     header_state,
     merge_trailer,
     parse_header,
+    split_control,
     split_trailer,
     split_trailer_detail,
     trailer_id_list,
@@ -101,6 +103,11 @@ ALIAS_HEADER_TOKENS = 300
 SELECTOR_MAX_TOKENS = 2000
 RECALL_PLANNER_MAX_TOKENS = 500
 RULING_CHECK_MAX_TOKENS = 50
+# One summon, however many AI calls it takes (each also has its own deadline), holds its channel
+# at most this long.
+SUMMON_DEADLINE_SECONDS = 120.0
+# A verdict is stored with, and appealable by the authors of, at most this many messages.
+VERDICT_BASIS_MAX = 200
 # A message replied to that is outside the window is added with this many messages before and
 # after it.
 REPLY_CONTEXT_MESSAGES = 10
@@ -139,12 +146,14 @@ class PipelineConfig:
     # Token ceiling for tl;drs and summaries (a period of several days needs more than
     # max_context_tokens).
     summary_max_tokens: int = 120000
-    # Extra question caps, all off (0) by default: a question gets the whole window. When set,
-    # a question gets at most the newest QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS of it, and one
-    # that looks standalone (window.question_scope) only the newest QUESTION_TONE_MSGS.
-    question_max_msgs: int = 0
-    question_max_tokens: int = 0
-    question_tone_msgs: int = 0
+    # Extra question caps (config.py): by default larger than any window. A question gets at most
+    # the newest QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS of it, and one that looks standalone
+    # (window.question_scope) only the newest QUESTION_TONE_MSGS.
+    question_max_msgs: int = 100000
+    question_max_tokens: int = 1000000
+    question_tone_msgs: int = 100000
+    # Overall limit of a summon (0 = none).
+    summon_deadline_seconds: float = SUMMON_DEADLINE_SECONDS
     # Partial edits start this long after the first visible reply token, then at most every
     # interval (SPEC §3.4); the progress editor additionally spaces Discord edits.
     stream_after_seconds: float = 1.0
@@ -234,10 +243,11 @@ _SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
 
 def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
     """Cheap local intent check on the summon text (no AI): "tldr"/"tl;dr" -> tldr,
-    "summarize"/"summarise"/"summary"/"recap" -> summary. tldr wins if both appear."""
+    "summarize"/"summarise"/"summary"/"recap" -> summary, and so is a catch-up question ("what
+    did I miss?"). tldr wins if both appear."""
     if _TLDR_WORDS.search(text):
         return "tldr"
-    if _SUMMARY_WORDS.search(text):
+    if _SUMMARY_WORDS.search(text) or periods.catch_up_request(text):
         return "summary"
     return None
 
@@ -254,6 +264,18 @@ def summary_budget(kind: str, chat_tokens: int) -> int:
     """Visible output tokens for a tl;dr/summary: ~2 characters per token (names and non-Latin
     text are token-heavy) plus the header."""
     return max(SUMMARY_MIN_TOKENS, limits_for(kind, chat_tokens).max_chars // 2 + 200)
+
+
+@dataclass(slots=True)
+class SummonLimit:
+    """The overall time limit of a running summon, and what to say if it is reached."""
+
+    timeout: asyncio.Timeout
+    searching: bool = False  # the recent messages didn't hold the answer; searching older ones
+
+    def lift(self) -> None:
+        """The AI work is done: storing the result must not be interrupted."""
+        self.timeout.reschedule(None)
 
 
 def request_text(req: SummonRequest) -> str | None:
@@ -430,13 +452,19 @@ class Pipeline:
         internal_ids: Iterable[str] = (),
         chat_tokens: int = 0,
         may_rule: bool | None = None,
+        ruling_asked: bool = False,
+        on_signal: Callable[[], bool] | None = None,
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
 
         With ``honour_header_kind`` (auto mode), a header kind of tldr/summary switches the
         output caps to that kind's limits (SPEC §3.3); ``chat_tokens`` scales the tldr/summary
         caps (arbiter.reply_limits). ``may_rule`` says whether this reply may be a verdict:
-        ⚖️ marks one, so any other reply loses a leading ⚖️ (None: left alone). An empty or
+        ⚖️ marks one, so any other reply loses it (None: left alone). A control header after the
+        first line is never shown and never counts as the reply's header; a need_history signal
+        among them ends this call when ``on_signal`` (asked once per signal) accepts it. Text
+        after a stray verdict header is dropped too, unless a ruling was asked for and nothing
+        but this header introduces it (``ruling_asked``). An empty or
         length-truncated reply is retried once with reasoning off and twice the budget; a reply
         that is still cut off is trimmed back to its last complete sentence."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -454,8 +482,11 @@ class Pipeline:
             kind = (h or {}).get("kind") or ("answer" if honour_header_kind else limits_kind)
             if may_rule is False or (may_rule and kind != "verdict"):
                 body = strip_scales(body)
+            _, text, verdict_at = split_control(body)
+            if verdict_at is not None and (h is not None or not ruling_asked):
+                text = text[:verdict_at] if text[:verdict_at].strip() else text
             return filter_output(
-                body,
+                text,
                 limits_for(effective(h), chat_tokens),
                 allowed_urls=allowed_urls,
                 names=names,
@@ -463,7 +494,10 @@ class Pipeline:
                 final=True,
             )
 
-        async def attempt(
+        def signalled(buf: str) -> bool:
+            return NEED_HISTORY in buf and NEED_HISTORY in split_control(buf)[0]
+
+        async def attempt(  # noqa: C901 - one pass over the stream
             budget: int, reasoning_off: bool
         ) -> tuple[dict[str, Any] | None, str, str | None, CallInfo, bool]:
             info = CallInfo()
@@ -487,6 +521,8 @@ class Pipeline:
                             early = await on_header(header)
                             if early is not None:
                                 return header, "", early, info, False
+                    if on_signal is not None and signalled(buf) and on_signal():
+                        return header, "", "", info, False
                     now = self.monotonic()
                     if throttle is None:
                         if not visible_partial(parse_header(buf)[1]):
@@ -505,6 +541,11 @@ class Pipeline:
             header, body = parse_header(buf)
             trailer, body, dangling = split_trailer_detail(body)
             header = merge_trailer(header, trailer)
+            if signalled(buf):
+                if not header_done and on_signal is not None and on_signal():
+                    return header, "", "", info, dangling  # e.g. a header that isn't valid JSON
+                if not finish(body, header):
+                    header = {**(header or {}), "kind": NEED_HISTORY}  # only the signal
             if header is not None and not header_done and on_header is not None:
                 early = await on_header(header)  # header incl. trailer aliases, if any
                 if early is not None:
@@ -520,7 +561,8 @@ class Pipeline:
             # were lost. No retry, no sentence trimming.
             log.debug("arbiter reply cut off in its trailer; keeping the complete body")
             return header, finish(body, header), None
-        if info.truncated or not finish(body, header):
+        only_signal = (header or {}).get("kind") == NEED_HISTORY  # a reply, not an empty one
+        if info.truncated or not (only_signal or finish(body, header)):
             log.warning(
                 "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
                 "truncated" if info.truncated else "empty",
@@ -717,14 +759,24 @@ class Pipeline:
         ev.kind = {"tldr": "tldr", "summary": "summary", "recall": "recall"}.get(
             req.mode, "question"
         )
+        seconds = self.cfg.summon_deadline_seconds
+        limit = SummonLimit(asyncio.timeout(seconds if seconds > 0 else None))
         try:
-            if req.mode == "recall":
-                ev.path = "direct"
-                return await self.recall(req, progress, query=req.text)
-            return await self._run(req, progress)
+            async with limit.timeout:
+                if req.mode == "recall":
+                    ev.path = "direct"
+                    return await self.recall(req, progress, query=req.text)
+                return await self._run(req, progress, limit)
         except LLMError as exc:
             ev.error(exc.kind)
             return PipelineResult(exc.user_message, "error")
+        except TimeoutError:
+            if not limit.timeout.expired():
+                raise
+            log.warning("summon stopped after its overall limit of %.0f s", seconds)
+            ev.error("summon_timeout")
+            text = msg.SEARCH_TIMEOUT if limit.searching else msg.LLM_TIMEOUT
+            return PipelineResult(text, "error")
 
     async def asks_for_ruling(self, req: SummonRequest) -> bool:
         """Whether the summoner's own words ask for a ruling, for wordings the local patterns
@@ -754,7 +806,9 @@ class Pipeline:
         around = await self.db.get_context_around(req.channel_id, target.id, before=n, after=n)
         return visible_to(req, around) if req.history_restricted else around
 
-    async def _run(self, req: SummonRequest, progress: Progress) -> PipelineResult:  # noqa: C901
+    async def _run(  # noqa: C901
+        self, req: SummonRequest, progress: Progress, limit: SummonLimit
+    ) -> PipelineResult:
         ev = telemetry.current()
         # A thread without its own /arbiter verdicts setting follows its parent channel.
         verdicts_enabled = await self.db.verdicts_enabled(req.channel_id)
@@ -763,11 +817,16 @@ class Pipeline:
         summarising = req.mode in ("tldr", "summary") or kw_mode is not None
         period: periods.Period | None = None
         cut = False  # part of the period didn't fit
+        unclear_time = False  # the request names a time that wasn't understood
         if summarising:
             now = self.clock()
             period = periods.from_choice(req.period, now, self.cfg.tz)
             if period is None and kw_mode is not None:
                 period = periods.from_text(req.text, now, self.cfg.tz)
+                unclear_time = period is None and periods.mentions_time(req.text)
+                if period is None and periods.catch_up_request(req.text):
+                    # Whoever was away missed more than the latest conversation.
+                    period = periods.from_choice("24h", now, self.cfg.tz)
             window, cut = await self.load_period(req.channel_id, period)
         else:
             window = await self.load_window(req.channel_id)
@@ -838,7 +897,11 @@ class Pipeline:
         # A question gets the whole window; QUESTION_* can cap it again (all off by default).
         scope = "window"
         if question:
-            if self.cfg.question_tone_msgs > 0 and prev_verdict is None and not req.clarified:
+            if (
+                self.cfg.question_tone_msgs < len(window)
+                and prev_verdict is None
+                and not req.clarified
+            ):
                 people: dict[int, set[str]] = {}
                 window_names = await self.display_names(req.guild_id, window)
                 for m in window:
@@ -877,22 +940,19 @@ class Pipeline:
         await progress.status(msg.reading(len(window)))
         names.setdefault(req.user_id, req.user_name)
         rendered = prompts.render_messages(window, names, self.cfg.tz)
-        # The selector (an extra AI call) only runs to find the dispute for a ruling, or the
-        # topic of an automatic tl;dr/summary, in a big window. Questions go straight to the
-        # arbiter. A tldr/summary without a topic covers ALL topics of its messages, and with
-        # an explicit period the arbiter narrows them itself (the selector would have to read
-        # days of chat first); its alias duties then move to the arbiter as in the skip path.
-        skip = should_skip_selector(len(window), rendered.tokens, self.cfg)
-        if question or (summarising and (not req.topic or period is not None)):
-            skip = True
+        # The selector (an extra AI call) only runs to find the dispute for a ruling in a big
+        # window. Questions, tl;drs and summaries go straight to the arbiter, which narrows a
+        # topic itself; its header then carries the selector's alias duties.
+        skip = not ruling or should_skip_selector(len(window), rendered.tokens, self.cfg)
         ev.window_msgs, ev.window_tokens = len(window), rendered.tokens
-        if skip and kw_mode is not None:
+        if kw_mode is not None:
             mode = kw_mode
         selected: list[StoredMessage] = list(window)
         topic = req.topic
         if summarising and not req.topic and period is None:
             selected = self.latest_conversation(window)
         ev.path = "skip" if skip else "selector"
+        picked = False  # ``selected`` is a dispute's own messages, not just everything there is
         searched = False  # older history was already asked for (and turned down)
         if skip and mode == "auto" and await self.should_recall(req, window):
             return await self.recall(req, progress, query=req.text)
@@ -900,13 +960,14 @@ class Pipeline:
         # which verdict is being replied to (the bot's replies aren't stored) and would pick the
         # most recent discussion, so reuse the verdict's own messages (+ later replies to them).
         short_ids: dict[int, str] = dict(rendered.id_to_short)
-        pinned = not skip and req.mode == "ask" and bool(prev_msgs)
+        pinned = not skip and bool(prev_msgs)
         if pinned:
+            picked = True
             assert prev_verdict is not None  # noqa: S101 - prev_msgs implies prev_verdict
             selected = continue_dispute(prev_msgs, window, after=prev_verdict.created_at)
-            mode = "question" if follow_up_question else "verdict"
+            mode = "verdict"
             ev.path = "rejudge"
-            if mode == "verdict" and not verdicts_enabled:
+            if not verdicts_enabled:
                 ev.refuse("verdicts_off")
                 return PipelineResult(msg.VERDICTS_OFF, "info")
             # Messages older than the window: names, and short ids that don't clash with it.
@@ -929,61 +990,55 @@ class Pipeline:
                 )
                 sel, ids = None, []
                 ev.scope = "fallback"
-                if kw_mode is not None:
-                    mode = kw_mode
-                elif req.mode == "ask" and await self.should_recall(req, window):
+                if await self.should_recall(req, window):
                     return await self.recall(req, progress, query=req.text)
             else:
                 ev.selector_ms = round((self.monotonic() - t_sel) * 1000)
             if sel is not None:
-                topic = topic or sel.topic or None
+                topic = sel.topic or None
                 if ids:
                     idset = set(ids)
                     if replied is not None:
                         idset.add(replied.id)  # what the summon points at is always included
-                    selected = [m for m in window if m.id in idset]
-                if req.mode == "ask":
-                    unsure = sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
-                    if unsure and kw_mode is not None:
-                        # The words said tldr/summary even if the selector wasn't sure.
-                        sel.intent, unsure = kw_mode, False
-                    if unsure and not req.clarified:
-                        return PipelineResult(msg.CLARIFY_RULING, "clarify", selector_skipped=False)
-                    if sel.intent == "recall":
-                        found = await self.search_history(
-                            req, progress, replied, before=window_start
+                    selected, picked = [m for m in window if m.id in idset], True
+                unsure = sel.intent == "unclear" or sel.confidence < LOW_CONFIDENCE
+                if unsure and not req.clarified:
+                    return PipelineResult(msg.CLARIFY_RULING, "clarify", selector_skipped=False)
+                if sel.intent == "recall":
+                    limit.searching = True
+                    found = await self.search_history(req, progress, replied, before=window_start)
+                    limit.searching = False
+                    if found is not None:
+                        return found
+                    sel.intent, searched = "question", True
+                mode = {
+                    "verdict": "verdict",
+                    "question": "question",
+                    "tldr": "tldr",
+                    "summary": "summary",
+                }.get(sel.intent, "auto")
+                if mode in ("tldr", "summary"):
+                    # every topic of the latest conversation, not just one
+                    selected, topic = self.latest_conversation(window), None
+                if mode == "question":
+                    # Not a ruling after all: a question, so the window, not a selection.
+                    ev.scope = "selector-question"
+                    selected = merge_messages(self.cap_question(window), pointed_at)
+                if mode == "verdict" and not verdicts_enabled:
+                    ev.refuse("verdicts_off")
+                    return PipelineResult(msg.VERDICTS_OFF, "info")
+                if mode == "verdict" and not no_cache:
+                    cached = await self.find_cached_verdict(
+                        req.channel_id, [m.id for m in selected], req.guild_id
+                    )
+                    if cached is not None:
+                        return PipelineResult(
+                            mark_already_ruled(cached.answer),
+                            "cached",
+                            verdict_id=cached.id,
+                            selected_ids=cached.message_ids,
+                            selector_skipped=False,
                         )
-                        if found is not None:
-                            return found
-                        sel.intent, searched = "question", True
-                    mode = {
-                        "verdict": "verdict",
-                        "question": "question",
-                        "tldr": "tldr",
-                        "summary": "summary",
-                    }.get(sel.intent, "auto")
-                    if mode in ("tldr", "summary") and not req.topic:
-                        # every topic of the latest conversation, not just one
-                        selected, topic = self.latest_conversation(window), None
-                    if mode == "question":
-                        # Not a ruling after all: a question, so the window, not a selection.
-                        ev.scope = "selector-question"
-                        selected = merge_messages(self.cap_question(window), pointed_at)
-                    if mode == "verdict" and not verdicts_enabled:
-                        ev.refuse("verdicts_off")
-                        return PipelineResult(msg.VERDICTS_OFF, "info")
-                    if mode == "verdict" and not no_cache:
-                        cached = await self.find_cached_verdict(
-                            req.channel_id, [m.id for m in selected], req.guild_id
-                        )
-                        if cached is not None:
-                            return PipelineResult(
-                                mark_already_ruled(cached.answer),
-                                "cached",
-                                verdict_id=cached.id,
-                                selected_ids=cached.message_ids,
-                                selector_skipped=False,
-                            )
 
         if follow_up_question and mode in ("auto", "verdict"):
             mode = "question"
@@ -1061,14 +1116,16 @@ class Pipeline:
                 "candidate_aliases": cand_aliases,
             }
 
-        # Trailer ids are only used on the skip path, as the basis of a verdict; with the
-        # selector the selection is the basis, and tldr/summary never become verdicts, so the
-        # model needn't spend output tokens on them (a 100-message tldr would list 100 ids).
+        # Trailer ids are the basis of a verdict when nothing was picked for it (selector skipped,
+        # failed or without a selection). tldr/summary never become verdicts, so the model
+        # needn't spend output tokens on them (a 100-message tldr would list 100 ids).
+        want_ids = not picked
+
         async def system_for(mode: str, history: bool | None) -> str:
             system = prompts.arbiter_system(
                 mode,
                 verdicts_enabled=verdicts_enabled,
-                want_ids=skip and mode in ("auto", "verdict"),
+                want_ids=want_ids and mode in ("auto", "verdict"),
                 alias_duties=skip,
                 history=history,
             )
@@ -1094,19 +1151,22 @@ class Pipeline:
         # the selector was skipped (never the model-controlled header ids).
         cache_ids = [m.id for m in selected]
 
-        # One detour at most: search older history, or answer instead of an unasked verdict.
-        # Decided on the header, before any text is shown.
+        # Detours: answer instead of an unasked verdict, and search older history; each at most
+        # once. Normally decided on the header, before any text is shown.
         detour: list[Detour] = []
         ruling_ok = ruling
         # A search needs a question to search for (not a bare mention), and only one is made.
         may_search = mode in ("auto", "question") and not searched and bool(req.text.strip())
 
+        def on_signal() -> bool:
+            if may_search:
+                detour.append("history")
+            return may_search
+
         async def on_header(header: dict[str, Any]) -> str | None:
             nonlocal ruling_ok
-            if header.get("kind") == "need_history":
-                if may_search:
-                    detour.append("history")
-                return ""
+            if header.get("kind") == NEED_HISTORY:
+                return "" if on_signal() else None
             if (
                 header.get("kind") != "verdict"
                 or mode not in ("auto", "verdict")
@@ -1148,17 +1208,25 @@ class Pipeline:
                 internal_ids=short_ids.values(),
                 chat_tokens=chat_tokens,
                 may_rule=mode in ("auto", "verdict") and verdicts_enabled,
+                ruling_asked=ruling,
+                on_signal=on_signal,
             )
 
         header, body, early = await generate(not searched if mode in ("auto", "question") else None)
-        if "history" in detour:
-            found = await self.search_history(req, progress, replied, before=window_start)
-            if found is not None:
-                return found
-        if detour:
-            # Answer from what there is: no verdict and no (further) search possible.
-            mode, may_search = "question", False
-            header, body, early = await generate(False)
+        while detour:  # at most twice: a question can't be ruled on, and is searched for once
+            taken = detour.pop()
+            detour.clear()
+            if taken == "history":
+                may_search, searched = False, True
+                limit.searching = True
+                found = await self.search_history(req, progress, replied, before=window_start)
+                if found is not None:
+                    return found
+                limit.searching = False
+            # Answer from what there is; a verdict is no longer possible.
+            mode = "question"
+            header, body, early = await generate(may_search)
+        limit.lift()
         if skip and header is not None and "aliases" in header:
             await self.apply_alias_feedback(
                 req, header.get("aliases"), alias_keys, rendered.short_to_id, window, names
@@ -1179,12 +1247,14 @@ class Pipeline:
                 return PipelineResult(
                     clarify_question(body, default), "clarify", selector_skipped=skip
                 )
-        if kind == "need_history":
-            # Nothing (more) to search: say so. A bare mention had no question at all.
+        if kind == NEED_HISTORY and body:
+            kind = "answer"  # it said in its own words what it couldn't find
+        if kind == NEED_HISTORY:
+            # Nothing was searched, or not any more: say so. A bare mention had no question.
             if not req.text.strip():
                 default = msg.CLARIFY_RULING if ruling else CLARIFY_DEFAULT
                 return PipelineResult(default, "clarify", selector_skipped=skip)
-            return PipelineResult(msg.RECALL_NOTHING, "answer", selector_skipped=skip)
+            return PipelineResult(msg.NOT_IN_RECENT, "answer", selector_skipped=skip)
         if not body:
             ev.error("no_answer")
             return PipelineResult(msg.NO_ANSWER, "error")
@@ -1195,29 +1265,36 @@ class Pipeline:
             or not verdicts_enabled
             or follow_up_question
         ):
-            if summarising and (note := self.coverage_note(selected, window, period, cut)):
+            if summarising and (
+                note := self.coverage_note(selected, window, period, cut, unclear_time)
+            ):
                 body = f"{body}\n{note}"
             return PipelineResult(
                 body, "answer", selected_ids=[m.id for m in selected], selector_skipped=skip
             )
 
         # Verdict: decide which messages it was based on and snapshot them.
-        based_ids = [m.id for m in selected]
-        if skip and header and header.get("ids"):
+        hdr_ids: list[int] = []
+        if want_ids and header and header.get("ids"):
             hdr_ids = validate_ids(trailer_id_list(header["ids"]), sel_rendered.short_to_id)
-            if hdr_ids:
-                based_ids = hdr_ids
-        based = [m for m in selected if m.id in set(based_ids)]
         winner = str(header.get("winner"))[:100] if header and header.get("winner") else None
-        based_parties = sorted({m.author_id for m in based})
-        snapshot = [_snapshot(m, names) for m in based]
-        # Losers are matched against everyone the arbiter was shown: the basis may have been
+        # Names are matched against everyone the arbiter was shown: the basis may have been
         # narrowed (trailer ids) to the winner's own messages.
         shown: dict[int, set[str]] = {}
         for m in [*selected, *window]:
             shown.setdefault(m.author_id, set()).update(
                 {m.author_name, names.get(m.author_id, m.author_name)}
             )
+        based = [m for m in selected if m.id in set(hdr_ids)] if hdr_ids else list(selected)
+        if not (hdr_ids or picked) or len(based) > VERDICT_BASIS_MAX:
+            # No (credible) basis from the model: the two sides' own messages, else the newest.
+            # Everyone in the basis is a party, so never simply the whole window.
+            sides = parties.named_sides(winner, (header or {}).get("losers"), shown)
+            own = [m for m in based if m.author_id in sides]
+            based = (own or based)[-VERDICT_BASIS_MAX:]
+        based_ids = [m.id for m in based]
+        based_parties = sorted({m.author_id for m in based})
+        snapshot = [_snapshot(m, names) for m in based]
         losers = parties.verdict_losers(
             winner, (header or {}).get("losers"), based_parties, snapshot, people=shown
         )
@@ -1278,14 +1355,11 @@ class Pipeline:
         )
 
     def cap_question(self, window: Sequence[StoredMessage]) -> list[StoredMessage]:
-        """``window`` within QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS (0 = no cap)."""
-        msgs, toks = self.cfg.question_max_msgs, self.cfg.question_max_tokens
-        if msgs <= 0 and toks <= 0:
-            return list(window)
+        """The newest QUESTION_MAX_MSGS / QUESTION_MAX_TOKENS of ``window`` (by default all)."""
         return recent_slice(
             window,
-            max_msgs=msgs if msgs > 0 else len(window),
-            max_tokens=toks if toks > 0 else self.cfg.max_context_tokens,
+            max_msgs=self.cfg.question_max_msgs,
+            max_tokens=self.cfg.question_max_tokens,
         )
 
     def coverage_note(
@@ -1294,13 +1368,22 @@ class Pipeline:
         window: Sequence[StoredMessage],
         period: periods.Period | None,
         cut: bool,
+        unclear_time: bool = False,
     ) -> str | None:
-        """What a tl;dr/summary left out because it didn't fit, stated by code. Nothing when
-        the conversation started after the cut."""
+        """What a tl;dr/summary left out because it didn't fit (nothing when the conversation
+        started after the cut), or the span it covers when the request named a time that
+        wasn't understood. Stated by code."""
+
+        def stamp(m: StoredMessage) -> str:
+            return datetime.fromtimestamp(m.created_at, self.cfg.tz).strftime("%a %d %b %H:%M")
+
         if cut and selected and window and selected[0].id == window[0].id:
-            start = datetime.fromtimestamp(selected[0].created_at, self.cfg.tz)
-            return msg.summary_cut(start.strftime("%a %d %b %H:%M"))
-        return msg.SUMMARY_CLAMPED if period is not None and period.clamped else None
+            return msg.summary_cut(stamp(selected[0]))
+        if period is not None and period.clamped:
+            return msg.SUMMARY_CLAMPED
+        if unclear_time and selected:
+            return msg.summary_span(stamp(selected[0]), stamp(selected[-1]))
+        return None
 
     # ----------------------------------------------------------------- finality, snapshots
     async def is_final(self, v: VerdictRecord) -> bool:
@@ -1683,7 +1766,8 @@ class Pipeline:
     ) -> PipelineResult | None:
         """The model said the recent messages don't hold the answer: the /recall path over
         everything older than ``before``. It had read the chat when it said so, therefore the
-        planner, which sees only the summoner's question, must agree that the question is about
+        planner, which sees no chat messages (only the summoner's question, today's date and the
+        names and nicknames of the channel's members), must agree that the question is about
         this chat; otherwise (or when the planner fails) nothing is searched: None."""
         kind = telemetry.current().kind
         members, aliases = await self._start_recall(req, progress)

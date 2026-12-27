@@ -71,6 +71,20 @@ def _names(raw: Any) -> list[str] | None:
     return None
 
 
+def named_sides(
+    winner: str | None, raw_losers: Any, people: Mapping[int, Iterable[str]]
+) -> set[int]:
+    """The people the arbiter's header names as winner and losers. Empty unless it names the
+    losing side: the winner alone would leave out whoever may appeal."""
+    names = _names(raw_losers)
+    if not names:
+        return set()
+    pool = list(people)
+    known = [{"author_id": uid, "author": n} for uid, ns in people.items() for n in ns if n]
+    ids = {resolve_name(n, pool, known, {}) for n in [winner, *names]}
+    return {i for i in ids if i is not None}
+
+
 def verdict_losers(
     winner: str | None,
     raw_losers: Any,
