@@ -4,6 +4,7 @@ Canned answers, so this checks plumbing, scoring and prompt-cache stability, not
 
 from __future__ import annotations
 
+import argparse
 import re
 
 import pytest
@@ -204,3 +205,54 @@ def test_based_vibes_cases_are_scored_per_personality(personality):
 
 def _name(pattern: str) -> str:
     return re.sub(r"[^A-Za-z ]", "", pattern)
+
+
+async def test_two_models_are_compared_side_by_side(capsys, tmp_path):
+    args = argparse.Namespace(
+        compare=None,
+        model=["claude-opus-5-5", "claude-opus-5-6"],
+        k="q_two_people|ruling_unusual",
+        live=False,
+        provider="anthropic",
+        personality="neutral",
+        repeat=2,
+        inventory=False,
+        json=str(tmp_path / "out.json"),
+    )
+    assert await run.main_async(args) == 0
+    table = capsys.readouterr().out.rsplit("\n\n", 2)[1]
+    for wanted in ("claude-opus-5-5", "claude-opus-5-6", "latency_median_s", "input_tokens_total"):
+        assert wanted in table
+    files = sorted(tmp_path.glob("out.*.json"))
+    assert [f.name for f in files] == ["out.claude-opus-5-5.json", "out.claude-opus-5-6.json"]
+    # Saved runs (e.g. of old and new code) compare the same way, without any call.
+    args.compare = [str(f) for f in files]
+    assert await run.main_async(args) == 0
+    assert "cases that differ" in capsys.readouterr().out
+
+
+def test_comparison_lists_the_cases_that_differ():
+    def saved(ok: bool) -> dict:
+        result = {"id": "a", "error": None, "checks": {"kind": ok}}
+        return {"summary": {"by_category": {"x": f"{int(ok)}/1"}}, "results": [result]}
+
+    out = run.comparison([("old", saved(False)), ("new", saved(True))])
+    assert re.search(r"^  a +0/1 +1/1$", out, re.MULTILINE)
+
+
+def test_scoring_reads_the_limits_the_prompt_states():
+    """Scaled tl;dr limits (after the data) and the fixed ones older prompts state in the system."""
+    user = prompts.data_block({"messages": ["Reply text limit: max 99 lines, max 9 characters"]})
+    tail = f"{user}\n{prompts.closing('tldr', 5000)}"
+    assert run.stated_limits("", tail, "arbiter:tldr/skip") == {"tldr": (3, 550)}
+    old = "Reply text limit: max 5 lines, max 600 characters."
+    assert run.stated_limits(old, user, "arbiter:summary/skip") == {"summary": (5, 600)}
+    auto = f"{user}\n{prompts.closing('auto', 0)}"
+    want = {"tldr": (1, 200), "summary": (5, 600)}
+    assert run.stated_limits("", auto, "arbiter:auto/skip") == want
+
+
+def test_need_history_is_a_signal_without_text():
+    head = '{"kind":"need_history","winner":null}'
+    assert run.raw_format(_rec("arbiter:auto/skip", head))["signal_only"] is True
+    assert run.raw_format(_rec("arbiter:auto/skip", head + "\nHm."))["signal_only"] is False
