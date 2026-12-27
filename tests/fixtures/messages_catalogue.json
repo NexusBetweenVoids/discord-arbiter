@@ -102,6 +102,7 @@
  "reading()": "🔍 Reading 143 messages…",
  "reading_old()": "📜 Reading 40 old messages…",
  "summary_cut()": "(Covers Mon 24 Nov 14:02 onwards — the older part was too long to read in one go.)",
+ "summary_limited()": "(Covers Mon 24 Nov 14:02 onwards — I can summarise at most the last 7 days.)",
  "summary_span()": "(Covers Mon 24 Nov 14:02 to Mon 24 Nov 16:00.)",
  "unwatched()": "🙈 Stopped logging #general — stored history is kept.",
  "verdict_reason()": "💭 Kim cited the actual rule; Bob only repeated himself.",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -58,6 +59,14 @@ DEADLINE_REASONING_OFF = 60.0
 DEADLINE_REASONING_ON = 180.0
 DEADLINE_FREE_TOKENS = 1600
 DEADLINE_TOKENS_PER_SECOND = 40.0
+# The arbiter's calls also have to fit in the limit of the whole summon
+# (pipeline.SUMMON_DEADLINE_SECONDS, 120 s): a call that only the summon's limit ended would
+# never reach the circuit breaker. With a fallback model configured, one that hasn't sent any
+# text after FIRST_TEXT_SECONDS (keep-alives don't count) is given up, so the fallback has as
+# long again; once text arrives only the deadline applies.
+CALL_DEADLINE_CAP = 110.0
+FIRST_TEXT_SECONDS = 50.0
+SUMMON_MARGIN_SECONDS = 10.0  # a summon's limit over an explicit LLM_DEADLINE_SECONDS
 
 
 def auto_deadline(max_tokens: int, reasoning_on: bool) -> float:
@@ -195,16 +204,21 @@ class LLMClient:
         client: AsyncOpenAI | None = None,
         max_retries: int = 0,
         deadline: float | None = None,
+        deadline_cap: float | None = None,
+        first_text_deadline: float | None = None,
         reasoning_control: bool = True,
         usage_accounting: bool = False,
     ) -> None:
-        """``deadline``: hard total seconds per call; None = :func:`auto_deadline`.
+        """``deadline``: hard total seconds per call; None = :func:`auto_deadline`, at most
+        ``deadline_cap``. ``first_text_deadline``: seconds a stream may take to its first text.
         ``max_retries``: HTTP-level retries inside the SDK (0: arbiter.resilience retries).
         ``usage_accounting``: send OpenRouter's ``usage: {include: true}`` so responses carry
         ``usage.cost`` — only for OpenRouter URLs (other endpoints may reject the field)."""
         self.model = model
         self.timeout = timeout
         self.deadline = deadline
+        self.deadline_cap = deadline_cap
+        self.first_text_deadline = first_text_deadline
         # False for endpoints that don't know OpenRouter's ``reasoning`` parameter: a call's
         # ``reasoning_off`` then sends nothing instead of {"effort": "none"}.
         self.reasoning_control = reasoning_control
@@ -251,7 +265,7 @@ class LLMClient:
             return self.deadline
         off = reasoning_off and self.reasoning_control
         reasoning_on = not off and self.reasoning != REASONING_OFF
-        return auto_deadline(max_tokens, reasoning_on)
+        return min(auto_deadline(max_tokens, reasoning_on), self.deadline_cap or math.inf)
 
     def _extra_body(self, reasoning_off: bool = False) -> dict[str, Any] | None:
         body: dict[str, Any] = {}
@@ -318,6 +332,9 @@ class LLMClient:
         deadline = self.deadline_for(max_tokens, reasoning_off)
         loop = asyncio.get_running_loop()
         end = loop.time() + deadline
+        # Until the first text, the sooner of the two deadlines counts.
+        until_text = min(deadline, self.first_text_deadline or deadline)
+        text_end = end - deadline + until_text
         stream: Any = None
         first = False
         try:
@@ -334,12 +351,13 @@ class LLMClient:
                     extra_body=self._extra_body(reasoning_off),
                     timeout=self.timeout,
                 ),
-                max(0.0, end - loop.time()),
+                max(0.0, text_end - loop.time()),
             )
             it = stream.__aiter__()
             while True:
                 try:
-                    chunk = await asyncio.wait_for(anext(it), max(0.0, end - loop.time()))
+                    left = (end if first else text_end) - loop.time()
+                    chunk = await asyncio.wait_for(anext(it), max(0.0, left))
                 except StopAsyncIteration:
                     break
                 if getattr(chunk, "usage", None) is not None:
@@ -358,7 +376,7 @@ class LLMClient:
         except LLMError:
             raise
         except TimeoutError:  # ours: openai.APITimeoutError is no TimeoutError
-            err = deadline_error(self.model, "stream", deadline)
+            err = deadline_error(self.model, "stream", deadline if first else until_text)
             raise err from err.__cause__
         except Exception as exc:
             raise _translate(exc) from exc

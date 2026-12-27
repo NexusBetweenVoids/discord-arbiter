@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from anthropic import AsyncAnthropic
 from arbiter import messages as msg
 from arbiter import prompts, telemetry
 from arbiter.llm import (
+    CALL_DEADLINE_CAP,
     KEEPALIVE_EXPIRY_SECONDS,
     CallInfo,
     ChatMessages,
@@ -257,12 +259,17 @@ class AnthropicClient:
         effort: str = DEFAULT_EFFORT,
         timeout: float = 30,
         deadline: float | None = None,
+        deadline_cap: float | None = None,
+        first_text_deadline: float | None = None,
         client: Any = None,
     ) -> None:
         self.model = model
         self.effort = effort
         self.timeout = timeout
         self.deadline = deadline
+        # As in arbiter.llm.LLMClient.
+        self.deadline_cap = deadline_cap
+        self.first_text_deadline = first_text_deadline
         self._http: Any = None
         if client is None:
             self._http = make_http_client()
@@ -297,7 +304,7 @@ class AnthropicClient:
         del reasoning_off  # thinking is always on (adaptive): the reasoning-on deadline applies
         if self.deadline is not None and self.deadline > 0:
             return self.deadline
-        return auto_deadline(max_tokens, True)
+        return min(auto_deadline(max_tokens, True), self.deadline_cap or math.inf)
 
     def request(
         self, messages: ChatMessages, *, max_tokens: int, reasoning_off: bool = False
@@ -357,6 +364,8 @@ class AnthropicClient:
         deadline = self.deadline_for(max_tokens, reasoning_off)
         loop = asyncio.get_running_loop()
         end = loop.time() + deadline
+        until_text = min(deadline, self.first_text_deadline or deadline)
+        text_end = end - deadline + until_text
         manager: Any = None
         opened = False
         first = False
@@ -365,19 +374,20 @@ class AnthropicClient:
             # Per-request idle timeout: the selector shares the arbiter's SDK client.
             manager = api.stream(**kwargs, timeout=self.timeout)
             # Per-step timeouts against one wall-clock end, as in arbiter.llm.LLMClient.stream.
-            stream = await asyncio.wait_for(manager.__aenter__(), max(0.0, end - loop.time()))
+            stream = await asyncio.wait_for(manager.__aenter__(), max(0.0, text_end - loop.time()))
             opened = True
             it = stream.__aiter__()
             while True:
                 try:
-                    event = await asyncio.wait_for(anext(it), max(0.0, end - loop.time()))
+                    left = (end if first else text_end) - loop.time()
+                    event = await asyncio.wait_for(anext(it), max(0.0, left))
                 except StopAsyncIteration:
                     break
                 text = state.feed(event)
                 if text:
                     if streamed and not first:
-                        first = True
                         telemetry.note_first_token()
+                    first = True
                     yield text
             state.fill(got, self.model)
             if state.stop_reason == "refusal":
@@ -388,7 +398,7 @@ class AnthropicClient:
         except LLMError:
             raise
         except TimeoutError:  # ours: anthropic.APITimeoutError is no TimeoutError
-            err = deadline_error(self.model, kind, deadline)
+            err = deadline_error(self.model, kind, deadline if first else until_text)
             raise err from err.__cause__
         except Exception as exc:
             raise translate(exc) from exc
@@ -582,6 +592,8 @@ def build_clients(settings: Settings) -> AnthropicClients:
         effort=settings.llm_effort,
         timeout=settings.llm_timeout_seconds,
         deadline=deadline,
+        deadline_cap=CALL_DEADLINE_CAP,
+        first_text_deadline=settings.first_text_deadline,
     )
     selector = AnthropicClient(
         api_key="",
@@ -599,6 +611,7 @@ def build_clients(settings: Settings) -> AnthropicClients:
             effort=settings.llm_effort,
             timeout=settings.llm_timeout_seconds,
             deadline=deadline,
+            deadline_cap=CALL_DEADLINE_CAP,
             client=arbiter.client,
         )
     return AnthropicClients(arbiter, selector, fallback)

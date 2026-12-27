@@ -124,6 +124,12 @@ def summary_span(start: str, end: str) -> str:
 # Appended when more than the longest period was asked for.
 SUMMARY_CLAMPED = "(Covers the last 7 days — the longest I can summarise.)"
 
+
+def summary_limited(start: str) -> str:
+    """Appended when a named period ("last weekend") began before the longest one."""
+    return f"(Covers {start} onwards — I can summarise at most the last 7 days.)"
+
+
 CLARIFY_DEFAULT = "🤔 What do you want to know?"
 # A ruling was asked for, but there is nothing to rule on.
 CLARIFY_RULING = "🤔 What should I rule on?"
@@ -376,6 +382,7 @@ def catalogue() -> dict[str, str]:
         "nothing_to_summarise": nothing_to_summarise(24),
         "nothing_in_period": nothing_in_period("the last hour"),
         "summary_cut": summary_cut("Mon 24 Nov 14:02"),
+        "summary_limited": summary_limited("Mon 24 Nov 14:02"),
         "summary_span": summary_span("Mon 24 Nov 14:02", "Mon 24 Nov 16:00"),
         "watch_started": watch_started("#general"),
         "already_watching": already_watching("#general"),

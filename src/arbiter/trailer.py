@@ -156,12 +156,26 @@ def split_trailer(body: str) -> tuple[dict[str, Any] | None, str]:
 CONTROL_KINDS = frozenset({"verdict", "answer", "clarify", "tldr", "summary", "need_history"})
 CONTROL_KEYS = frozenset({"kind", "winner", "losers", "key", "why"}) | TRAILER_KEYS
 NEED_HISTORY = "need_history"
-# The two kinds that matter most, also when the object isn't valid JSON (single quotes, a
-# trailing comma).
+# What a control object quoted from the chat is replaced with: never the JSON itself.
+QUOTED = "(a JSON snippet)"
+# One "key": value of a control header, also as written by a model that slipped (single quotes,
+# bare words); a bare key counts only for the header's own fields.
+_BARE_KEYS = ("kind", "winner", "losers")
+_KEYS = "|".join(sorted(CONTROL_KEYS))
+_KEY = rf"(?:\"(?:{_KEYS})\"|'(?:{_KEYS})'|{'|'.join(_BARE_KEYS)})"
+_VALUE = r"(?:\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*'|\[[^\]\n]*\]|\w+)"
+_PAIR = rf"{_KEY}\s*:\s*{_VALUE}"
+# A header that is no valid JSON: closed, or unclosed but clearly over (end of line or text, or
+# prose after a quoted value). "{kind: verdict, x: 1}" has a foreign key: not ours.
 _LOOSE_CONTROL = re.compile(
-    r"\{\s*[\"']?kind[\"']?\s*:\s*[\"']?(need_history|verdict)\b[\"']?[^{}]*\}"
+    rf"\{{\s*{_PAIR}(?:\s*,\s*{_PAIR})*(?:\s*,?\s*\}}|(?=\s*$|[ \t]*\n|(?<=[\"'\w])\s+[^\s,:}}]))"
 )
-_FIRST_KEY = re.compile(r"\{\s*(?:([\"']?)(\w*)([\"']?))?")
+_KIND = re.compile(r"[\"']?\bkind[\"']?\s*:\s*[\"']?(\w*)")
+# The start of one that may still be arriving.
+_ARRIVING = re.compile(
+    rf"\{{\s*(?:{_PAIR}\s*,\s*)*(?:(?P<quote>[\"']?)(?P<key>\w*)(?P<done>[\"']?)"
+    r"(?P<colon>\s*:\s*(?:\"(?:[^\"\\\n]|\\.)*\"?|'[^'\n]*'?|\[[^\]\n]*\]?|\w*))?)?\s*"
+)
 
 
 def _is_control(obj: Any) -> bool:
@@ -173,20 +187,40 @@ def _is_control(obj: Any) -> bool:
     return found.get("kind") in CONTROL_KINDS and CONTROL_KEYS.issuperset(found)
 
 
+def _loose_control(body: str, start: int) -> tuple[int, str] | None:
+    """(end, kind) of a control header at ``start`` that isn't valid JSON."""
+    m = _LOOSE_CONTROL.match(body, start)
+    kind = _KIND.search(m.group(0)) if m is not None else None
+    if m is None or kind is None or kind.group(1) not in CONTROL_KINDS:
+        return None
+    return m.end(), kind.group(1)
+
+
 def _may_become_control(tail: str) -> bool:
-    """``tail`` starts at a "{" that isn't closed yet: could it still be a control header?"""
-    m = _FIRST_KEY.match(tail)
-    if m is None or "}" in tail:
+    """``tail``, from a "{" to the end of the text, is the beginning of a control header."""
+    m = _ARRIVING.fullmatch(tail)
+    if m is None:
         return False
-    key, rest = m.group(2) or "", tail[m.end() :].lstrip()
-    if m.group(3) or rest:  # the key is complete; "{ key points" is just text
-        return key in CONTROL_KEYS and rest[:1] in ("", ":")
-    return any(k.startswith(key) for k in CONTROL_KEYS)
+    if (kind := _KIND.search(tail)) and not any(k.startswith(kind[1]) for k in CONTROL_KINDS):
+        return False
+    key = m.group("key") or ""
+    known = CONTROL_KEYS if m.group("quote") else _BARE_KEYS
+    if m.group("done") or m.group("colon"):
+        return key in known
+    return any(k.startswith(key) for k in known)
 
 
-def split_control(body: str) -> tuple[list[str], str, int | None]:
+def mentions_control(text: str) -> bool:
+    """``text`` (a chat message, a request) holds something like a control header, so the reply
+    may quote it."""
+    return "{" in text and _KIND.search(text) is not None
+
+
+def split_control(body: str, *, quoted: bool = False) -> tuple[list[str], str, int | None]:
     """(kinds of the control headers inside ``body``, the text without them, where in that text
-    the first verdict header stood). One that was cut off is dropped with what follows it."""
+    the first verdict header stood). One that was cut off at the end is dropped. With ``quoted``
+    (the chat itself contains such an object) one inside a line of text is a quote: it means
+    nothing and is shown as :data:`QUOTED`."""
     kinds: list[str] = []
     out = ""
     verdict_at: int | None = None
@@ -195,15 +229,17 @@ def split_control(body: str) -> tuple[list[str], str, int | None]:
         end, kind = -1, ""
         try:
             obj, stop = _DECODER.raw_decode(body, start)
+        except json.JSONDecodeError:
+            if (loose := _loose_control(body, start)) is not None:
+                end, kind = loose
+            elif len(body[start:].strip()) > 1 and _may_become_control(body[start:]):
+                return kinds, (out + body[pos:start]).strip(), verdict_at
+            stop = start + 1
+        else:
             if _is_control(obj):
                 end, kind = stop, str(obj["kind"])
-        except json.JSONDecodeError:
-            if (m := _LOOSE_CONTROL.match(body, start)) is not None:
-                end, kind = m.end(), m.group(1)
-            elif _may_become_control(body[start:]):
-                return kinds, (out + body[pos:start]).strip(), verdict_at
         if end < 0:
-            search = start + 1
+            search = stop  # past a whole object: what is nested in a user's JSON stays
             continue
         cut_start, cut_end, own_line = _line_bounds(body, start, end)
         if own_line and _is_opening_fence(body, cut_start):
@@ -213,10 +249,13 @@ def split_control(body: str) -> tuple[list[str], str, int | None]:
                 cut_end = len(body) if nl < 0 else nl + 1
         cut_start = max(cut_start, pos)
         out += body[pos:cut_start]
+        pos = search = cut_end
+        if quoted and not own_line:
+            out += QUOTED
+            continue
         kinds.append(kind)
         if kind == "verdict" and verdict_at is None:
             verdict_at = len(out)
-        pos = search = cut_end
     return kinds, out + body[pos:], verdict_at
 
 

@@ -44,7 +44,8 @@ More docs: [design spec](docs/SPEC.md) · [operator runbook](docs/RUNBOOK.md) ·
   and otherwise asks what you want to know; it never produces a verdict.
 - **Catches you up.** `/tldr` and `/summarize` cover the current conversation, or a period you
   pick (the last hour up to 7 days; "@Arbiter tldr of the last 3 days",
-  "summarise yesterday" or "what did I miss since Monday?" work too). A short chat
+  "summarise yesterday" or "what did I miss since Monday?" work too;
+  any other question stays a question). A short chat
   gets one line, a busy week up to 12. `/recall` searches the channel's entire history (keywords, dates, authors).
 - **No re-rolls.** The same messages within 10 minutes return the cached verdict
   "(already ruled)". Whoever a verdict went against may `/appeal` once (everyone in the
@@ -190,7 +191,7 @@ with OpenRouter; the SDK's own retries are off.
 |---|---|---|
 | `LLM_TIMEOUT_SECONDS` | `30` | Idle (read) timeout of the arbiter call |
 | `SELECTOR_TIMEOUT_SECONDS` | `10` | Idle timeout of the selector / recall planner (no HTTP retries; the pipeline retries once, then falls back) |
-| `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget. A whole summon, however many calls it takes, is stopped after 120 s (or this value, if higher) with a one-line error, so it can't hold its channel for minutes. The selector gets max(30 s, 3 × its timeout) |
+| `LLM_DEADLINE_SECONDS` | `0` (auto) | Hard total time per LLM call; SSE keep-alives don't extend it. `0`/empty = 60 s with reasoning off, 180 s with it on, +1 s per 40 tokens above a 1600-token budget, but at most 110 s so that a stuck provider reaches the circuit breaker. With `LLM_FALLBACK_MODEL` set, a model that has sent no text after 50 s is given up for the fallback (not with an explicit deadline). A whole summon, however many calls it takes, is stopped after 120 s (or 10 s more than this value, if that is higher) with a one-line error, so it can't hold its channel for minutes. The selector gets max(30 s, 3 × its timeout) |
 | `LLM_FALLBACK_MODEL` | empty | Fallback model for the arbiter call on provider-side failures (5xx, 429, 404, timeouts, unreachable); never on 400/401/403/413. Empty = off |
 | `LLM_FALLBACK_BASE_URL` | empty | Fallback endpoint; empty = `LLM_BASE_URL` (`openrouter` only; with `anthropic` the fallback is another Claude model on the same API) |
 | `LLM_FALLBACK_API_KEY` | empty | Fallback key; empty = `LLM_API_KEY` (`openrouter` only) |
@@ -631,7 +632,7 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `TRUSTED_BOT_IDS`, and cleans up its threads and messages afterwards
   (`python -m tests.integration.cleanup [--dry-run] [--all]`). How to run it on the Docker
   host: [docs/RUNBOOK.md](docs/RUNBOOK.md#live-integration-run).
-- **Offline evals** ([evals/](evals/)): 47 labelled cases built from the chat fixtures and
+- **Offline evals** ([evals/](evals/)): 53 labelled cases built from the chat fixtures and
   invented chats (question words such as "better"/"wrong", answers hours back or older than the
   window, rulings in unusual words, long and tiny tl;drs, verdict winners, planted factual errors, factual Q&A, clarify, single-person judgements,
   injection attempts, recall, tl;dr/summary coverage, follow-ups, appeal). They run the real
@@ -658,7 +659,9 @@ uvx pre-commit install            # optional: gitleaks + ruff hooks
   `evals/` into a checkout of the old commit: options it doesn't know are left out).
   Cases whose right outcome changed by design are counted apart. Times run from the summon to
   the first visible text and to the final reply. A live anthropic run starts with one tiny
-  preflight call per model (`--preflight` does only that) and stops with the reason if it fails.
+  preflight call per model (`--preflight` does only that) and stops with the reason if it fails;
+  it uses the bot's own timeouts. `-k near_cap` runs one summary of ~120k estimated tokens, which
+  is left out otherwise.
   To run a before/after in a throwaway container see the
   [runbook](docs/RUNBOOK.md#live-eval-run).
   `-k <regex>` picks cases by id/category (e.g. `-k planted`), `--repeat N` reruns them. Live

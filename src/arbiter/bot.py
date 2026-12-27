@@ -52,10 +52,9 @@ from arbiter.ingest import (
     root_import_finished,
 )
 from arbiter.limits import LimitConfig, Limiter, Refusal, Ticket, refusal_reason
-from arbiter.llm import LLMClient
+from arbiter.llm import CALL_DEADLINE_CAP, LLMClient
 from arbiter.output import APPEAL_ARGUMENT_CHARS, NAME_CHARS, NO_MENTIONS, public_user_text
 from arbiter.pipeline import (
-    SUMMON_DEADLINE_SECONDS,
     KeyedLocks,
     Pipeline,
     PipelineConfig,
@@ -183,6 +182,8 @@ class ArbiterBot(discord.Client):
                 reasoning=reasoning,
                 max_retries=0,  # arbiter.resilience retries (bounded, jittered, Retry-After)
                 deadline=settings.llm_deadline_seconds or None,
+                deadline_cap=CALL_DEADLINE_CAP,
+                first_text_deadline=settings.first_text_deadline,
                 usage_accounting=is_openrouter(settings.llm_base_url),
             )
             same_endpoint = (
@@ -220,6 +221,7 @@ class ArbiterBot(discord.Client):
                     client=self.arbiter_llm.client if fb_same else None,
                     max_retries=0,
                     deadline=settings.llm_deadline_seconds or None,
+                    deadline_cap=CALL_DEADLINE_CAP,
                 )
 
         def breaker(name: str) -> CircuitBreaker:
@@ -258,8 +260,7 @@ class ArbiterBot(discord.Client):
                 verdict_cache_minutes=settings.verdict_cache_minutes,
                 summary_gap_minutes=settings.summary_gap_minutes,
                 summary_max_tokens=settings.summary_max_tokens,
-                # An explicit per-call deadline above the summon's own limit raises that.
-                summon_deadline_seconds=max(SUMMON_DEADLINE_SECONDS, settings.llm_deadline_seconds),
+                summon_deadline_seconds=settings.summon_deadline,
                 question_max_msgs=settings.question_max_msgs,
                 question_max_tokens=settings.question_max_tokens,
                 question_tone_msgs=settings.question_tone_msgs,

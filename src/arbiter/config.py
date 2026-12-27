@@ -67,7 +67,8 @@ class Settings(BaseSettings):
     llm_reasoning: str = "off"
     # --- round 12: resilience ---
     # Hard total seconds per LLM call (keep-alives don't extend it). 0/empty = automatic:
-    # 60 s with reasoning off, 180 s with reasoning on, more for large token budgets.
+    # 60 s with reasoning off, 180 s with it on, more for large token budgets, at most 110 s
+    # (arbiter.llm.CALL_DEADLINE_CAP).
     llm_deadline_seconds: float = 0
     # Optional fallback model for the arbiter call when the primary fails provider-side
     # (5xx/429/timeouts/unreachable — not 400/401/403). Empty = off. Base URL / key default to
@@ -449,6 +450,26 @@ class Settings(BaseSettings):
             # OpenRouter usage accounting (usage.cost): strictly OpenRouter hosts only.
             "usage_accounting": is_openrouter(base_url),
         }
+
+    @property
+    def first_text_deadline(self) -> float | None:
+        """How long the arbiter's model may take to its first text before LLM_FALLBACK_MODEL gets
+        its turn. None without a fallback, or with an explicit LLM_DEADLINE_SECONDS."""
+        from arbiter.llm import FIRST_TEXT_SECONDS
+
+        return (
+            FIRST_TEXT_SECONDS
+            if self.llm_fallback_model and not self.llm_deadline_seconds
+            else None
+        )
+
+    @property
+    def summon_deadline(self) -> float:
+        """The limit of a whole summon: always above that of any one call."""
+        from arbiter.llm import SUMMON_MARGIN_SECONDS
+        from arbiter.pipeline import SUMMON_DEADLINE_SECONDS
+
+        return max(SUMMON_DEADLINE_SECONDS, self.llm_deadline_seconds + SUMMON_MARGIN_SECONDS)
 
     @property
     def selector_deadline(self) -> float:

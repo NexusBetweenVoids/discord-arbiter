@@ -65,6 +65,7 @@ from arbiter.trailer import (
     NEED_HISTORY,
     TRAILER_KEYS,
     header_state,
+    mentions_control,
     merge_trailer,
     parse_header,
     split_control,
@@ -239,15 +240,26 @@ def should_skip_selector(n_messages: int, n_tokens: int, cfg: PipelineConfig) ->
 
 _TLDR_WORDS = re.compile(r"(?i)(?<![\w;])(?:tl;?dr)(?![\w;])")
 _SUMMARY_WORDS = re.compile(r"(?i)\b(?:summari[sz]e[sd]?|summary|recap)\b")
+# A question about somebody's summary ("did Kim read the summary?", "who summarised the book?")
+# isn't a request for one; "what's the tl;dr?" is.
+_ABOUT_A_SUMMARY = re.compile(
+    r"(?i)^\W*(?!what(?:['’]?s|\s+is|\s+was)\s+the\s+(?:\w+\s+)?(?:tl;?dr|summary|recap)\b)"
+    r"(?:who|whose|what|when|where|why|how|which|did|does|do|is|was|were|are|has|have)\b.*"
+    r"(?:\b(?:the|this|that|his|her|their|my|your)\s+(?:\w+\s+)?(?:tl;?dr|summary|recap)\b"
+    r"|['’]s\s+(?:tl;?dr|summary|recap)\b|\bsummari[sz]e[sd]\b)"
+)
 
 
 def keyword_intent(text: str) -> Literal["tldr", "summary"] | None:
-    """Cheap local intent check on the summon text (no AI): "tldr"/"tl;dr" -> tldr,
-    "summarize"/"summarise"/"summary"/"recap" -> summary, and so is a catch-up question ("what
-    did I miss?"). tldr wins if both appear."""
+    """Cheap local check (no AI) for an explicit request: "tldr"/"tl;dr" -> tldr,
+    "summarize"/"summarise"/"summary"/"recap" -> summary (tldr wins if both appear), and so is a
+    request that is nothing but a catch-up ("what did I miss?"). Everything else is left to the
+    model."""
+    if _ABOUT_A_SUMMARY.search(text):
+        return None
     if _TLDR_WORDS.search(text):
         return "tldr"
-    if _SUMMARY_WORDS.search(text) or periods.catch_up_request(text):
+    if _SUMMARY_WORDS.search(text) or periods.catch_up_time(text) is not None:
         return "summary"
     return None
 
@@ -454,6 +466,7 @@ class Pipeline:
         may_rule: bool | None = None,
         ruling_asked: bool = False,
         on_signal: Callable[[], bool] | None = None,
+        control_quoted: bool = False,
     ) -> tuple[dict[str, Any] | None, str, str | None]:
         """Stream the arbiter. Returns (header, filtered body, early_result_from_hook).
 
@@ -464,9 +477,11 @@ class Pipeline:
         first line is never shown and never counts as the reply's header; a need_history signal
         among them ends this call when ``on_signal`` (asked once per signal) accepts it. Text
         after a stray verdict header is dropped too, unless a ruling was asked for and nothing
-        but this header introduces it (``ruling_asked``). An empty or
-        length-truncated reply is retried once with reasoning off and twice the budget; a reply
-        that is still cut off is trimmed back to its last complete sentence."""
+        but this header introduces it (``ruling_asked``). ``control_quoted``: the chat itself
+        contains such an object, so one within a line is a quote, not a signal. An empty or
+        length-truncated reply, or a ruling that was asked for but whose header is misplaced, is
+        retried once with reasoning off and twice the budget; a reply that is still cut off is
+        trimmed back to its last complete sentence."""
         messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         internal_ids = set(internal_ids)
 
@@ -482,7 +497,7 @@ class Pipeline:
             kind = (h or {}).get("kind") or ("answer" if honour_header_kind else limits_kind)
             if may_rule is False or (may_rule and kind != "verdict"):
                 body = strip_scales(body)
-            _, text, verdict_at = split_control(body)
+            _, text, verdict_at = split_control(body, quoted=control_quoted)
             if verdict_at is not None and (h is not None or not ruling_asked):
                 text = text[:verdict_at] if text[:verdict_at].strip() else text
             return filter_output(
@@ -495,7 +510,9 @@ class Pipeline:
             )
 
         def signalled(buf: str) -> bool:
-            return NEED_HISTORY in buf and NEED_HISTORY in split_control(buf)[0]
+            return (
+                NEED_HISTORY in buf and NEED_HISTORY in split_control(buf, quoted=control_quoted)[0]
+            )
 
         async def attempt(  # noqa: C901 - one pass over the stream
             budget: int, reasoning_off: bool
@@ -562,10 +579,15 @@ class Pipeline:
             log.debug("arbiter reply cut off in its trailer; keeping the complete body")
             return header, finish(body, header), None
         only_signal = (header or {}).get("kind") == NEED_HISTORY  # a reply, not an empty one
-        if info.truncated or not (only_signal or finish(body, header)):
+        misplaced = (
+            ruling_asked
+            and (header or {}).get("kind") != "verdict"
+            and split_control(body, quoted=control_quoted)[2] is not None
+        )
+        if misplaced or info.truncated or not (only_signal or finish(body, header)):
             log.warning(
                 "arbiter reply %s (reasoning_tokens=%s); retrying once with reasoning off",
-                "truncated" if info.truncated else "empty",
+                "truncated" if info.truncated else "misplaced its header" if misplaced else "empty",
                 info.reasoning_tokens,
             )
             header, body, early, info, dangling = await attempt(
@@ -822,9 +844,11 @@ class Pipeline:
             now = self.clock()
             period = periods.from_choice(req.period, now, self.cfg.tz)
             if period is None and kw_mode is not None:
-                period = periods.from_text(req.text, now, self.cfg.tz)
+                caught_up = periods.catch_up_time(req.text)
+                asked = req.text if caught_up is None else f"tldr{caught_up}"
+                period = periods.from_text(asked, now, self.cfg.tz)
                 unclear_time = period is None and periods.mentions_time(req.text)
-                if period is None and periods.catch_up_request(req.text):
+                if period is None and caught_up is not None:
                     # Whoever was away missed more than the latest conversation.
                     period = periods.from_choice("24h", now, self.cfg.tz)
             window, cut = await self.load_period(req.channel_id, period)
@@ -1140,6 +1164,9 @@ class Pipeline:
         if replied is not None:
             allowed_urls |= extract_urls([replied.content])
 
+        quotable = [req.text, *(m.content for m in selected), replied.content if replied else ""]
+        control_quoted = any(mentions_control(t) for t in quotable)
+
         if not skip:
             # Skip path: "Reading N messages" was just posted and the reply streams within
             # moments, so a second status edit would only use up the edit rate limit.
@@ -1208,8 +1235,9 @@ class Pipeline:
                 internal_ids=short_ids.values(),
                 chat_tokens=chat_tokens,
                 may_rule=mode in ("auto", "verdict") and verdicts_enabled,
-                ruling_asked=ruling,
+                ruling_asked=ruling and verdicts_enabled and mode in ("auto", "verdict"),
                 on_signal=on_signal,
+                control_quoted=control_quoted,
             )
 
         header, body, early = await generate(not searched if mode in ("auto", "question") else None)
@@ -1380,7 +1408,10 @@ class Pipeline:
         if cut and selected and window and selected[0].id == window[0].id:
             return msg.summary_cut(stamp(selected[0]))
         if period is not None and period.clamped:
-            return msg.SUMMARY_CLAMPED
+            if period.label == periods.LONGEST:
+                return msg.SUMMARY_CLAMPED
+            start = datetime.fromtimestamp(period.since, self.cfg.tz)
+            return msg.summary_limited(start.strftime("%a %d %b %H:%M"))
         if unclear_time and selected:
             return msg.summary_span(stamp(selected[0]), stamp(selected[-1]))
         return None
@@ -1831,6 +1862,7 @@ class Pipeline:
             progress,
             limits_kind="recall",
             allowed_urls=extract_urls(m.content for m in found),
+            control_quoted=any(mentions_control(m.content) for m in found),
             names=names,
             internal_ids=rendered.short_to_id.keys(),
         )

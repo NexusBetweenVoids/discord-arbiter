@@ -92,7 +92,8 @@ async def test_late_headers_are_never_shown_or_stored(db, clock, reply, shown, c
 
 async def test_late_verdict_header_is_not_stored_for_a_ruling_request_either(db, clock):
     await seed_dispute(db)
-    arb = FakeLLM([f"{ANSWER}\nNothing to rule on.\n{LATE_VERDICT}\n⚖️ Dex wins."])
+    reply = f"{ANSWER}\nNothing to rule on.\n{LATE_VERDICT}\n⚖️ Dex wins."
+    arb = FakeLLM([reply, reply])  # a ruling was asked for: one retry
     r = await make(db, clock, arbiter=arb).run(req("who's right?"), Rec())
     assert (r.kind, r.text) == ("answer", "Nothing to rule on.")
     assert await db.last_verdict(CHAN_A) is None
@@ -182,9 +183,6 @@ def test_fourteen_days_is_clamped():
         "did I miss anything?",
         "catch me up please",
         "can you fill me in?",
-        "what happened here today?",
-        "what happened in the last 3 hours?",
-        "what's been going on since yesterday?",
     ],
 )
 def test_catch_up_phrases_are_summaries(text):
@@ -195,6 +193,10 @@ def test_catch_up_phrases_are_summaries(text):
     "text",
     [
         "what did I miss on question 4?",
+        # "what happened ...?" is left to the model (second review)
+        "what happened here today?",
+        "what happened in the last 3 hours?",
+        "what's been going on since yesterday?",
         "did I miss the raid?",
         "what did Kim miss?",
         "what happened to Nico's bike last week?",
